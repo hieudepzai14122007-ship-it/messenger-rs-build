@@ -1,0 +1,118 @@
+name: build
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            ext: .exe
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            ext: ""
+          # Intel macOS. The macos-13 image was retired on 2025-12-04;
+          # macos-15-intel is GitHub's x86_64 replacement.
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            ext: ""
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            ext: ""
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            libxdo-dev
+
+      # Every target in the matrix matches its runner's host, so tests can run.
+      # Passing --target keeps test and build sharing the same target directory.
+      - name: Test
+        run: cargo test --release --target ${{ matrix.target }}
+
+      - name: Build
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: messenger-rs-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/messenger-rs${{ matrix.ext }}
+          if-no-files-found: error
+
+  release:
+    name: publish release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: messenger-rs-*
+          path: artifacts
+
+      - name: Rename binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for dir in artifacts/messenger-rs-*/; do
+            dir="${dir%/}"
+            target="${dir#artifacts/messenger-rs-}"
+            if [ -f "$dir/messenger-rs.exe" ]; then
+              cp "$dir/messenger-rs.exe" "dist/messenger-rs-${target}.exe"
+            elif [ -f "$dir/messenger-rs" ]; then
+              cp "$dir/messenger-rs" "dist/messenger-rs-${target}"
+            else
+              echo "No binary found in $dir" >&2
+              exit 1
+            fi
+          done
+          (cd dist && sha256sum messenger-rs-* > SHA256SUMS.txt)
+          ls -l dist
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+          fail_on_unmatched_files: true
