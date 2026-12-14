@@ -85,7 +85,7 @@ Grab the binary for your platform from the [Releases page](../../releases/latest
 
 ```sh
 git clone <this repository>
-cd messenger-rs
+cd messenger-rs-build
 cargo build --release
 ```
 
