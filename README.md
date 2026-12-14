@@ -78,7 +78,9 @@ Logging out of Facebook in the browser also ends the session.
 - Files cannot be sent in end-to-end encrypted chats yet (stage 3).
 
 On Linux the file picker uses the desktop portal (`xdg-desktop-portal`), or
-`zenity` when there is no portal.
+`zenity` when there is no portal. Dropping files onto the window works on X11 but
+not yet under Wayland (the windowing library does not support it there): use the
+📎 button instead.
 
 ![Photo viewer (demo data)](docs/screenshots/photo-viewer.png)
 
