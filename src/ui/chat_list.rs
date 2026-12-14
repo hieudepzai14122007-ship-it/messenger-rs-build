@@ -1,0 +1,194 @@
+//! Left panel: search box and the list of chats.
+
+use egui::{
+    CornerRadius, FontId, Frame, Key, KeyboardShortcut, Margin, Modifiers, RichText, Sense,
+    TextEdit, pos2, vec2,
+};
+
+use super::{App, fonts, text, theme, widgets};
+
+const ROW_HEIGHT: f32 = 68.0;
+const AVATAR_RADIUS: f32 = 24.0;
+
+impl App {
+    pub(super) fn chat_list_ui(&mut self, ui: &mut egui::Ui) {
+        let p = theme::palette(ui.ctx());
+        let now = text::now_ms();
+        // Relative times ("5m") change: repaint once a minute, nothing more.
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs(60));
+
+        Frame::new()
+            .inner_margin(Margin {
+                left: 16,
+                right: 16,
+                top: 14,
+                bottom: 8,
+            })
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Chats")
+                            .font(FontId::new(22.0, fonts::bold()))
+                            .color(p.text),
+                    );
+                    let unread = self.store.unread_count();
+                    if unread > 0 {
+                        ui.label(super::weak(format!("{unread} unread"), ui.ctx()));
+                    }
+                });
+                ui.add_space(6.0);
+                let search_id = egui::Id::unique("chat_search");
+                let focus_search = ui.input_mut(|i| {
+                    i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::F))
+                        || i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::K))
+                });
+                let response = ui.add(
+                    TextEdit::singleline(&mut self.search)
+                        .id(search_id)
+                        .hint_text("Search chats")
+                        .frame(
+                            Frame::new()
+                                .fill(p.field_bg)
+                                .corner_radius(CornerRadius::same(18))
+                                .inner_margin(Margin::symmetric(14, 8)),
+                        )
+                        .desired_width(f32::INFINITY),
+                );
+                if focus_search {
+                    response.request_focus();
+                }
+                if response.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+                    self.search.clear();
+                }
+            });
+
+        let query = text::fold(self.search.trim());
+        let keys: Vec<_> = self.store.sorted_keys().to_vec();
+        let keys: Vec<_> = keys
+            .into_iter()
+            .filter(|k| {
+                query.is_empty()
+                    || self
+                        .store
+                        .thread(*k)
+                        .is_some_and(|t| text::fold(&t.name).contains(&query))
+            })
+            .collect();
+
+        egui::ScrollArea::vertical()
+            .auto_shrink(false)
+            .id_salt("chat_list_scroll")
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                if keys.is_empty() {
+                    ui.add_space(24.0);
+                    ui.vertical_centered(|ui| {
+                        let msg = if query.is_empty() {
+                            "No chats yet".to_string()
+                        } else {
+                            format!("No chats match “{}”", self.search.trim())
+                        };
+                        ui.label(super::weak(msg, ui.ctx()));
+                    });
+                }
+                for key in keys {
+                    if self.chat_row(ui, key, now, &p) {
+                        self.select_thread(key);
+                    }
+                }
+                ui.add_space(8.0);
+            });
+    }
+
+    /// One chat in the list. Returns true when clicked.
+    fn chat_row(&self, ui: &mut egui::Ui, key: i64, now: i64, p: &theme::Palette) -> bool {
+        let Some(t) = self.store.thread(key) else {
+            return false;
+        };
+        let selected = self.selected == Some(key);
+        let unread = t.unread && !selected;
+        let width = ui.available_width();
+        let (rect, response) = ui.allocate_exact_size(vec2(width, ROW_HEIGHT), Sense::click());
+        if !ui.is_rect_visible(rect) {
+            return response.clicked();
+        }
+        let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+
+        let painter = ui.painter_at(rect);
+        let bg_rect = rect.shrink2(vec2(8.0, 2.0));
+        if selected {
+            painter.rect_filled(bg_rect, CornerRadius::same(10), p.row_selected);
+        } else if response.hovered() {
+            painter.rect_filled(bg_rect, CornerRadius::same(10), p.row_hover);
+        }
+
+        let avatar_center = pos2(bg_rect.left() + 10.0 + AVATAR_RADIUS, rect.center().y);
+        widgets::avatar(&painter, avatar_center, AVATAR_RADIUS, &t.name, t.key);
+
+        let text_left = avatar_center.x + AVATAR_RADIUS + 12.0;
+        let right = bg_rect.right() - 12.0;
+
+        // Right column: time and unread dot.
+        let time = text::relative_short(now, t.last_activity_ms);
+        let time_font = if unread {
+            FontId::new(12.0, fonts::bold())
+        } else {
+            FontId::proportional(12.0)
+        };
+        let time_color = if unread { p.accent } else { p.text_weak };
+        let time_galley = widgets::one_line(ui, &time, time_font, time_color, 60.0);
+        let line1_y = rect.center().y - 10.0;
+        let line2_y = rect.center().y + 10.0;
+        let time_pos = pos2(
+            right - time_galley.size().x,
+            line1_y - time_galley.size().y / 2.0,
+        );
+        let time_w = time_galley.size().x;
+        painter.galley(time_pos, time_galley, time_color);
+        if unread {
+            painter.circle_filled(pos2(right - 5.0, line2_y), 5.0, p.accent);
+        }
+
+        // Name (+ lock for E2EE chats).
+        let name_font = if unread {
+            FontId::new(15.0, fonts::bold())
+        } else {
+            FontId::proportional(15.0)
+        };
+        let lock_w = if t.encrypted { 16.0 } else { 0.0 };
+        let name_max = (right - time_w - 10.0 - text_left - lock_w).max(10.0);
+        let name_galley = widgets::one_line(ui, &t.name, name_font, p.text, name_max);
+        let name_size = name_galley.size();
+        painter.galley(
+            pos2(text_left, line1_y - name_size.y / 2.0),
+            name_galley,
+            p.text,
+        );
+        if t.encrypted {
+            widgets::lock_icon(
+                &painter,
+                pos2(text_left + name_size.x + 9.0, line1_y),
+                11.0,
+                p.text_weak,
+            );
+        }
+
+        // Snippet.
+        let (snippet_font, snippet_color) = if unread {
+            (FontId::new(13.5, fonts::bold()), p.text)
+        } else {
+            (FontId::proportional(13.5), p.text_weak)
+        };
+        let snippet_max = (right - text_left - if unread { 18.0 } else { 0.0 }).max(10.0);
+        let snippet = widgets::one_line(ui, &t.snippet, snippet_font, snippet_color, snippet_max);
+        let snippet_h = snippet.size().y;
+        painter.galley(
+            pos2(text_left, line2_y - snippet_h / 2.0),
+            snippet,
+            snippet_color,
+        );
+
+        response.clicked()
+    }
+}

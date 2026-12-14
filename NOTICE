@@ -1,0 +1,16 @@
+messenger-native
+Copyright (C) 2026 the messenger-native authors
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU Affero General Public License as published by the Free
+Software Foundation, either version 3 of the License, or (at your option) any
+later version. See LICENSE.
+
+The Messenger protocol code in src/proto/ is a Rust port of the `pkg/messagix`
+package of mautrix-meta (https://github.com/mautrix/meta), which is
+Copyright (C) Tulir Asokan and the mautrix-meta contributors and licensed under
+the GNU Affero General Public License v3.0. The port follows its protocol
+behaviour; any bugs in the port are ours.
+
+This project is not affiliated with, endorsed by or connected to Meta Platforms,
+Inc. "Facebook" and "Messenger" are trademarks of Meta Platforms, Inc.

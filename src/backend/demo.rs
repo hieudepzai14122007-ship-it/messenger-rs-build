@@ -1,0 +1,975 @@
+//! Demo backend: a believable fake Messenger session with no network access.
+//!
+//! Same contract as `backend::spawn`: a thread reads [`UiCommand`]s and answers with
+//! [`UiEvent`]s, calling `ctx.request_repaint()` after each event.
+//!
+//! What it simulates:
+//! - LoadingPage -> Connecting -> Connected, `Me`, 12 chats (groups and 1:1s, some unread,
+//!   one end-to-end encrypted, Vietnamese and English).
+//! - A page of recent messages on `OpenThread`, two older pages on `LoadOlder`.
+//! - `SendText`: echoed as pending, confirmed after 600 ms; every 5th send fails.
+//! - An incoming message in some chat every ~20 s.
+//! - Typing `/disconnect` in any chat simulates a dropped connection (Retry reconnects),
+//!   `/expire` simulates expired cookies (back to the login screen).
+
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::time::{Duration, Instant};
+
+use crate::model::{
+    AttachmentKind, AttachmentSummary, ChatMessage, ConnState, ThreadKey, ThreadSummary, UiCommand,
+    UiEvent,
+};
+
+/// Demo session that starts logged in (`--demo`).
+pub fn spawn(ctx: egui::Context) -> (Sender<UiCommand>, Receiver<UiEvent>) {
+    start(ctx, true)
+}
+
+/// Demo session that starts at the login screen (`--demo-login`). Any cookies containing
+/// `c_user` and `xs` log in; `xs=expired` fails like expired cookies would.
+pub fn spawn_logged_out(ctx: egui::Context) -> (Sender<UiCommand>, Receiver<UiEvent>) {
+    start(ctx, false)
+}
+
+fn start(ctx: egui::Context, logged_in: bool) -> (Sender<UiCommand>, Receiver<UiEvent>) {
+    let (cmd_tx, cmd_rx) = mpsc::channel();
+    let (ev_tx, ev_rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("demo-backend".into())
+        .spawn(move || Demo::new(ctx, ev_tx).run(cmd_rx, logged_in))
+        .expect("spawn demo backend thread");
+    (cmd_tx, ev_rx)
+}
+
+const MY_ID: i64 = 100_004_211_337;
+const MY_NAME: &str = "Minh Trần";
+const PAGE_SIZE: usize = 18;
+const OLDER_PAGES: usize = 2;
+const SEND_DELAY: Duration = Duration::from_millis(600);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lang {
+    Vi,
+    En,
+}
+
+struct DemoThread {
+    summary: ThreadSummary,
+    lang: Lang,
+    /// Other participants (id, name).
+    people: Vec<(i64, String)>,
+    /// Messages the UI may see (recent page + older pages already served), oldest first.
+    messages: Vec<ChatMessage>,
+    /// Older pages not served yet; the last one is the next to serve.
+    older: Vec<Vec<ChatMessage>>,
+}
+
+#[derive(Debug)]
+enum Action {
+    Connecting,
+    Connected,
+    OpenDone(ThreadKey),
+    OlderDone(ThreadKey),
+    SendDone {
+        thread: ThreadKey,
+        otid: String,
+        text: String,
+        fail: bool,
+    },
+    Incoming,
+    Reconnect(u32),
+}
+
+struct Demo {
+    ctx: egui::Context,
+    tx: Sender<UiEvent>,
+    rng: Rng,
+    threads: Vec<DemoThread>,
+    timers: Vec<(Instant, Action)>,
+    sends: u32,
+    open: Option<ThreadKey>,
+    logged_in: bool,
+    connected: bool,
+    next_mid: u64,
+}
+
+impl Demo {
+    fn new(ctx: egui::Context, tx: Sender<UiEvent>) -> Self {
+        let seed = now_ms() as u64 ^ 0x9e37_79b9_7f4a_7c15;
+        let mut demo = Self {
+            ctx,
+            tx,
+            rng: Rng(seed | 1),
+            threads: Vec::new(),
+            timers: Vec::new(),
+            sends: 0,
+            open: None,
+            logged_in: false,
+            connected: false,
+            next_mid: 1,
+        };
+        demo.threads = demo.make_threads();
+        demo
+    }
+
+    fn run(mut self, rx: Receiver<UiCommand>, logged_in: bool) {
+        if logged_in {
+            self.begin_login();
+        } else {
+            self.emit(UiEvent::State(ConnState::LoggedOut));
+        }
+        loop {
+            let timeout = self
+                .timers
+                .iter()
+                .map(|(at, _)| at.saturating_duration_since(Instant::now()))
+                .min()
+                .unwrap_or(Duration::from_secs(3600));
+            match rx.recv_timeout(timeout) {
+                Ok(cmd) => self.handle(cmd),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+            self.fire_due_timers();
+        }
+    }
+
+    fn emit(&self, event: UiEvent) {
+        if self.tx.send(event).is_ok() {
+            self.ctx.request_repaint();
+        }
+    }
+
+    fn after(&mut self, delay: Duration, action: Action) {
+        self.timers.push((Instant::now() + delay, action));
+    }
+
+    fn fire_due_timers(&mut self) {
+        let now = Instant::now();
+        let (due, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.timers)
+            .into_iter()
+            .partition(|(at, _)| *at <= now);
+        self.timers = rest;
+        let mut due = due;
+        due.sort_by_key(|(at, _)| *at);
+        for (_, action) in due {
+            self.fire(action);
+        }
+    }
+
+    fn handle(&mut self, cmd: UiCommand) {
+        tracing::debug!(?cmd, "demo backend command");
+        match cmd {
+            UiCommand::Login { cookies } => {
+                if self.logged_in {
+                    return;
+                }
+                if cookies.trim().is_empty() {
+                    self.emit(UiEvent::State(ConnState::Failed(
+                        "No cookies were given.".into(),
+                    )));
+                } else if !cookies.contains("c_user") {
+                    self.emit(UiEvent::State(ConnState::Failed(
+                        "The c_user cookie is missing.".into(),
+                    )));
+                } else if !cookies.contains("xs") {
+                    self.emit(UiEvent::State(ConnState::Failed(
+                        "The xs cookie is missing.".into(),
+                    )));
+                } else if cookies.contains("expired") {
+                    self.emit(UiEvent::State(ConnState::LoadingPage));
+                    std::thread::sleep(Duration::from_millis(500));
+                    self.emit(UiEvent::State(ConnState::Failed(
+                        "Session expired: Facebook did not accept these cookies. \
+                         Log in again in your browser and copy fresh ones."
+                            .into(),
+                    )));
+                } else {
+                    self.begin_login();
+                }
+            }
+            UiCommand::Logout => {
+                self.logged_in = false;
+                self.connected = false;
+                self.open = None;
+                self.timers.clear();
+                self.emit(UiEvent::State(ConnState::LoggedOut));
+            }
+            UiCommand::OpenThread { thread } => {
+                self.open = Some(thread);
+                self.after(Duration::from_millis(250), Action::OpenDone(thread));
+            }
+            UiCommand::LoadOlder { thread } => {
+                self.after(Duration::from_millis(900), Action::OlderDone(thread));
+            }
+            UiCommand::SendText { thread, text, otid } => {
+                self.sends += 1;
+                let fail = self.sends.is_multiple_of(5) || !self.connected;
+                // Echo the pending copy, like the real backend may do.
+                let pending = ChatMessage {
+                    id: otid.clone(),
+                    otid: Some(otid.clone()),
+                    thread,
+                    sender_id: MY_ID,
+                    sender_name: MY_NAME.into(),
+                    text: text.clone(),
+                    timestamp_ms: now_ms(),
+                    outgoing: true,
+                    pending: true,
+                    failed: false,
+                    attachments: Vec::new(),
+                };
+                self.emit(UiEvent::MessagesUpserted {
+                    thread,
+                    messages: vec![pending],
+                });
+                self.after(
+                    SEND_DELAY,
+                    Action::SendDone {
+                        thread,
+                        otid,
+                        text,
+                        fail,
+                    },
+                );
+            }
+            UiCommand::Retry => {
+                if self.logged_in && !self.connected {
+                    self.timers
+                        .retain(|(_, a)| !matches!(a, Action::Reconnect(_)));
+                    self.emit(UiEvent::State(ConnState::Connecting));
+                    self.after(Duration::from_millis(800), Action::Connected);
+                }
+            }
+        }
+    }
+
+    fn begin_login(&mut self) {
+        self.logged_in = true;
+        self.emit(UiEvent::State(ConnState::LoadingPage));
+        self.after(Duration::from_millis(500), Action::Connecting);
+    }
+
+    fn fire(&mut self, action: Action) {
+        match action {
+            Action::Connecting => {
+                self.emit(UiEvent::Me {
+                    user_id: MY_ID,
+                    name: MY_NAME.into(),
+                });
+                let summaries = self.threads.iter().map(|t| t.summary.clone()).collect();
+                self.emit(UiEvent::ThreadsUpserted(summaries));
+                self.emit(UiEvent::State(ConnState::Connecting));
+                self.after(Duration::from_millis(900), Action::Connected);
+            }
+            Action::Connected => {
+                let first = !self.connected
+                    && !self
+                        .timers
+                        .iter()
+                        .any(|(_, a)| matches!(a, Action::Incoming));
+                self.connected = true;
+                self.emit(UiEvent::State(ConnState::Connected));
+                if first {
+                    self.emit(UiEvent::Notice(
+                        "Demo mode: all chats and people here are made up.".into(),
+                    ));
+                    let delay = self.incoming_delay();
+                    self.after(delay, Action::Incoming);
+                }
+            }
+            Action::OpenDone(key) => {
+                let Some(t) = self.thread_mut(key) else {
+                    return;
+                };
+                if t.summary.encrypted {
+                    return; // E2EE history is not readable in stage 1.
+                }
+                t.summary.unread = false;
+                let messages = t.messages.clone();
+                let summary = t.summary.clone();
+                self.emit(UiEvent::ThreadsUpserted(vec![summary]));
+                self.emit(UiEvent::MessagesUpserted {
+                    thread: key,
+                    messages,
+                });
+            }
+            Action::OlderDone(key) => {
+                let Some(t) = self.thread_mut(key) else {
+                    return;
+                };
+                let page = t.older.pop().unwrap_or_default();
+                let has_more = !t.older.is_empty();
+                let mut all = page.clone();
+                all.append(&mut t.messages);
+                t.messages = all;
+                if !page.is_empty() {
+                    self.emit(UiEvent::MessagesUpserted {
+                        thread: key,
+                        messages: page,
+                    });
+                }
+                self.emit(UiEvent::OlderLoaded {
+                    thread: key,
+                    has_more,
+                });
+            }
+            Action::SendDone {
+                thread,
+                otid,
+                text,
+                fail,
+            } => self.finish_send(thread, otid, text, fail),
+            Action::Incoming => {
+                if self.connected {
+                    self.incoming();
+                }
+                let delay = self.incoming_delay();
+                self.after(delay, Action::Incoming);
+            }
+            Action::Reconnect(attempt) => {
+                if self.connected || !self.logged_in {
+                    return;
+                }
+                let error = if attempt == 1 {
+                    "connection reset by peer"
+                } else {
+                    "dial wss://gateway.facebook.com: timed out"
+                };
+                self.emit(UiEvent::State(ConnState::Reconnecting {
+                    attempt,
+                    error: error.into(),
+                }));
+                if attempt < 3 {
+                    self.after(
+                        Duration::from_secs(2 * u64::from(attempt)),
+                        Action::Reconnect(attempt + 1),
+                    );
+                }
+            }
+        }
+    }
+
+    fn finish_send(&mut self, thread: ThreadKey, otid: String, text: String, fail: bool) {
+        if fail {
+            let reason = if self.connected {
+                "Demo: every 5th message fails to send."
+            } else {
+                "Not connected."
+            };
+            self.emit(UiEvent::SendResult {
+                thread,
+                otid,
+                result: Err(reason.into()),
+            });
+            return;
+        }
+        let mid = self.mid();
+        let ts = now_ms();
+        let Some(t) = self.thread_mut(thread) else {
+            return;
+        };
+        let msg = ChatMessage {
+            id: mid.clone(),
+            otid: Some(otid.clone()),
+            thread,
+            sender_id: MY_ID,
+            sender_name: MY_NAME.into(),
+            text: text.clone(),
+            timestamp_ms: ts,
+            outgoing: true,
+            pending: false,
+            failed: false,
+            attachments: Vec::new(),
+        };
+        t.messages.push(msg.clone());
+        let you = if t.lang == Lang::Vi { "Bạn" } else { "You" };
+        t.summary.snippet = format!("{you}: {}", first_line(&text));
+        t.summary.last_activity_ms = ts;
+        t.summary.unread = false;
+        let summary = t.summary.clone();
+        self.emit(UiEvent::MessagesUpserted {
+            thread,
+            messages: vec![msg],
+        });
+        self.emit(UiEvent::SendResult {
+            thread,
+            otid,
+            result: Ok(mid),
+        });
+        self.emit(UiEvent::ThreadsUpserted(vec![summary]));
+
+        match text.trim() {
+            "/disconnect" => {
+                self.connected = false;
+                self.after(Duration::from_millis(300), Action::Reconnect(1));
+            }
+            "/expire" => {
+                self.logged_in = false;
+                self.connected = false;
+                self.timers.clear();
+                self.emit(UiEvent::State(ConnState::Failed(
+                    "Session expired: Facebook logged this session out. Log in again.".into(),
+                )));
+            }
+            _ => {}
+        }
+    }
+
+    fn incoming(&mut self) {
+        let candidates: Vec<usize> = (0..self.threads.len())
+            .filter(|&i| !self.threads[i].summary.encrypted)
+            .collect();
+        let idx = candidates[self.rng.below(candidates.len())];
+        let mid = self.mid();
+        let open = self.open;
+        let ts = now_ms();
+        let (who, text, attachment) = {
+            let t = &self.threads[idx];
+            let who = t.people[self.rng.below(t.people.len())].clone();
+            let pool = if t.lang == Lang::Vi {
+                VI_LINES
+            } else {
+                EN_LINES
+            };
+            let text = pool[self.rng.below(pool.len())].to_string();
+            let attachment = (self.rng.below(6) == 0).then(|| photo(t.lang, &mut self.rng));
+            (who, text, attachment)
+        };
+        let t = &mut self.threads[idx];
+        let key = t.summary.key;
+        let (text, attachments) = match attachment {
+            Some(a) => (String::new(), vec![a]),
+            None => (text, Vec::new()),
+        };
+        let msg = ChatMessage {
+            id: mid,
+            otid: None,
+            thread: key,
+            sender_id: who.0,
+            sender_name: who.1.clone(),
+            text: text.clone(),
+            timestamp_ms: ts,
+            outgoing: false,
+            pending: false,
+            failed: false,
+            attachments,
+        };
+        t.messages.push(msg.clone());
+        t.summary.snippet = snippet_for(t.lang, t.summary.is_group, &msg);
+        t.summary.last_activity_ms = ts;
+        t.summary.unread = open != Some(key);
+        let summary = t.summary.clone();
+        tracing::debug!(thread = key, "demo incoming message");
+        self.emit(UiEvent::MessagesUpserted {
+            thread: key,
+            messages: vec![msg],
+        });
+        self.emit(UiEvent::ThreadsUpserted(vec![summary]));
+    }
+
+    fn incoming_delay(&mut self) -> Duration {
+        Duration::from_millis(17_000 + self.rng.below(6_000) as u64)
+    }
+
+    fn thread_mut(&mut self, key: ThreadKey) -> Option<&mut DemoThread> {
+        self.threads.iter_mut().find(|t| t.summary.key == key)
+    }
+
+    fn mid(&mut self) -> String {
+        self.next_mid += 1;
+        format!("mid.$demo{:016x}", self.next_mid ^ 0x5bd1_e995_0000)
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Fake data
+
+    fn make_threads(&mut self) -> Vec<DemoThread> {
+        let now = now_ms();
+        let min = 60_000;
+        let mut out = Vec::new();
+        for (i, spec) in SPECS.iter().enumerate() {
+            let key = 1_000_000_000_000 + i as i64 * 7_919;
+            let people: Vec<(i64, String)> = spec
+                .people
+                .iter()
+                .enumerate()
+                .map(|(j, n)| (200_000 + i as i64 * 100 + j as i64, (*n).to_string()))
+                .collect();
+            let last_ts = now - spec.minutes_ago * min;
+            let mut t = DemoThread {
+                summary: ThreadSummary {
+                    key,
+                    name: spec.name.into(),
+                    snippet: String::new(),
+                    last_activity_ms: last_ts,
+                    unread: spec.unread,
+                    is_group: spec.people.len() > 1,
+                    encrypted: spec.encrypted,
+                    picture_url: None,
+                },
+                lang: spec.lang,
+                people,
+                messages: Vec::new(),
+                older: Vec::new(),
+            };
+            if spec.encrypted {
+                t.summary.snippet = match spec.lang {
+                    Lang::Vi => "Tin nhắn được mã hoá đầu cuối".into(),
+                    Lang::En => "Messages are end-to-end encrypted".into(),
+                };
+                out.push(t);
+                continue;
+            }
+
+            // The latest message is scripted so it matches the snippet.
+            let last = self.scripted_last(&t, spec, last_ts);
+            t.summary.snippet = snippet_for(t.lang, t.summary.is_group, &last);
+            let mut page = self.random_page(&t, last_ts, PAGE_SIZE - 1);
+            page.push(last);
+            let mut oldest = page.first().map_or(last_ts, |m| m.timestamp_ms);
+            t.messages = page;
+            for _ in 0..OLDER_PAGES {
+                let older = self.random_page(&t, oldest, PAGE_SIZE);
+                oldest = older.first().map_or(oldest, |m| m.timestamp_ms);
+                t.older.insert(0, older);
+            }
+            out.push(t);
+        }
+        out
+    }
+
+    fn scripted_last(&mut self, t: &DemoThread, spec: &Spec, ts: i64) -> ChatMessage {
+        let (sender_id, sender_name, outgoing) = match spec.last_from {
+            Some(i) => (t.people[i].0, t.people[i].1.clone(), false),
+            None => (MY_ID, MY_NAME.to_string(), true),
+        };
+        let attachments = match spec.last_attachment {
+            Some(AttachmentKind::Image) => vec![AttachmentSummary {
+                kind: AttachmentKind::Image,
+                title: "IMG_20241214_183012.jpg".into(),
+                url: Some("https://example.com/photos/IMG_20241214_183012.jpg".into()),
+            }],
+            Some(AttachmentKind::File) => vec![AttachmentSummary {
+                kind: AttachmentKind::File,
+                title: "Báo cáo quý 4.pdf".into(),
+                url: Some("https://example.com/files/bao-cao-quy-4.pdf".into()),
+            }],
+            _ => Vec::new(),
+        };
+        ChatMessage {
+            id: self.mid(),
+            otid: None,
+            thread: t.summary.key,
+            sender_id,
+            sender_name,
+            text: spec.last_text.into(),
+            timestamp_ms: ts,
+            outgoing,
+            pending: false,
+            failed: false,
+            attachments,
+        }
+    }
+
+    /// `n` messages ending a little before `before_ms`, oldest first.
+    fn random_page(&mut self, t: &DemoThread, before_ms: i64, n: usize) -> Vec<ChatMessage> {
+        let pool = if t.lang == Lang::Vi {
+            VI_LINES
+        } else {
+            EN_LINES
+        };
+        let long = if t.lang == Lang::Vi { VI_LONG } else { EN_LONG };
+        let mut ts = before_ms;
+        let mut out = Vec::with_capacity(n);
+        let mut last_outgoing = self.rng.below(2) == 0;
+        for _ in 0..n {
+            // Mostly short gaps, sometimes hours.
+            let gap_min = if self.rng.below(7) == 0 {
+                90 + self.rng.below(60 * 20)
+            } else {
+                1 + self.rng.below(9)
+            };
+            ts -= gap_min as i64 * 60_000 + self.rng.below(50_000) as i64;
+            // Runs of messages from the same side, like real chats.
+            let outgoing = if self.rng.below(3) == 0 {
+                !last_outgoing
+            } else {
+                last_outgoing
+            };
+            last_outgoing = outgoing;
+            let (sender_id, sender_name) = if outgoing {
+                (MY_ID, MY_NAME.to_string())
+            } else {
+                t.people[self.rng.below(t.people.len())].clone()
+            };
+            let roll = self.rng.below(14);
+            let (text, attachments) = match roll {
+                0 => (String::new(), vec![photo(t.lang, &mut self.rng)]),
+                1 => (String::new(), vec![other_attachment(t.lang, &mut self.rng)]),
+                2 => (long[self.rng.below(long.len())].to_string(), Vec::new()),
+                _ => (pool[self.rng.below(pool.len())].to_string(), Vec::new()),
+            };
+            out.push(ChatMessage {
+                id: self.mid(),
+                otid: None,
+                thread: t.summary.key,
+                sender_id,
+                sender_name,
+                text,
+                timestamp_ms: ts,
+                outgoing,
+                pending: false,
+                failed: false,
+                attachments,
+            });
+        }
+        out.reverse();
+        out
+    }
+}
+
+fn snippet_for(lang: Lang, is_group: bool, m: &ChatMessage) -> String {
+    let who = if m.outgoing {
+        if lang == Lang::Vi { "Bạn" } else { "You" }.to_string()
+    } else {
+        m.sender_name
+            .split_whitespace()
+            .last()
+            .unwrap_or(&m.sender_name)
+            .to_string()
+    };
+    if m.text.is_empty()
+        && let Some(a) = m.attachments.first()
+    {
+        let what = match (lang, a.kind) {
+            (Lang::Vi, AttachmentKind::Image) => "đã gửi một ảnh.",
+            (Lang::Vi, AttachmentKind::Video) => "đã gửi một video.",
+            (Lang::Vi, AttachmentKind::Sticker) => "đã gửi một nhãn dán.",
+            (Lang::Vi, _) => "đã gửi một tệp đính kèm.",
+            (Lang::En, AttachmentKind::Image) => "sent a photo.",
+            (Lang::En, AttachmentKind::Video) => "sent a video.",
+            (Lang::En, AttachmentKind::Sticker) => "sent a sticker.",
+            (Lang::En, _) => "sent an attachment.",
+        };
+        return format!("{who} {what}");
+    }
+    let text = first_line(&m.text);
+    if m.outgoing || is_group {
+        format!("{who}: {text}")
+    } else {
+        text.to_string()
+    }
+}
+
+fn first_line(s: &str) -> &str {
+    s.lines().next().unwrap_or("")
+}
+
+fn photo(lang: Lang, rng: &mut Rng) -> AttachmentSummary {
+    let n = 1000 + rng.below(9000);
+    let title = match lang {
+        Lang::Vi => format!("Ảnh {n}.jpg"),
+        Lang::En => format!("IMG_{n}.jpg"),
+    };
+    AttachmentSummary {
+        kind: AttachmentKind::Image,
+        url: Some(format!("https://example.com/photos/{n}.jpg")),
+        title,
+    }
+}
+
+fn other_attachment(lang: Lang, rng: &mut Rng) -> AttachmentSummary {
+    let vi = lang == Lang::Vi;
+    match rng.below(5) {
+        0 => AttachmentSummary {
+            kind: AttachmentKind::Link,
+            title: "Rust 1.88.0 is out".into(),
+            url: Some("https://blog.rust-lang.org/".into()),
+        },
+        1 => AttachmentSummary {
+            kind: AttachmentKind::File,
+            title: if vi {
+                "Lịch trình Đà Lạt.pdf"
+            } else {
+                "Trip itinerary.pdf"
+            }
+            .into(),
+            url: Some("https://example.com/files/itinerary.pdf".into()),
+        },
+        2 => AttachmentSummary {
+            kind: AttachmentKind::Audio,
+            title: if vi {
+                "Tin nhắn thoại (0:14)"
+            } else {
+                "Voice message (0:14)"
+            }
+            .into(),
+            url: Some("https://example.com/audio/voice.mp4".into()),
+        },
+        3 => AttachmentSummary {
+            kind: AttachmentKind::Video,
+            title: "VID_20241130.mp4".into(),
+            url: Some("https://example.com/videos/VID_20241130.mp4".into()),
+        },
+        _ => AttachmentSummary {
+            kind: AttachmentKind::Sticker,
+            title: if vi {
+                "Nhãn dán"
+            } else {
+                "Thumbs up sticker"
+            }
+            .into(),
+            url: None,
+        },
+    }
+}
+
+struct Spec {
+    name: &'static str,
+    lang: Lang,
+    /// Other participants; more than one makes it a group.
+    people: &'static [&'static str],
+    minutes_ago: i64,
+    unread: bool,
+    encrypted: bool,
+    /// Index into `people` of who sent the last message, `None` for me.
+    last_from: Option<usize>,
+    last_text: &'static str,
+    last_attachment: Option<AttachmentKind>,
+}
+
+const SPECS: &[Spec] = &[
+    Spec {
+        name: "Nguyễn Thị Hằng",
+        lang: Lang::Vi,
+        people: &["Nguyễn Thị Hằng"],
+        minutes_ago: 2,
+        unread: true,
+        encrypted: false,
+        last_from: Some(0),
+        last_text: "Tối nay đi ăn phở không? 🍜",
+        last_attachment: None,
+    },
+    Spec {
+        name: "Gia đình 🏠",
+        lang: Lang::Vi,
+        people: &["Mẹ", "Bố", "Chị Hương"],
+        minutes_ago: 14,
+        unread: false,
+        encrypted: false,
+        last_from: Some(0),
+        last_text: "Nhớ mặc áo ấm nhé con, mai trời rét đấy",
+        last_attachment: None,
+    },
+    Spec {
+        name: "Sarah Johnson",
+        lang: Lang::En,
+        people: &["Sarah Johnson"],
+        minutes_ago: 38,
+        unread: false,
+        encrypted: false,
+        last_from: None,
+        last_text: "See you at 3pm then!",
+        last_attachment: None,
+    },
+    Spec {
+        name: "Team Rust Hà Nội",
+        lang: Lang::Vi,
+        people: &["Đỗ Minh Tuấn", "Vũ Thu Trang", "Hoàng Long", "Ngô Bảo Châu"],
+        minutes_ago: 65,
+        unread: true,
+        encrypted: false,
+        last_from: Some(0),
+        last_text: "",
+        last_attachment: Some(AttachmentKind::Image),
+    },
+    Spec {
+        name: "Trần Văn Đức",
+        lang: Lang::Vi,
+        people: &["Trần Văn Đức"],
+        minutes_ago: 160,
+        unread: false,
+        encrypted: true,
+        last_from: Some(0),
+        last_text: "",
+        last_attachment: None,
+    },
+    Spec {
+        name: "Book club 📚",
+        lang: Lang::En,
+        people: &["Emma Wilson", "Lucas Martin", "Priya Patel"],
+        minutes_ago: 5 * 60,
+        unread: false,
+        encrypted: false,
+        last_from: Some(0),
+        last_text: "Next pick: Piranesi. Thoughts?",
+        last_attachment: None,
+    },
+    Spec {
+        name: "Lê Hoàng Phúc",
+        lang: Lang::Vi,
+        people: &["Lê Hoàng Phúc"],
+        minutes_ago: 9 * 60,
+        unread: false,
+        encrypted: false,
+        last_from: None,
+        last_text: "Ok anh, để em xem lại rồi báo anh sau nhé",
+        last_attachment: None,
+    },
+    Spec {
+        name: "Mai Phương",
+        lang: Lang::Vi,
+        people: &["Mai Phương"],
+        minutes_ago: 26 * 60,
+        unread: true,
+        encrypted: false,
+        last_from: Some(0),
+        last_text: "Cảm ơn bạn nhiều nha! Hôm nào mình mời cà phê ☕",
+        last_attachment: None,
+    },
+    Spec {
+        name: "Weekend hiking crew",
+        lang: Lang::En,
+        people: &["Tom Becker", "Aisha Khan", "Jonas Berg", "Chloé Dubois"],
+        minutes_ago: 3 * 24 * 60,
+        unread: false,
+        encrypted: false,
+        last_from: Some(0),
+        last_text: "Weather looks great for Saturday ⛰️",
+        last_attachment: None,
+    },
+    Spec {
+        name: "David Kim",
+        lang: Lang::En,
+        people: &["David Kim"],
+        minutes_ago: 6 * 24 * 60,
+        unread: false,
+        encrypted: false,
+        last_from: Some(0),
+        last_text: "Haha that's hilarious 😂",
+        last_attachment: None,
+    },
+    Spec {
+        name: "Lớp 12A1 – Hội cựu học sinh",
+        lang: Lang::Vi,
+        people: &[
+            "Phạm Thu Thảo",
+            "Bùi Quang Vinh",
+            "Lý Thanh Tâm",
+            "Đặng Gia Hân",
+        ],
+        minutes_ago: 12 * 24 * 60,
+        unread: false,
+        encrypted: false,
+        last_from: Some(0),
+        last_text: "Họp lớp 20/12 ở nhà hàng Sen nhé mọi người, nhớ xác nhận giúp mình!",
+        last_attachment: None,
+    },
+    Spec {
+        name: "Phạm Quốc Bảo",
+        lang: Lang::Vi,
+        people: &["Phạm Quốc Bảo"],
+        minutes_ago: 40 * 24 * 60,
+        unread: false,
+        encrypted: false,
+        last_from: None,
+        last_text: "",
+        last_attachment: Some(AttachmentKind::File),
+    },
+];
+
+const VI_LINES: &[&str] = &[
+    "Chào bạn, dạo này thế nào?",
+    "Mình vừa đi làm về 😅",
+    "Cuối tuần này rảnh không?",
+    "Để mình xem lịch đã nhé",
+    "Ok, hẹn gặp lúc 7 giờ tối nhé!",
+    "Hôm nay trời Hà Nội lạnh quá 🥶",
+    "Bạn ăn tối chưa?",
+    "Chưa, đang định gọi đồ ăn",
+    "Gửi mình file báo cáo với",
+    "Cảm ơn nhiều nha 🙏",
+    "Haha đúng rồi đó",
+    "Tuần sau mình vào Sài Gòn",
+    "Nhớ mang áo khoác nhé",
+    "Mình đặt bàn ở quán phở Thìn rồi",
+    "Được đó, nghe hấp dẫn ghê",
+    "Đừng quên sinh nhật mẹ thứ Bảy này nha",
+    "Ừ, mình nhớ mà",
+    "Có ai thấy chìa khoá xe của mình không?",
+    "Tối nay xem bóng đá không? ⚽",
+    "Việt Nam thắng rồi!!! 🎉",
+    "Sáng mai mấy giờ xuất phát?",
+    "Khoảng 6 rưỡi nhé, đi sớm cho đỡ tắc đường",
+    "Tuyệt vời 👍",
+    "Mình đang ở quán cà phê đầu ngõ",
+];
+
+const VI_LONG: &[&str] = &[
+    "Mình nghĩ là chúng ta nên xuất phát sớm hơn một chút, khoảng 6 giờ sáng, để tránh nắng \
+     và kịp xuống núi trước khi trời tối. Mọi người thấy sao?",
+    "Hôm qua mình đọc được một bài viết rất hay về cách nấu phở bò chuẩn vị Hà Nội: \
+     nước dùng phải ninh xương ít nhất 8 tiếng,\nquế và hồi nướng thơm trước khi cho vào.",
+];
+
+const EN_LINES: &[&str] = &[
+    "Hey! How's it going?",
+    "Running 10 minutes late, sorry!",
+    "Did you see the game last night?",
+    "Let's grab coffee tomorrow ☕",
+    "Sounds good to me",
+    "Can you send me the slides?",
+    "Sure, give me a sec",
+    "That's hilarious 😂",
+    "Happy birthday!! 🎂",
+    "I'll be there at 3pm",
+    "Have you tried the new ramen place?",
+    "Not yet, is it good?",
+    "Absolutely, best broth in town",
+    "Thanks for your help today 🙏",
+    "No worries at all",
+    "What time works for you?",
+    "Weekend plans?",
+    "Probably hiking if the weather holds",
+    "Just landed ✈️",
+    "Welcome back!",
+    "On my way",
+    "👍",
+];
+
+const EN_LONG: &[&str] = &[
+    "Quick update: the venue confirmed our booking for Saturday, but they need the final \
+     headcount by Thursday evening. Can everyone reply here so I can send it over?",
+    "I finally finished the book. The ending was not what I expected at all,\n\
+     and I'm still thinking about it. Let's talk about it on Sunday!",
+];
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// xorshift64*: deterministic enough for fake data, no API churn.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        if n == 0 {
+            0
+        } else {
+            (self.next() % n as u64) as usize
+        }
+    }
+}

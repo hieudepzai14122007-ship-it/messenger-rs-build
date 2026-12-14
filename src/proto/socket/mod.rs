@@ -1,0 +1,520 @@
+//! Lightspeed requests sent over the DGW socket: tasks (send a message, fetch
+//! threads, ...), database sync queries, and the request envelope around them.
+//!
+//! The JSON shapes follow mautrix-meta's `pkg/messagix/socket` (AGPL-3.0): field
+//! names, field order and which fields are omitted when empty all matter, because
+//! the server validates them.
+
+use std::sync::atomic::{AtomicI64, AtomicU16, Ordering};
+
+use serde::{Deserialize, Serialize};
+
+use crate::model::ThreadKey;
+
+/// Activity timestamp that means "newest first, start from the top".
+pub const TOP_OF_INBOX_TS: i64 = 9_999_999_999_999;
+
+/// `source` of a send task: sent from an open chat in the inbox.
+pub const SOURCE_MESSENGER_INBOX_IN_THREAD: i64 = 65537;
+/// `send_type` values.
+pub const SEND_TYPE_TEXT: i64 = 1;
+#[allow(dead_code)] // stage 2 (photos and videos)
+pub const SEND_TYPE_MEDIA: i64 = 3;
+/// `initiating_source`: the Facebook inbox.
+pub const INITIATING_SOURCE_FACEBOOK_INBOX: i64 = 1;
+
+/// Lightspeed request `type`: task batch, answered with a table.
+pub const LS_TYPE_TASKS: u8 = 3;
+/// Lightspeed request `type`: stateless task, no answer.
+#[allow(dead_code)] // used by stateless tasks (typing indicators, stage 2)
+pub const LS_TYPE_STATELESS: u8 = 4;
+/// Database query that carries sync params.
+pub const LS_TYPE_DB_SYNC_PARAMS: u8 = 1;
+/// Database query that carries a cursor.
+pub const LS_TYPE_DB_CURSOR: u8 = 2;
+
+/// Unix time in milliseconds.
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Epoch id used by every payload: (unix ms << 22) | 22 random bits.
+pub fn epoch_id() -> i64 {
+    (now_ms() << 22) | (rand::random::<u32>() & 0x3f_ffff) as i64
+}
+
+/// One kind of task: a label (numeric string), a queue and a JSON payload.
+pub trait Task: Serialize {
+    fn label(&self) -> &'static str;
+    fn queue_name(&self) -> String;
+}
+
+/// Send a message (text for now; media in stage 2).
+#[derive(Debug, Clone, Serialize)]
+pub struct SendMessageTask {
+    pub thread_id: i64,
+    #[serde(with = "i64_as_string")]
+    pub otid: i64,
+    pub source: i64,
+    pub send_type: i64,
+    #[serde(rename = "attachment_fbids", skip_serializing_if = "Vec::is_empty")]
+    pub attachment_fbids: Vec<i64>,
+    pub sync_group: i64,
+    #[serde(rename = "reply_metadata", skip_serializing_if = "Option::is_none")]
+    pub reply_metadata: Option<ReplyMetadata>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mention_data: Option<MentionData>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub text: String,
+    #[serde(skip_serializing_if = "is_zero_i32")]
+    pub hot_emoji_size: i32,
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub sticker_id: i64,
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub initiating_source: i64,
+    pub skip_url_preview_gen: i32,
+    pub text_has_links: i32,
+    #[serde(skip_serializing_if = "is_zero_i32")]
+    pub strip_forwarded_msg_caption: i32,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub forwarded_msg_id: String,
+    pub multitab_env: i32,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub url: String,
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub attribution_app_id: i64,
+}
+
+impl SendMessageTask {
+    /// A plain text message, with the same defaults the web client uses.
+    pub fn text(thread: ThreadKey, otid: i64, text: impl Into<String>) -> Self {
+        Self {
+            thread_id: thread,
+            otid,
+            source: SOURCE_MESSENGER_INBOX_IN_THREAD,
+            send_type: SEND_TYPE_TEXT,
+            attachment_fbids: Vec::new(),
+            sync_group: 1,
+            reply_metadata: None,
+            mention_data: None,
+            text: text.into(),
+            hot_emoji_size: 0,
+            sticker_id: 0,
+            initiating_source: INITIATING_SOURCE_FACEBOOK_INBOX,
+            skip_url_preview_gen: 0,
+            text_has_links: 0,
+            strip_forwarded_msg_caption: 0,
+            forwarded_msg_id: String::new(),
+            multitab_env: 0,
+            url: String::new(),
+            attribution_app_id: 0,
+        }
+    }
+}
+
+impl Task for SendMessageTask {
+    fn label(&self) -> &'static str {
+        "46"
+    }
+    fn queue_name(&self) -> String {
+        self.thread_id.to_string()
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ReplyMetadata {
+    pub reply_source_id: String,
+    pub reply_source_type: i64,
+    pub reply_type: i64,
+}
+
+/// Comma-separated lists, one entry per mention.
+#[derive(Debug, Clone, Serialize)]
+pub struct MentionData {
+    pub mention_ids: String,
+    pub mention_offsets: String,
+    pub mention_lengths: String,
+    pub mention_types: String,
+}
+
+/// Mark a thread read up to a timestamp.
+#[derive(Debug, Clone, Serialize)]
+pub struct ThreadMarkReadTask {
+    pub thread_id: i64,
+    pub last_read_watermark_ts: i64,
+    pub sync_group: i64,
+}
+
+impl Task for ThreadMarkReadTask {
+    fn label(&self) -> &'static str {
+        "21"
+    }
+    fn queue_name(&self) -> String {
+        self.thread_id.to_string()
+    }
+}
+
+/// Fetch a page of messages older than a reference message.
+#[derive(Debug, Clone, Serialize)]
+pub struct FetchMessagesTask {
+    pub thread_key: i64,
+    pub direction: i64,
+    pub reference_timestamp_ms: i64,
+    pub reference_message_id: String,
+    pub sync_group: i64,
+    pub cursor: String,
+}
+
+impl Task for FetchMessagesTask {
+    fn label(&self) -> &'static str {
+        "228"
+    }
+    fn queue_name(&self) -> String {
+        format!("mrq.{}", self.thread_key)
+    }
+}
+
+/// Load a thread that has no messages locally (used instead of FetchMessagesTask
+/// when there is no reference message yet).
+#[derive(Debug, Clone, Serialize)]
+pub struct CreateThreadTask {
+    pub thread_fbid: i64,
+    pub force_upsert: i32,
+    pub use_open_messenger_transport: i32,
+    pub sync_group: i32,
+    pub metadata_only: i32,
+    pub preview_only: i32,
+}
+
+impl CreateThreadTask {
+    pub fn new(thread: ThreadKey) -> Self {
+        Self {
+            thread_fbid: thread,
+            force_upsert: 0,
+            use_open_messenger_transport: 0,
+            sync_group: 1,
+            metadata_only: 0,
+            preview_only: 0,
+        }
+    }
+}
+
+impl Task for CreateThreadTask {
+    fn label(&self) -> &'static str {
+        "209"
+    }
+    fn queue_name(&self) -> String {
+        self.thread_fbid.to_string()
+    }
+}
+
+/// Fetch a page of threads (chat list).
+#[derive(Debug, Clone, Serialize)]
+pub struct FetchThreadsTask {
+    pub is_after: i32,
+    pub parent_thread_key: i64,
+    pub reference_thread_key: i64,
+    pub reference_activity_timestamp: i64,
+    pub additional_pages_to_fetch: i32,
+    /// A cursor string, or null.
+    pub cursor: Option<String>,
+    pub messaging_tag: Option<String>,
+    pub sync_group: i64,
+}
+
+impl Task for FetchThreadsTask {
+    fn label(&self) -> &'static str {
+        "145"
+    }
+    fn queue_name(&self) -> String {
+        "trq".to_string()
+    }
+}
+
+/// One task inside a task batch.
+#[derive(Debug, Clone, Serialize)]
+pub struct TaskData {
+    pub failure_count: Option<i64>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub payload: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub queue_name: String,
+    pub task_id: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct TaskPayload<'a> {
+    epoch_id: i64,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    data_trace_id: &'a str,
+    #[serde(skip_serializing_if = "<[TaskData]>::is_empty")]
+    tasks: &'a [TaskData],
+    version_id: String,
+}
+
+/// Database sync query (the init payload of a persistent stream).
+#[derive(Debug, Clone, Serialize)]
+pub struct DatabaseQuery {
+    pub database: i64,
+    pub last_applied_cursor: Option<String>,
+    pub sync_params: Option<String>,
+    pub epoch_id: i64,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub data_trace_id: String,
+    /// Raw JSON number (the LS schema version).
+    pub version: serde_json::Number,
+    pub failure_count: Option<i64>,
+}
+
+/// Envelope of every Lightspeed request sent over the socket.
+#[derive(Debug, Clone, Serialize)]
+struct LsRequest<'a> {
+    app_id: &'a str,
+    payload: &'a str,
+    request_id: u16,
+    #[serde(rename = "type")]
+    kind: u8,
+}
+
+/// A response frame: `payload` is a JSON string with the `steps`, `sp` its dependencies.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct PublishResponse {
+    #[serde(default)]
+    pub request_id: i64,
+    #[serde(default)]
+    pub payload: String,
+    #[serde(default)]
+    pub sp: Vec<String>,
+    #[serde(default)]
+    #[allow(dead_code)] // part of the frame; not needed by the client
+    pub target: i64,
+}
+
+impl PublishResponse {
+    pub fn parse_frame(frame: &[u8]) -> serde_json::Result<Self> {
+        serde_json::from_slice(frame)
+    }
+}
+
+/// Counters shared by every request of one client: request (packet) ids and task ids.
+#[derive(Debug, Default)]
+pub struct Counters {
+    packets: AtomicU16,
+    tasks: AtomicI64,
+}
+
+impl Counters {
+    /// Next request id; never 0.
+    pub fn next_request_id(&self) -> u16 {
+        loop {
+            let id = self.packets.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            if id != 0 {
+                return id;
+            }
+        }
+    }
+
+    pub fn next_task_id(&self) -> i64 {
+        self.tasks.fetch_add(1, Ordering::Relaxed) + 1
+    }
+}
+
+/// Collects tasks into one batch payload.
+pub struct TaskBatch<'c> {
+    counters: &'c Counters,
+    tasks: Vec<TaskData>,
+}
+
+impl<'c> TaskBatch<'c> {
+    pub fn new(counters: &'c Counters) -> Self {
+        Self {
+            counters,
+            tasks: Vec::new(),
+        }
+    }
+
+    /// Add a task and return its task id.
+    pub fn add<T: Task>(&mut self, task: &T) -> i64 {
+        let task_id = self.counters.next_task_id();
+        self.tasks.push(TaskData {
+            failure_count: None,
+            label: task.label().to_string(),
+            payload: serde_json::to_string(task).expect("task payloads always serialize"),
+            queue_name: task.queue_name(),
+            task_id,
+        });
+        task_id
+    }
+
+    /// The batch payload JSON (`{"epoch_id":..,"tasks":[..],"version_id":".."}`).
+    pub fn finish(self, version_id: i64) -> String {
+        let payload = TaskPayload {
+            epoch_id: epoch_id(),
+            data_trace_id: "",
+            tasks: &self.tasks,
+            version_id: version_id.to_string(),
+        };
+        serde_json::to_string(&payload).expect("task batch always serializes")
+    }
+}
+
+#[allow(dead_code)] // stage 2
+/// Payload of a stateless task (request type 4): `{"label","payload","version"}`.
+pub fn stateless_task<T: Task>(task: &T, version_id: i64) -> String {
+    #[derive(Serialize)]
+    struct Stateless<'a> {
+        label: &'a str,
+        payload: String,
+        version: i64,
+    }
+    serde_json::to_string(&Stateless {
+        label: task.label(),
+        payload: serde_json::to_string(task).expect("task payloads always serialize"),
+        version: version_id,
+    })
+    .expect("stateless task always serializes")
+}
+
+/// Wrap a payload in the Lightspeed request envelope. Returns the bytes and the request id.
+pub fn encode_ls_request(
+    counters: &Counters,
+    app_id: &str,
+    payload: &str,
+    kind: u8,
+) -> (Vec<u8>, u16) {
+    let request_id = counters.next_request_id();
+    let req = LsRequest {
+        app_id,
+        payload,
+        request_id,
+        kind,
+    };
+    (
+        serde_json::to_vec(&req).expect("request always serializes"),
+        request_id,
+    )
+}
+
+fn is_zero_i32(v: &i32) -> bool {
+    *v == 0
+}
+
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
+}
+
+/// Go's `json:",string"` on an int64: written as a JSON string.
+mod i64_as_string {
+    use serde::Serializer;
+
+    pub fn serialize<S: Serializer>(v: &i64, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(v)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn send_text_task_json_matches_web_client_shape() {
+        let t = SendMessageTask::text(123, 7_000_000_000_000_000_001, "hi");
+        let json = serde_json::to_string(&t).unwrap();
+        assert_eq!(
+            json,
+            r#"{"thread_id":123,"otid":"7000000000000000001","source":65537,"send_type":1,"sync_group":1,"text":"hi","initiating_source":1,"skip_url_preview_gen":0,"text_has_links":0,"multitab_env":0}"#
+        );
+        assert_eq!(t.queue_name(), "123");
+        assert_eq!(t.label(), "46");
+    }
+
+    #[test]
+    fn fetch_threads_task_keeps_nulls() {
+        let t = FetchThreadsTask {
+            is_after: 0,
+            parent_thread_key: -1,
+            reference_thread_key: 0,
+            reference_activity_timestamp: TOP_OF_INBOX_TS,
+            additional_pages_to_fetch: 0,
+            cursor: None,
+            messaging_tag: None,
+            sync_group: 95,
+        };
+        assert_eq!(
+            serde_json::to_string(&t).unwrap(),
+            r#"{"is_after":0,"parent_thread_key":-1,"reference_thread_key":0,"reference_activity_timestamp":9999999999999,"additional_pages_to_fetch":0,"cursor":null,"messaging_tag":null,"sync_group":95}"#
+        );
+        assert_eq!(t.queue_name(), "trq");
+    }
+
+    #[test]
+    fn batch_and_envelope() {
+        let c = Counters::default();
+        let mut b = TaskBatch::new(&c);
+        let id = b.add(&ThreadMarkReadTask {
+            thread_id: 5,
+            last_read_watermark_ts: 10,
+            sync_group: 1,
+        });
+        assert_eq!(id, 1);
+        let payload = b.finish(42);
+        let v: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(v["version_id"], "42");
+        assert!(v.get("data_trace_id").is_none());
+        let task = &v["tasks"][0];
+        assert_eq!(task["failure_count"], serde_json::Value::Null);
+        assert_eq!(task["label"], "21");
+        assert_eq!(task["queue_name"], "5");
+        assert_eq!(task["task_id"], 1);
+        assert_eq!(
+            task["payload"],
+            r#"{"thread_id":5,"last_read_watermark_ts":10,"sync_group":1}"#
+        );
+        let keys: Vec<_> = v.as_object().unwrap().keys().cloned().collect();
+        assert_eq!(keys.len(), 3);
+
+        let (req, rid) = encode_ls_request(&c, "123", &payload, LS_TYPE_TASKS);
+        assert_eq!(rid, 1);
+        let r: serde_json::Value = serde_json::from_slice(&req).unwrap();
+        assert_eq!(r["app_id"], "123");
+        assert_eq!(r["type"], 3);
+        assert_eq!(r["request_id"], 1);
+        assert_eq!(r["payload"], payload);
+    }
+
+    #[test]
+    fn request_ids_skip_zero() {
+        let c = Counters::default();
+        c.packets.store(u16::MAX, Ordering::Relaxed);
+        assert_eq!(c.next_request_id(), 1);
+    }
+
+    #[test]
+    fn database_query_shape() {
+        let q = DatabaseQuery {
+            database: 1,
+            last_applied_cursor: Some("abc".into()),
+            sync_params: None,
+            epoch_id: 9,
+            data_trace_id: String::new(),
+            version: serde_json::Number::from(7i64),
+            failure_count: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&q).unwrap(),
+            r#"{"database":1,"last_applied_cursor":"abc","sync_params":null,"epoch_id":9,"version":7,"failure_count":null}"#
+        );
+    }
+
+    #[test]
+    fn epoch_id_has_time_in_high_bits() {
+        let e = epoch_id();
+        let ms = e >> 22;
+        assert!((now_ms() - ms).abs() < 5_000);
+    }
+}

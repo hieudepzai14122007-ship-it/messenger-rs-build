@@ -1,0 +1,144 @@
+//! messenger-native: a native Messenger client (egui, no webview).
+//!
+//! `messenger-native`          real backend
+//! `messenger-native --demo`   fake data, no network (for trying out the UI)
+
+// Release builds on Windows are GUI apps: no console window behind the main window.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod backend;
+mod model;
+mod proto;
+mod ui;
+
+use std::path::PathBuf;
+
+use tracing_subscriber::EnvFilter;
+use tracing_subscriber::Layer as _;
+use tracing_subscriber::layer::SubscriberExt as _;
+use tracing_subscriber::util::SubscriberInitExt as _;
+
+/// Which backend feeds the UI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Real,
+    /// `--demo`: fake session, already logged in.
+    Demo,
+    /// `--demo-login` (hidden): fake session that starts at the login screen.
+    DemoLogin,
+}
+
+fn main() -> eframe::Result {
+    let mut mode = Mode::Real;
+    for arg in std::env::args().skip(1) {
+        match arg.as_str() {
+            "--demo" => mode = Mode::Demo,
+            "--demo-login" => mode = Mode::DemoLogin,
+            "-h" | "--help" => {
+                println!(
+                    "Usage: messenger-native [--demo]\n\n  --demo   run with fake data (no network)\n\n\
+                     Logs go to stderr and to {}.\nSet MESSENGER_LOG (e.g. MESSENGER_LOG=debug) to change the log level.",
+                    log_file_path()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "(no data dir)".into())
+                );
+                return Ok(());
+            }
+            other => eprintln!("messenger-native: ignoring unknown argument {other:?}"),
+        }
+    }
+
+    init_logging();
+    tracing::info!(version = env!("CARGO_PKG_VERSION"), ?mode, "starting");
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Messenger (native)")
+            .with_app_id("messenger-native")
+            .with_inner_size([1000.0, 700.0])
+            .with_min_inner_size([640.0, 420.0]),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "Messenger (native)",
+        options,
+        Box::new(move |cc| {
+            let ctx = cc.egui_ctx.clone();
+            let (tx, rx) = match mode {
+                Mode::Real => backend::spawn(ctx),
+                Mode::Demo => backend::demo::spawn(ctx),
+                Mode::DemoLogin => backend::demo::spawn_logged_out(ctx),
+            };
+            Ok(Box::new(ui::App::new(cc, tx, rx)))
+        }),
+    )
+}
+
+/// `<data dir>/messenger-native/messenger-native.log`
+fn log_file_path() -> Option<PathBuf> {
+    Some(
+        dirs::data_local_dir()?
+            .join("messenger-native")
+            .join("messenger-native.log"),
+    )
+}
+
+/// Logs go to stderr and to a file users can attach to bug reports.
+/// Level from `MESSENGER_LOG` (default `info,messenger_native=debug`; never cookies, tokens or message text), e.g. `MESSENGER_LOG=debug,winit=warn`.
+fn init_logging() {
+    let filter = || {
+        EnvFilter::try_from_env("MESSENGER_LOG")
+            .unwrap_or_else(|_| EnvFilter::new("info,messenger_native=debug"))
+    };
+
+    let stderr_layer = tracing_subscriber::fmt::layer()
+        .with_writer(std::io::stderr)
+        .with_filter(filter());
+
+    let mut file_error = None;
+    let file_layer = log_file_path().and_then(|path| match open_log_file(&path) {
+        Ok(file) => Some(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(std::sync::Mutex::new(file))
+                .with_filter(filter()),
+        ),
+        Err(err) => {
+            file_error = Some(format!("{}: {err}", path.display()));
+            None
+        }
+    });
+
+    if tracing_subscriber::registry()
+        .with(stderr_layer)
+        .with(file_layer)
+        .try_init()
+        .is_err()
+    {
+        eprintln!("messenger-native: logging was already initialised");
+    }
+    match file_error {
+        Some(err) => tracing::warn!("cannot open the log file {err}"),
+        None => {
+            if let Some(path) = log_file_path() {
+                tracing::info!("logging to {}", path.display());
+            }
+        }
+    }
+}
+
+/// Opens the log file for appending; keeps one previous file when it grows past 5 MB.
+fn open_log_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    const MAX_LEN: u64 = 5 * 1024 * 1024;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    if std::fs::metadata(path).is_ok_and(|m| m.len() > MAX_LEN) {
+        let _ = std::fs::rename(path, path.with_extension("log.old"));
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+}
