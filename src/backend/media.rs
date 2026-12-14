@@ -1,0 +1,536 @@
+//! Media helpers: what kind of file is being sent, decoding images for display, and
+//! downloading photos and videos to open or save them.
+
+use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use image::{DynamicImage, ImageDecoder, ImageReader};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::Semaphore;
+
+use crate::model::{AttachmentKind, DecodedImage, ImageKey, MediaSource, UiEvent};
+
+/// Messenger refuses attachments above 25 MB.
+pub const MAX_UPLOAD_BYTES: u64 = 25 * 1024 * 1024;
+/// Images bigger than this are not decoded for display.
+const MAX_IMAGE_BYTES: u64 = 40 * 1024 * 1024;
+/// Videos and photos downloaded to open or save.
+const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
+/// Images downloaded and decoded at the same time.
+const PARALLEL_IMAGES: usize = 4;
+
+/// The MIME type and attachment kind of a file we are about to send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileType {
+    pub kind: AttachmentKind,
+    pub mime: &'static str,
+}
+
+impl FileType {
+    const fn new(kind: AttachmentKind, mime: &'static str) -> Self {
+        Self { kind, mime }
+    }
+}
+
+/// Recognise a file from its first bytes, falling back to its extension.
+pub fn detect(path: &Path, head: &[u8]) -> FileType {
+    use AttachmentKind::{Audio, File, Image, Video};
+    let at = |i: usize, s: &[u8]| head.get(i..i + s.len()) == Some(s);
+    if at(0, b"\xff\xd8\xff") {
+        return FileType::new(Image, "image/jpeg");
+    }
+    if at(0, b"\x89PNG\r\n\x1a\n") {
+        return FileType::new(Image, "image/png");
+    }
+    if at(0, b"GIF87a") || at(0, b"GIF89a") {
+        return FileType::new(Image, "image/gif");
+    }
+    if at(0, b"RIFF") && at(8, b"WEBP") {
+        return FileType::new(Image, "image/webp");
+    }
+    if at(0, b"RIFF") && at(8, b"AVI ") {
+        return FileType::new(Video, "video/x-msvideo");
+    }
+    if at(4, b"ftyp") {
+        let brand = head.get(8..12).unwrap_or_default();
+        return match brand {
+            b"heic" | b"heix" | b"heim" | b"heis" | b"mif1" | b"msf1" => {
+                FileType::new(Image, "image/heic")
+            }
+            b"avif" | b"avis" => FileType::new(Image, "image/avif"),
+            b"qt  " => FileType::new(Video, "video/quicktime"),
+            b"M4A " | b"M4B " => FileType::new(Audio, "audio/mp4"),
+            b"3gp4" | b"3gp5" | b"3gp6" | b"3g2a" => FileType::new(Video, "video/3gpp"),
+            _ => FileType::new(Video, "video/mp4"),
+        };
+    }
+    if at(0, b"\x1a\x45\xdf\xa3") {
+        let mkv = extension(path).as_deref() == Some("mkv");
+        return FileType::new(
+            Video,
+            if mkv {
+                "video/x-matroska"
+            } else {
+                "video/webm"
+            },
+        );
+    }
+    match extension(path).as_deref() {
+        Some("jpg" | "jpeg") => FileType::new(Image, "image/jpeg"),
+        Some("png") => FileType::new(Image, "image/png"),
+        Some("gif") => FileType::new(Image, "image/gif"),
+        Some("webp") => FileType::new(Image, "image/webp"),
+        Some("heic" | "heif") => FileType::new(Image, "image/heic"),
+        Some("mp4" | "m4v") => FileType::new(Video, "video/mp4"),
+        Some("mov") => FileType::new(Video, "video/quicktime"),
+        Some("webm") => FileType::new(Video, "video/webm"),
+        Some("mkv") => FileType::new(Video, "video/x-matroska"),
+        Some("mp3") => FileType::new(Audio, "audio/mpeg"),
+        Some("m4a") => FileType::new(Audio, "audio/mp4"),
+        Some("pdf") => FileType::new(File, "application/pdf"),
+        Some("txt") => FileType::new(File, "text/plain"),
+        Some("zip") => FileType::new(File, "application/zip"),
+        _ => FileType::new(File, "application/octet-stream"),
+    }
+}
+
+fn extension(path: &Path) -> Option<String> {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+}
+
+/// Pixel size of an image file from its header, without decoding it.
+pub fn image_dimensions(path: &Path) -> Option<(u32, u32)> {
+    ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()
+}
+
+/// Decode an image (EXIF rotation applied) and shrink it so no side exceeds `max_side`.
+pub fn decode(bytes: &[u8], max_side: u32) -> Result<DecodedImage> {
+    let reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .context("reading the image")?;
+    let mut decoder = reader.into_decoder().context("unsupported image format")?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16_384);
+    limits.max_image_height = Some(16_384);
+    limits.max_alloc = Some(512 * 1024 * 1024);
+    decoder
+        .set_limits(limits)
+        .context("image too large to show")?;
+    let orientation = decoder.orientation().ok();
+    let mut img = DynamicImage::from_decoder(decoder).context("decoding the image")?;
+    if let Some(o) = orientation {
+        img.apply_orientation(o);
+    }
+    let max_side = max_side.max(1);
+    if img.width() > max_side || img.height() > max_side {
+        img = img.thumbnail(max_side, max_side);
+    }
+    let rgba = img.to_rgba8();
+    Ok(DecodedImage {
+        width: rgba.width(),
+        height: rgba.height(),
+        rgba: Arc::from(rgba.into_raw()),
+    })
+}
+
+/// Photos and videos downloaded to be opened in another app.
+fn cache_dir() -> Result<PathBuf> {
+    Ok(super::store::data_dir()?.join("media"))
+}
+
+/// Delete the downloaded photos and videos (on log out: they are other
+/// people's pictures). A file still open in a viewer may stay behind on Windows.
+pub fn clear_cache() {
+    let Ok(dir) = cache_dir() else { return };
+    match std::fs::remove_dir_all(&dir) {
+        Ok(()) => tracing::info!("media cache deleted"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => tracing::warn!(error = %e, "could not delete the media cache"),
+    }
+}
+
+/// A file name that is safe on every OS (no folders, reserved characters or names).
+pub fn safe_filename(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or("");
+    let mut out: String = base
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '|' | '?' | '*' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    out = out.trim_matches([' ', '.']).to_string();
+    let stem = out.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.len() == 4
+            && stem.as_bytes()[3].is_ascii_digit());
+    if out.is_empty() || reserved {
+        out = format!("file{}", if out.is_empty() { "" } else { "_" }) + &out;
+    }
+    if out.chars().count() > 120 {
+        let ext = Path::new(&out)
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| e.len() <= 8)
+            .map(|e| format!(".{e}"))
+            .unwrap_or_default();
+        out = out.chars().take(110).collect::<String>() + &ext;
+    }
+    out
+}
+
+/// The file extension for a downloaded photo or video, from its Content-Type. Only media
+/// types: we never hand anything else to the system to open.
+pub fn media_extension(content_type: &str) -> Option<&'static str> {
+    let ct = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    Some(match ct.as_str() {
+        "image/jpeg" | "image/jpg" | "image/pjpeg" => "jpg",
+        "image/png" => "png",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/heic" => "heic",
+        "video/mp4" => "mp4",
+        "video/quicktime" => "mov",
+        "video/webm" => "webm",
+        "video/3gpp" => "3gp",
+        "audio/mp4" | "audio/m4a" => "m4a",
+        "audio/mpeg" => "mp3",
+        _ => return None,
+    })
+}
+
+/// `dir/name`, or `dir/name (2).ext`... if that is taken.
+fn unique_path(dir: &Path, name: &str) -> PathBuf {
+    let first = dir.join(name);
+    if !first.exists() {
+        return first;
+    }
+    let p = Path::new(name);
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
+    let ext = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| format!(".{e}"))
+        .unwrap_or_default();
+    (2..10_000)
+        .map(|i| dir.join(format!("{stem} ({i}){ext}")))
+        .find(|p| !p.exists())
+        .unwrap_or(first)
+}
+
+/// Downloads and decodes media for the UI. Cheap to clone.
+#[derive(Clone)]
+pub struct Media {
+    http: reqwest::Client,
+    ui: std::sync::mpsc::Sender<UiEvent>,
+    ctx: egui::Context,
+    inflight: Arc<Mutex<HashSet<ImageKey>>>,
+    slots: Arc<Semaphore>,
+}
+
+impl Media {
+    pub fn new(ui: std::sync::mpsc::Sender<UiEvent>, ctx: egui::Context) -> Self {
+        // No cookies: Messenger's CDN links are signed and do not need the session.
+        let http = reqwest::Client::builder()
+            .user_agent(crate::proto::http::useragent::USER_AGENT)
+            .connect_timeout(Duration::from_secs(20))
+            .read_timeout(Duration::from_secs(60))
+            .build()
+            .unwrap_or_default();
+        Self {
+            http,
+            ui,
+            ctx,
+            inflight: Arc::new(Mutex::new(HashSet::new())),
+            slots: Arc::new(Semaphore::new(PARALLEL_IMAGES)),
+        }
+    }
+
+    fn emit(&self, ev: UiEvent) {
+        let _ = self.ui.send(ev);
+        self.ctx.request_repaint();
+    }
+
+    /// Load an image in the background; answers with `UiEvent::ImageLoaded`.
+    pub fn load_image(&self, key: ImageKey) {
+        if !self.inflight.lock().unwrap().insert(key.clone()) {
+            return;
+        }
+        let this = self.clone();
+        tokio::spawn(async move {
+            let result = {
+                let _slot = this.slots.acquire().await;
+                this.fetch_and_decode(&key).await
+            };
+            if let Err(e) = &result {
+                tracing::debug!(error = format!("{e:#}"), "image not loaded");
+            }
+            this.inflight.lock().unwrap().remove(&key);
+            this.emit(UiEvent::ImageLoaded {
+                key,
+                result: result.map_err(|e| format!("{e:#}")),
+            });
+        });
+    }
+
+    async fn fetch_and_decode(&self, key: &ImageKey) -> Result<DecodedImage> {
+        let bytes = match &key.source {
+            MediaSource::File(path) => {
+                let len = tokio::fs::metadata(path).await?.len();
+                if len > MAX_IMAGE_BYTES {
+                    bail!("image file too large to preview");
+                }
+                tokio::fs::read(path).await.context("reading the file")?
+            }
+            MediaSource::Url(url) => self.download(url, MAX_IMAGE_BYTES).await?.1,
+        };
+        let max_side = key.max_side;
+        tokio::task::spawn_blocking(move || decode(&bytes, max_side)).await?
+    }
+
+    /// GET a URL into memory. Returns (content type, body).
+    async fn download(&self, url: &str, limit: u64) -> Result<(String, Vec<u8>)> {
+        check_url(url)?;
+        let mut resp = self
+            .http
+            .get(url)
+            .send()
+            .await
+            .context("downloading")?
+            .error_for_status()
+            .context("downloading")?;
+        if resp.content_length().is_some_and(|n| n > limit) {
+            bail!("file too large");
+        }
+        let ct = content_type(&resp);
+        let mut body = Vec::new();
+        while let Some(chunk) = resp.chunk().await.context("downloading")? {
+            body.extend_from_slice(&chunk);
+            if body.len() as u64 > limit {
+                bail!("file too large");
+            }
+        }
+        Ok((ct, body))
+    }
+
+    /// Download a photo or video, then open it with the default app or save it to the
+    /// Downloads folder. Reports the outcome as a `Notice`.
+    pub fn open(&self, url: String, filename: String, save: bool) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            let notice = match this.download_to_disk(&url, &filename, save).await {
+                Ok(path) if save => format!("Saved to {}", path.display()),
+                Ok(path) => match open::that_detached(&path) {
+                    Ok(()) => "Opening in your default app…".to_string(),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "could not open the file");
+                        format!("Could not open the file: {e}")
+                    }
+                },
+                Err(e) => {
+                    tracing::warn!(error = format!("{e:#}"), save, "media download failed");
+                    format!("Could not {} it: {e:#}", if save { "save" } else { "open" })
+                }
+            };
+            this.emit(UiEvent::Notice(notice));
+        });
+    }
+
+    async fn download_to_disk(&self, url: &str, filename: &str, save: bool) -> Result<PathBuf> {
+        check_url(url)?;
+        let mut resp = self
+            .http
+            .get(url)
+            .send()
+            .await
+            .context("downloading")?
+            .error_for_status()
+            .context("downloading")?;
+        if resp
+            .content_length()
+            .is_some_and(|n| n > MAX_DOWNLOAD_BYTES)
+        {
+            bail!("file too large");
+        }
+        let ext = media_extension(&content_type(&resp));
+        let target = if save {
+            let dir = dirs::download_dir()
+                .or_else(dirs::home_dir)
+                .context("no Downloads folder")?;
+            let mut name = safe_filename(filename);
+            if let Some(ext) = ext
+                && Path::new(&name).extension().is_none()
+            {
+                name = format!("{name}.{ext}");
+            }
+            unique_path(&dir, &name)
+        } else {
+            // Opening: only photos, videos and audio, with an extension we chose.
+            let ext = ext.context("not a photo or video")?;
+            let dir = cache_dir()?;
+            tokio::fs::create_dir_all(&dir).await?;
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            url.hash(&mut h);
+            dir.join(format!("{:016x}.{ext}", h.finish()))
+        };
+        let part = target.with_extension("part");
+        let mut file = tokio::fs::File::create(&part)
+            .await
+            .with_context(|| format!("creating {}", part.display()))?;
+        let mut written = 0u64;
+        let result: Result<()> = async {
+            while let Some(chunk) = resp.chunk().await.context("downloading")? {
+                written += chunk.len() as u64;
+                if written > MAX_DOWNLOAD_BYTES {
+                    bail!("file too large");
+                }
+                file.write_all(&chunk).await?;
+            }
+            file.flush().await?;
+            Ok(())
+        }
+        .await;
+        drop(file);
+        if let Err(e) = result {
+            let _ = tokio::fs::remove_file(&part).await;
+            return Err(e);
+        }
+        tokio::fs::rename(&part, &target).await?;
+        Ok(target)
+    }
+}
+
+fn content_type(resp: &reqwest::Response) -> String {
+    resp.headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Media links come from message data: only fetch plain https URLs.
+fn check_url(url: &str) -> Result<()> {
+    let u = url::Url::parse(url).context("bad media link")?;
+    if u.scheme() != "https" || u.host_str().is_none() {
+        bail!("refusing to download a non-https link");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_by_magic_then_extension() {
+        let p = Path::new("x.bin");
+        assert_eq!(detect(p, b"\xff\xd8\xff\xe0..").mime, "image/jpeg");
+        assert_eq!(detect(p, b"\x89PNG\r\n\x1a\n").mime, "image/png");
+        assert_eq!(detect(p, b"GIF89a").mime, "image/gif");
+        assert_eq!(detect(p, b"RIFF\0\0\0\0WEBPVP8 ").mime, "image/webp");
+        assert_eq!(detect(p, b"\0\0\0\x20ftypisom").mime, "video/mp4");
+        assert_eq!(detect(p, b"\0\0\0\x14ftypqt  ").mime, "video/quicktime");
+        assert_eq!(detect(p, b"\0\0\0\x18ftypheic").kind, AttachmentKind::Image);
+        assert_eq!(detect(p, b"\x1a\x45\xdf\xa3").mime, "video/webm");
+        assert_eq!(
+            detect(Path::new("a.MKV"), b"\x1a\x45\xdf\xa3").mime,
+            "video/x-matroska"
+        );
+        // A photo with the wrong extension is still a photo.
+        assert_eq!(
+            detect(Path::new("photo.pdf"), b"\xff\xd8\xff").kind,
+            AttachmentKind::Image
+        );
+        assert_eq!(detect(Path::new("Clip.MOV"), b"").mime, "video/quicktime");
+        assert_eq!(
+            detect(Path::new("doc.pdf"), b"%PDF").kind,
+            AttachmentKind::File
+        );
+        assert_eq!(
+            detect(Path::new("noext"), b"").mime,
+            "application/octet-stream"
+        );
+    }
+
+    fn png(w: u32, h: u32) -> Vec<u8> {
+        let img = image::RgbaImage::from_fn(w, h, |x, y| image::Rgba([x as u8, y as u8, 0, 255]));
+        let mut out = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
+            .unwrap();
+        out
+    }
+
+    #[test]
+    fn decodes_and_shrinks_keeping_the_aspect_ratio() {
+        let d = decode(&png(400, 100), 200).unwrap();
+        assert_eq!((d.width, d.height), (200, 50));
+        assert_eq!(d.rgba.len(), 200 * 50 * 4);
+        let d = decode(&png(30, 20), 200).unwrap();
+        assert_eq!((d.width, d.height), (30, 20));
+        assert!(decode(b"not an image", 100).is_err());
+        assert!(decode(&png(10, 10)[..20], 100).is_err());
+    }
+
+    #[test]
+    fn filenames_are_made_safe() {
+        assert_eq!(safe_filename("../../etc/passwd"), "passwd");
+        assert_eq!(safe_filename(r"C:\Users\x\a.jpg"), "a.jpg");
+        assert_eq!(safe_filename("a<b>c:d|e?.jpg"), "a_b_c_d_e_.jpg");
+        assert_eq!(safe_filename("  .hidden. "), "hidden");
+        assert_eq!(safe_filename(""), "file");
+        assert_eq!(safe_filename("CON.txt"), "file_CON.txt");
+        assert_eq!(safe_filename("com1"), "file_com1");
+        assert_eq!(safe_filename("Ảnh đẹp.jpg"), "Ảnh đẹp.jpg");
+        let long = format!("{}.mp4", "x".repeat(300));
+        let s = safe_filename(&long);
+        assert!(s.chars().count() <= 120 && s.ends_with(".mp4"));
+    }
+
+    #[test]
+    fn only_media_types_get_an_extension() {
+        assert_eq!(media_extension("image/jpeg"), Some("jpg"));
+        assert_eq!(media_extension("video/mp4; codecs=avc1"), Some("mp4"));
+        assert_eq!(media_extension("application/x-msdownload"), None);
+        assert_eq!(media_extension("text/html"), None);
+        assert_eq!(media_extension(""), None);
+    }
+
+    #[test]
+    fn unique_paths_do_not_overwrite() {
+        let dir = std::env::temp_dir().join(format!("mn-unique-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = unique_path(&dir, "v.mp4");
+        std::fs::write(&a, b"1").unwrap();
+        let b = unique_path(&dir, "v.mp4");
+        assert_eq!(b.file_name().unwrap(), "v (2).mp4");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn only_https_links_are_fetched() {
+        assert!(check_url("https://scontent.xx.fbcdn.net/v/t1/a.jpg?oh=1").is_ok());
+        assert!(check_url("http://example.com/a.jpg").is_err());
+        assert!(check_url("file:///etc/passwd").is_err());
+        assert!(check_url("not a url").is_err());
+    }
+}

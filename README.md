@@ -16,7 +16,7 @@ client uses.
 | Stage | What | State |
 |------|------|-------|
 | 1 | Log in with cookies, chat list, read and send text in normal chats | built, not yet tried with a real account |
-| 2 | Send and view photos and videos | planned |
+| 2 | Send and view photos and videos | built, not yet tried with a real account |
 | 3 | End-to-end encrypted 1:1 chats | planned |
 
 Most 1:1 chats on Messenger have been end-to-end encrypted since late 2023. Until
@@ -56,8 +56,31 @@ that only your user account can read:
 - macOS: `~/Library/Application Support/messenger-native/session.json`
 - Linux: `~/.local/share/messenger-native/session.json`
 
-*Log out* in the app deletes that file. Logging out of Facebook in the browser
-also ends the session.
+*Log out* in the app deletes that file, and the photos and videos it downloaded.
+Logging out of Facebook in the browser also ends the session.
+
+## Photos and videos
+
+![Sending a photo (demo data)](docs/screenshots/sending-photo.png)
+
+- **Send:** click the 📎 button next to the message box and pick files, or drag
+  photos and videos from your file manager onto the chat. Up to 10 files at a time,
+  25 MB each (Messenger's own limit). Each file shows in the chat at once, with its
+  upload progress; if it fails, click *Failed to send* to try again.
+- **View:** click a photo to see it large. *Save* puts it in your Downloads folder,
+  *Open* opens it in your default photo app; Esc or a click outside closes it.
+- **Videos** play in your default video player: click one to open it. Right-click
+  any photo or video for *Open in default app* and *Save to Downloads*.
+- The app shows JPEG, PNG, GIF (first frame) and WebP pictures itself. A video you
+  send shows a plain tile until Messenger returns its thumbnail.
+- Photos and videos you open are downloaded to a `media` folder next to
+  `session.json`. *Log out* deletes that folder too.
+- Files cannot be sent in end-to-end encrypted chats yet (stage 3).
+
+On Linux the file picker uses the desktop portal (`xdg-desktop-portal`), or
+`zenity` when there is no portal.
+
+![Photo viewer (demo data)](docs/screenshots/photo-viewer.png)
 
 ## Logs
 

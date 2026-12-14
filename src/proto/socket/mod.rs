@@ -18,7 +18,6 @@ pub const TOP_OF_INBOX_TS: i64 = 9_999_999_999_999;
 pub const SOURCE_MESSENGER_INBOX_IN_THREAD: i64 = 65537;
 /// `send_type` values.
 pub const SEND_TYPE_TEXT: i64 = 1;
-#[allow(dead_code)] // stage 2 (photos and videos)
 pub const SEND_TYPE_MEDIA: i64 = 3;
 /// `initiating_source`: the Facebook inbox.
 pub const INITIATING_SOURCE_FACEBOOK_INBOX: i64 = 1;
@@ -52,7 +51,7 @@ pub trait Task: Serialize {
     fn queue_name(&self) -> String;
 }
 
-/// Send a message (text for now; media in stage 2).
+/// Send a message: text, or uploaded media (`attachment_fbids`).
 #[derive(Debug, Clone, Serialize)]
 pub struct SendMessageTask {
     pub thread_id: i64,
@@ -111,6 +110,15 @@ impl SendMessageTask {
             multitab_env: 0,
             url: String::new(),
             attribution_app_id: 0,
+        }
+    }
+
+    /// Uploaded photos/videos (ids from the upload endpoint), as MX `ToMeta` sends them.
+    pub fn media(thread: ThreadKey, otid: i64, fbids: Vec<i64>) -> Self {
+        Self {
+            send_type: SEND_TYPE_MEDIA,
+            attachment_fbids: fbids,
+            ..Self::text(thread, otid, "")
         }
     }
 }
@@ -431,6 +439,13 @@ mod tests {
         );
         assert_eq!(t.queue_name(), "123");
         assert_eq!(t.label(), "46");
+
+        // Media: send_type 3, the ids as JSON numbers (exact beyond 2^53), no text.
+        let t = SendMessageTask::media(123, 7_000_000_000_000_000_001, vec![9007199254740993]);
+        assert_eq!(
+            serde_json::to_string(&t).unwrap(),
+            r#"{"thread_id":123,"otid":"7000000000000000001","source":65537,"send_type":3,"attachment_fbids":[9007199254740993],"sync_group":1,"initiating_source":1,"skip_url_preview_gen":0,"text_has_links":0,"multitab_env":0}"#
+        );
     }
 
     #[test]

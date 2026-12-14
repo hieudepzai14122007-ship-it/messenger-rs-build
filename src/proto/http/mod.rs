@@ -15,6 +15,7 @@ pub mod endpoints;
 pub mod error;
 pub mod graphql;
 mod html;
+pub mod mercury;
 mod parser;
 pub mod useragent;
 

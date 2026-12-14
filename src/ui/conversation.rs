@@ -8,8 +8,19 @@ use egui::{
     Modifiers, Rect, RichText, Sense, Stroke, TextEdit, pos2, vec2,
 };
 
+use super::media::{self, Lookup, MediaCache, TileState};
 use super::{App, fonts, text, theme, widgets};
-use crate::model::{AttachmentKind, ChatMessage, ThreadKey, ThreadSummary, UiCommand};
+use crate::model::{
+    AttachmentKind, AttachmentSummary, ChatMessage, ImageKey, ThreadKey, ThreadSummary, UiCommand,
+};
+
+/// Most files sent at once (picker or drop).
+const MAX_FILES_AT_ONCE: usize = 10;
+/// File types offered first in the picker.
+const MEDIA_EXTENSIONS: &[&str] = &[
+    "jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "mp4", "mov", "m4v", "webm", "mkv", "3gp",
+    "avi",
+];
 
 /// A gap this long between two messages shows a time separator.
 const SEPARATOR_GAP_MS: i64 = 15 * 60_000;
@@ -42,9 +53,15 @@ pub struct ThreadView {
     anchor: Option<(String, f32)>,
     /// Was the list scrolled to the bottom last frame?
     was_at_bottom: bool,
+    /// The list has reached the bottom since the chat was opened. Until then
+    /// the top of the list is not a request for older history.
+    settled: bool,
     /// Scroll offset to apply on the next frame.
     pending_offset: Option<f32>,
     scroll_to_bottom: bool,
+    /// Files just sent: scroll down once their messages show up (they come
+    /// back from the backend a frame or more later).
+    reveal: Vec<String>,
     focus_composer: bool,
     /// Height of the composer text last frame (the row is sized from it).
     composer_height: f32,
@@ -54,6 +71,8 @@ impl ThreadView {
     pub fn on_open(&mut self) {
         self.opened_at = Some(Instant::now());
         self.scroll_to_bottom = true;
+        self.settled = false;
+        self.reveal.clear();
         self.focus_composer = true;
     }
 
@@ -78,6 +97,15 @@ impl ThreadView {
 enum Action {
     LoadOlder,
     Retry(String),
+    /// Show a photo in the viewer.
+    View(AttachmentSummary),
+    /// Open (or save) a photo or video with the system.
+    Media {
+        url: String,
+        filename: String,
+        save: bool,
+    },
+    RetryImage(ImageKey),
 }
 
 struct Chip {
@@ -109,6 +137,10 @@ impl App {
             return;
         };
         let p = theme::palette(ui.ctx());
+        let area = ui.max_rect();
+        if !thread.encrypted {
+            self.drop_files_ui(ui, key, area);
+        }
 
         egui::Panel::top("conversation_header")
             .resizable(false)
@@ -156,14 +188,29 @@ impl App {
 
         let key = thread.key;
         let mut send_now = false;
+        let mut pick = false;
         let view = self.views.entry(key).or_default();
         let button_size = vec2(68.0, 36.0);
+        let attach_size = vec2(36.0, 36.0);
         // A plain left-to-right row sized from last frame's text height: egui grows the row
         // to whatever height is requested, so asking for the 140 px maximum up front would
         // make the bar 140 px tall even for one line.
         let row_height = view.composer_height.clamp(button_size.y, 140.0);
         ui.horizontal(|ui| {
+            // The row's full height up front, so the first button is centred like the last.
+            ui.set_min_height(row_height);
             let gap = ui.spacing().item_spacing.x;
+            let attach = egui::Button::new(RichText::new("📎").size(17.0).color(p.accent))
+                .fill(p.field_bg)
+                .corner_radius(CornerRadius::same(18))
+                .min_size(attach_size);
+            if ui
+                .add(attach)
+                .on_hover_text("Send photos or videos (or drop them here)")
+                .clicked()
+            {
+                pick = true;
+            }
             let text_width = (ui.available_width() - button_size.x - gap).max(80.0);
             ui.allocate_ui(vec2(text_width, row_height), |ui| {
                 let output = egui::ScrollArea::vertical()
@@ -221,6 +268,79 @@ impl App {
         if send_now {
             self.send_draft(key);
         }
+        if pick {
+            self.pick_files(key);
+        }
+    }
+
+    /// Files dragged over the window: show a hint; dropped: send them.
+    fn drop_files_ui(&mut self, ui: &egui::Ui, key: ThreadKey, area: Rect) {
+        let (hovering, dropped) = ui.input(|i| {
+            (
+                !i.raw.hovered_files.is_empty(),
+                i.raw
+                    .dropped_files
+                    .iter()
+                    .map(|f| f.path().to_path_buf())
+                    .collect::<Vec<_>>(),
+            )
+        });
+        if hovering {
+            let p = theme::palette(ui.ctx());
+            let painter = ui.ctx().layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                Id::unique("drop_overlay"),
+            ));
+            painter.rect_filled(area, CornerRadius::ZERO, p.bg.gamma_multiply(0.92));
+            painter.rect_stroke(
+                area.shrink(12.0),
+                CornerRadius::same(16),
+                Stroke::new(2.0, p.accent),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                area.center(),
+                Align2::CENTER_CENTER,
+                "Drop photos or videos to send them",
+                FontId::new(17.0, fonts::bold()),
+                p.accent,
+            );
+        }
+        if !dropped.is_empty() {
+            self.send_files(key, dropped);
+        }
+    }
+
+    fn pick_files(&mut self, key: ThreadKey) {
+        let files = rfd::FileDialog::new()
+            .set_title("Send photos or videos")
+            .add_filter("Photos and videos", MEDIA_EXTENSIONS)
+            .add_filter("All files", &["*"])
+            .pick_files();
+        if let Some(files) = files {
+            self.send_files(key, files);
+        }
+    }
+
+    /// Each file becomes its own message (like Messenger), in the order given.
+    fn send_files(&mut self, key: ThreadKey, files: Vec<std::path::PathBuf>) {
+        let files: Vec<_> = files.into_iter().filter(|f| f.is_file()).collect();
+        if files.len() > MAX_FILES_AT_ONCE {
+            self.notice = Some((
+                format!("Sending the first {MAX_FILES_AT_ONCE} files only."),
+                Instant::now(),
+            ));
+        }
+        for path in files.into_iter().take(MAX_FILES_AT_ONCE) {
+            let otid = crate::model::new_otid();
+            self.view(key).reveal.push(otid.clone());
+            self.send(UiCommand::SendFile {
+                thread: key,
+                path,
+                otid,
+            });
+        }
+        // No `scroll_to_bottom` here: the view jumps once the messages show up.
     }
 
     fn send_draft(&mut self, key: ThreadKey) {
@@ -255,13 +375,22 @@ impl App {
 
     fn retry_send(&mut self, key: ThreadKey, old_otid: &str) {
         let otid = crate::model::new_otid();
+        let file = self.store.failed_file(key, old_otid);
         if let Some(text) = self.store.retry(key, old_otid, &otid, text::now_ms()) {
             self.view(key).scroll_to_bottom = true;
-            self.send(UiCommand::SendText {
-                thread: key,
-                text,
-                otid,
-            });
+            let cmd = match file {
+                Some(path) => UiCommand::SendFile {
+                    thread: key,
+                    path,
+                    otid,
+                },
+                None => UiCommand::SendText {
+                    thread: key,
+                    text,
+                    otid,
+                },
+            };
+            self.send(cmd);
         }
     }
 
@@ -295,6 +424,7 @@ impl App {
 
         let now = text::now_ms();
         let store = &self.store;
+        let media = &mut self.media;
         let view = self.views.entry(key).or_default();
         let msgs = store.messages(key);
 
@@ -320,6 +450,7 @@ impl App {
         let mut prev_anchor_new_y = None;
         let mut first_anchor = None;
         let scroll_to_bottom = std::mem::take(&mut view.scroll_to_bottom);
+        let mut revealed: Vec<String> = Vec::new();
 
         let mut area = egui::ScrollArea::vertical()
             .id_salt(("messages", key))
@@ -361,6 +492,11 @@ impl App {
                 let first_in_group = separator || !prev.is_some_and(|pm| same_group(pm, m));
                 let last_in_group = next_separator || !next.is_some_and(|nm| same_group(m, nm));
 
+                if let Some(o) = m.otid.as_deref()
+                    && view.reveal.iter().any(|r| r == o)
+                {
+                    revealed.push(o.to_owned());
+                }
                 let y = ui.cursor().top() - content_top;
                 if first_anchor.is_none() {
                     first_anchor = Some((m.id.clone(), y));
@@ -390,15 +526,27 @@ impl App {
                     last_in_group,
                     now,
                     error: m.otid.as_deref().and_then(|o| store.send_error(o)),
+                    progress: m.otid.as_deref().and_then(|o| store.upload_progress(o)),
                 };
-                if let Some(action) = row.show(ui, &p) {
+                if let Some(action) = row.show(ui, &p, media) {
                     actions.push(action);
                 }
                 ui.add_space(if last_in_group { 10.0 } else { 2.0 });
             }
             ui.add_space(4.0);
-            if scroll_to_bottom {
-                ui.scroll_to_cursor(Some(Align::BOTTOM));
+            if scroll_to_bottom || !revealed.is_empty() {
+                // Animate only "Jump to latest"; a chat being opened or a file we
+                // just sent lands on the bottom at once (an animation can be
+                // overtaken by content that grows meanwhile).
+                if view.settled && revealed.is_empty() {
+                    ui.scroll_to_cursor(Some(Align::BOTTOM));
+                } else {
+                    // Opening a chat: land on the latest message at once.
+                    ui.scroll_to_cursor_animation(
+                        Some(Align::BOTTOM),
+                        egui::style::ScrollAnimation::none(),
+                    );
+                }
             }
         });
 
@@ -415,10 +563,14 @@ impl App {
             }
         }
         view.anchor = first_anchor;
+        view.reveal.retain(|o| !revealed.contains(o));
         view.was_at_bottom = offset >= max_offset - 2.0;
+        // A slow first frame must not read as "scrolled to the top".
+        view.settled |= view.was_at_bottom && !scroll_to_bottom;
 
         // Reached the top: ask for older messages, once.
         if offset <= 2.0
+            && view.settled
             && view.pending_offset.is_none()
             && !view.exhausted
             && !loading_older
@@ -456,6 +608,23 @@ impl App {
                     self.send(UiCommand::LoadOlder { thread: key });
                 }
                 Action::Retry(otid) => self.retry_send(key, &otid),
+                Action::View(a) => self.viewer = Some(a),
+                Action::Media {
+                    url,
+                    filename,
+                    save,
+                } => {
+                    self.notice = Some((
+                        if save { "Saving…" } else { "Opening…" }.to_string(),
+                        Instant::now(),
+                    ));
+                    self.send(UiCommand::OpenMedia {
+                        url,
+                        filename,
+                        save,
+                    });
+                }
+                Action::RetryImage(k) => self.media.retry(&k),
             }
         }
     }
@@ -503,10 +672,95 @@ struct MessageRow<'a> {
     last_in_group: bool,
     now: i64,
     error: Option<&'a str>,
+    progress: Option<f32>,
 }
 
 impl MessageRow<'_> {
-    fn show(&self, ui: &mut egui::Ui, p: &theme::Palette) -> Option<Action> {
+    /// One photo/video/sticker tile: paint it and handle clicks.
+    fn tile(
+        &self,
+        ui: &mut egui::Ui,
+        a: &AttachmentSummary,
+        rect: Rect,
+        index: usize,
+        media: &mut MediaCache,
+    ) -> Option<Action> {
+        let m = self.msg;
+        let clickable = matches!(a.kind, AttachmentKind::Image | AttachmentKind::Video);
+        let id = Id::unique(("tile", &m.id, index));
+        let sense = if clickable {
+            Sense::click()
+        } else {
+            Sense::hover()
+        };
+        let resp = ui.interact(rect, id, sense);
+        let key = media::thumb_key(a);
+        let lookup = key.as_ref().map(|k| media.get(k));
+        let load_failed = matches!(lookup, Some(Lookup::Failed(_)));
+        media::paint_tile(
+            ui,
+            rect,
+            a,
+            TileState {
+                lookup,
+                progress: self.progress,
+                pending: m.pending,
+                failed: m.failed,
+            },
+            clickable && resp.hovered(),
+        );
+        if !clickable {
+            return None;
+        }
+        let open = |save: bool| {
+            a.url.clone().map(|url| Action::Media {
+                url,
+                filename: a.title.clone(),
+                save,
+            })
+        };
+        let mut action = None;
+        let hint = match a.kind {
+            AttachmentKind::Video if a.url.is_some() => "Play in your video player",
+            AttachmentKind::Video => "Video",
+            _ => "View photo",
+        };
+        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        let resp = if load_failed {
+            resp.on_hover_text("Couldn't load. Click to retry")
+        } else {
+            resp.on_hover_text(hint)
+        };
+        if resp.clicked() {
+            action = if load_failed {
+                key.clone().map(Action::RetryImage)
+            } else if a.kind == AttachmentKind::Image {
+                Some(Action::View(a.clone()))
+            } else {
+                open(false)
+            };
+        }
+        if a.url.is_some() {
+            resp.context_menu(|ui| {
+                if ui.button("Open in default app").clicked() {
+                    action = open(false);
+                    ui.close();
+                }
+                if ui.button("Save to Downloads").clicked() {
+                    action = open(true);
+                    ui.close();
+                }
+            });
+        }
+        action
+    }
+
+    fn show(
+        &self,
+        ui: &mut egui::Ui,
+        p: &theme::Palette,
+        media: &mut MediaCache,
+    ) -> Option<Action> {
         let m = self.msg;
         let mut action = None;
         let full_w = ui.available_width();
@@ -554,6 +808,7 @@ impl MessageRow<'_> {
         let chips: Vec<Chip> = m
             .attachments
             .iter()
+            .filter(|a| !media::is_visual(a))
             .map(|a| Chip {
                 label: format!("[{}] {}", kind_label(a.kind), a.title),
                 url: a.url.clone(),
@@ -592,17 +847,60 @@ impl MessageRow<'_> {
             }
             content.y += g.size().y + chip_pad.y * 2.0;
         }
-        let bubble_size = content + BUBBLE_PAD * 2.0;
-
-        let (row, _) = ui.allocate_exact_size(vec2(full_w, bubble_size.y), Sense::hover());
-        let bubble = if m.outgoing {
-            Rect::from_min_size(
-                pos2(row.right() - SIDE_PAD - bubble_size.x, row.top()),
-                bubble_size,
-            )
+        let has_bubble = text_galley.is_some() || !chips.is_empty();
+        let bubble_size = if has_bubble {
+            content + BUBBLE_PAD * 2.0
         } else {
-            Rect::from_min_size(pos2(row.left() + SIDE_PAD + GUTTER, row.top()), bubble_size)
+            egui::Vec2::ZERO
         };
+
+        // Photos, videos and stickers: tiles under the bubble, one per line.
+        let visuals: Vec<&AttachmentSummary> = m
+            .attachments
+            .iter()
+            .filter(|a| media::is_visual(a))
+            .collect();
+        let tile_gap = 4.0;
+        let tile_sizes: Vec<egui::Vec2> = visuals
+            .iter()
+            .map(|a| {
+                let loaded =
+                    media::thumb_key(a).and_then(|k| media.peek(&k).map(|t| t.resolution()));
+                media::tile_size(a, loaded, max_bubble_w)
+            })
+            .collect();
+        let mut total_h = bubble_size.y;
+        for (i, t) in tile_sizes.iter().enumerate() {
+            if has_bubble || i > 0 {
+                total_h += tile_gap;
+            }
+            total_h += t.y;
+        }
+
+        let (row, _) = ui.allocate_exact_size(vec2(full_w, total_h), Sense::hover());
+        let left_of = |w: f32| {
+            if m.outgoing {
+                row.right() - SIDE_PAD - w
+            } else {
+                row.left() + SIDE_PAD + GUTTER
+            }
+        };
+        let bubble = Rect::from_min_size(pos2(left_of(bubble_size.x), row.top()), bubble_size);
+        let mut tile_rects = Vec::with_capacity(tile_sizes.len());
+        let mut ty = row.top() + bubble_size.y;
+        for (i, t) in tile_sizes.iter().enumerate() {
+            if has_bubble || i > 0 {
+                ty += tile_gap;
+            }
+            tile_rects.push(Rect::from_min_size(pos2(left_of(t.x), ty), *t));
+            ty += t.y;
+        }
+        let content_rect = tile_rects
+            .iter()
+            .fold(has_bubble.then_some(bubble), |acc, r| {
+                Some(acc.map_or(*r, |a| a.union(*r)))
+            })
+            .unwrap_or(bubble);
 
         if ui.is_rect_visible(row) {
             let big = 18;
@@ -624,13 +922,21 @@ impl MessageRow<'_> {
                     sw: joined_below,
                 }
             };
-            ui.painter().rect_filled(bubble, corners, fill);
+            if has_bubble {
+                ui.painter().rect_filled(bubble, corners, fill);
+            }
+
+            for (i, (a, r)) in visuals.iter().zip(&tile_rects).enumerate() {
+                if let Some(act) = self.tile(ui, a, *r, i, media) {
+                    action = Some(act);
+                }
+            }
 
             // Sender avatar next to the last incoming message of a run.
             if !m.outgoing && self.last_in_group {
                 widgets::avatar(
                     ui.painter(),
-                    pos2(row.left() + SIDE_PAD + 14.0, bubble.bottom() - 14.0),
+                    pos2(row.left() + SIDE_PAD + 14.0, content_rect.bottom() - 14.0),
                     14.0,
                     &m.sender_name,
                     m.sender_id,
@@ -691,13 +997,13 @@ impl MessageRow<'_> {
                 let g =
                     widgets::one_line(ui, &label, FontId::proportional(11.5), p.text_weak, 200.0);
                 let x = if m.outgoing {
-                    bubble.left() - 10.0 - g.size().x
+                    content_rect.left() - 10.0 - g.size().x
                 } else {
-                    bubble.right() + 10.0
+                    content_rect.right() + 10.0
                 };
                 if x > row.left() && x + g.size().x < row.right() {
                     ui.painter().galley(
-                        pos2(x, bubble.center().y - g.size().y / 2.0),
+                        pos2(x, content_rect.center().y - g.size().y / 2.0),
                         g,
                         p.text_weak,
                     );
@@ -706,7 +1012,7 @@ impl MessageRow<'_> {
 
             // Failed: red "!" left of the bubble, clickable.
             if m.failed {
-                let c = pos2(bubble.left() - 14.0, bubble.center().y);
+                let c = pos2(content_rect.left() - 14.0, content_rect.center().y);
                 let r = Rect::from_center_size(c, vec2(18.0, 18.0));
                 let resp = ui.interact(r, Id::unique(("retry_icon", &m.id)), Sense::click());
                 ui.painter().circle_filled(c, 8.0, p.error);

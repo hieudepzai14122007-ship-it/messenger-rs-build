@@ -8,6 +8,9 @@
 //!   one end-to-end encrypted, Vietnamese and English).
 //! - A page of recent messages on `OpenThread`, two older pages on `LoadOlder`.
 //! - `SendText`: echoed as pending, confirmed after 600 ms; every 5th send fails.
+//! - `SendFile`: a pending photo/video with a fake upload progress, then confirmed.
+//! - Photos, videos and stickers have pictures drawn here (`demo:` URLs); local files
+//!   being sent are decoded for real.
 //! - An incoming message in some chat every ~20 s.
 //! - Typing `/disconnect` in any chat simulates a dropped connection (Retry reconnects),
 //!   `/expire` simulates expired cookies (back to the login screen).
@@ -16,8 +19,8 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use crate::model::{
-    AttachmentKind, AttachmentSummary, ChatMessage, ConnState, ThreadKey, ThreadSummary, UiCommand,
-    UiEvent,
+    AttachmentKind, AttachmentSummary, ChatMessage, ConnState, DecodedImage, ImageKey, MediaSource,
+    ThreadKey, ThreadSummary, UiCommand, UiEvent,
 };
 
 /// Demo session that starts logged in (`--demo`).
@@ -74,7 +77,16 @@ enum Action {
         thread: ThreadKey,
         otid: String,
         text: String,
+        attachments: Vec<AttachmentSummary>,
         fail: bool,
+    },
+    /// One step of a fake upload (`step` of 10).
+    Upload {
+        thread: ThreadKey,
+        otid: String,
+        attachment: AttachmentSummary,
+        total: u64,
+        step: u64,
     },
     Incoming,
     Reconnect(u32),
@@ -229,9 +241,69 @@ impl Demo {
                         thread,
                         otid,
                         text,
+                        attachments: Vec::new(),
                         fail,
                     },
                 );
+            }
+            UiCommand::SendFile { thread, path, otid } => {
+                let head = std::fs::read(&path)
+                    .map(|b| b[..b.len().min(32)].to_vec())
+                    .unwrap_or_default();
+                let ftype = super::media::detect(&path, &head);
+                let (width, height) = super::media::image_dimensions(&path).unwrap_or((0, 0));
+                let total = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                let attachment = AttachmentSummary {
+                    width,
+                    height,
+                    local_path: Some(path.clone()),
+                    ..AttachmentSummary::new(
+                        ftype.kind,
+                        path.file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                        None,
+                    )
+                };
+                let pending = ChatMessage {
+                    id: otid.clone(),
+                    otid: Some(otid.clone()),
+                    thread,
+                    sender_id: MY_ID,
+                    sender_name: MY_NAME.into(),
+                    text: String::new(),
+                    timestamp_ms: now_ms(),
+                    outgoing: true,
+                    pending: true,
+                    failed: false,
+                    attachments: vec![attachment.clone()],
+                };
+                self.emit(UiEvent::MessagesUpserted {
+                    thread,
+                    messages: vec![pending],
+                });
+                self.fire(Action::Upload {
+                    thread,
+                    otid,
+                    attachment,
+                    total,
+                    step: 0,
+                });
+            }
+            UiCommand::LoadImage(key) => {
+                let tx = self.tx.clone();
+                let ctx = self.ctx.clone();
+                std::thread::spawn(move || {
+                    let result = load_demo_image(&key);
+                    let _ = tx.send(UiEvent::ImageLoaded { key, result });
+                    ctx.request_repaint();
+                });
+            }
+            UiCommand::OpenMedia { save, .. } => {
+                self.emit(UiEvent::Notice(format!(
+                    "Demo mode: nothing to {}.",
+                    if save { "save" } else { "open" }
+                )));
             }
             UiCommand::Retry => {
                 if self.logged_in && !self.connected {
@@ -318,8 +390,45 @@ impl Demo {
                 thread,
                 otid,
                 text,
+                attachments,
                 fail,
-            } => self.finish_send(thread, otid, text, fail),
+            } => self.finish_send(thread, otid, text, attachments, fail),
+            Action::Upload {
+                thread,
+                otid,
+                attachment,
+                total,
+                step,
+            } => {
+                if !self.connected {
+                    self.finish_send(thread, otid, String::new(), Vec::new(), true);
+                    return;
+                }
+                self.emit(UiEvent::UploadProgress {
+                    thread,
+                    otid: otid.clone(),
+                    sent: total * step / 10,
+                    total,
+                });
+                let next = if step < 10 {
+                    Action::Upload {
+                        thread,
+                        otid,
+                        attachment,
+                        total,
+                        step: step + 1,
+                    }
+                } else {
+                    Action::SendDone {
+                        thread,
+                        otid,
+                        text: String::new(),
+                        attachments: vec![attachment],
+                        fail: false,
+                    }
+                };
+                self.after(Duration::from_millis(150), next);
+            }
             Action::Incoming => {
                 if self.connected {
                     self.incoming();
@@ -350,7 +459,14 @@ impl Demo {
         }
     }
 
-    fn finish_send(&mut self, thread: ThreadKey, otid: String, text: String, fail: bool) {
+    fn finish_send(
+        &mut self,
+        thread: ThreadKey,
+        otid: String,
+        text: String,
+        attachments: Vec<AttachmentSummary>,
+        fail: bool,
+    ) {
         if fail {
             let reason = if self.connected {
                 "Demo: every 5th message fails to send."
@@ -380,11 +496,10 @@ impl Demo {
             outgoing: true,
             pending: false,
             failed: false,
-            attachments: Vec::new(),
+            attachments,
         };
         t.messages.push(msg.clone());
-        let you = if t.lang == Lang::Vi { "Bạn" } else { "You" };
-        t.summary.snippet = format!("{you}: {}", first_line(&text));
+        t.summary.snippet = snippet_for(t.lang, false, &msg);
         t.summary.last_activity_ms = ts;
         t.summary.unread = false;
         let summary = t.summary.clone();
@@ -545,16 +660,17 @@ impl Demo {
             None => (MY_ID, MY_NAME.to_string(), true),
         };
         let attachments = match spec.last_attachment {
-            Some(AttachmentKind::Image) => vec![AttachmentSummary {
-                kind: AttachmentKind::Image,
-                title: "IMG_20241214_183012.jpg".into(),
-                url: Some("https://example.com/photos/IMG_20241214_183012.jpg".into()),
-            }],
-            Some(AttachmentKind::File) => vec![AttachmentSummary {
-                kind: AttachmentKind::File,
-                title: "Báo cáo quý 4.pdf".into(),
-                url: Some("https://example.com/files/bao-cao-quy-4.pdf".into()),
-            }],
+            Some(AttachmentKind::Image) => vec![demo_media(
+                AttachmentKind::Image,
+                "IMG_20241214_183012.jpg",
+                "photo/183012",
+                (1200, 900),
+            )],
+            Some(AttachmentKind::File) => vec![AttachmentSummary::new(
+                AttachmentKind::File,
+                "Báo cáo quý 4.pdf",
+                Some("https://example.com/files/bao-cao-quy-4.pdf".into()),
+            )],
             _ => Vec::new(),
         };
         ChatMessage {
@@ -672,56 +788,80 @@ fn photo(lang: Lang, rng: &mut Rng) -> AttachmentSummary {
         Lang::Vi => format!("Ảnh {n}.jpg"),
         Lang::En => format!("IMG_{n}.jpg"),
     };
+    let size = if n.is_multiple_of(3) {
+        (900, 1200)
+    } else {
+        (1200, 900)
+    };
+    demo_media(AttachmentKind::Image, &title, &format!("photo/{n}"), size)
+}
+
+/// A photo, video or sticker whose picture the demo draws itself (`demo:` URLs).
+fn demo_media(
+    kind: AttachmentKind,
+    title: &str,
+    name: &str,
+    size: (u32, u32),
+) -> AttachmentSummary {
+    let url = match kind {
+        AttachmentKind::Sticker => None,
+        _ => Some(format!("https://example.com/{name}")),
+    };
     AttachmentSummary {
-        kind: AttachmentKind::Image,
-        url: Some(format!("https://example.com/photos/{n}.jpg")),
-        title,
+        preview_url: Some(format!("demo:{name}?{}x{}", size.0, size.1)),
+        width: size.0,
+        height: size.1,
+        duration_ms: if kind == AttachmentKind::Video {
+            14_000
+        } else {
+            0
+        },
+        ..AttachmentSummary::new(kind, title, url)
     }
 }
 
 fn other_attachment(lang: Lang, rng: &mut Rng) -> AttachmentSummary {
     let vi = lang == Lang::Vi;
     match rng.below(5) {
-        0 => AttachmentSummary {
-            kind: AttachmentKind::Link,
-            title: "Rust 1.88.0 is out".into(),
-            url: Some("https://blog.rust-lang.org/".into()),
-        },
-        1 => AttachmentSummary {
-            kind: AttachmentKind::File,
-            title: if vi {
+        0 => AttachmentSummary::new(
+            AttachmentKind::Link,
+            "Rust 1.88.0 is out",
+            Some("https://blog.rust-lang.org/".into()),
+        ),
+        1 => AttachmentSummary::new(
+            AttachmentKind::File,
+            if vi {
                 "Lịch trình Đà Lạt.pdf"
             } else {
                 "Trip itinerary.pdf"
-            }
-            .into(),
-            url: Some("https://example.com/files/itinerary.pdf".into()),
-        },
-        2 => AttachmentSummary {
-            kind: AttachmentKind::Audio,
-            title: if vi {
+            },
+            Some("https://example.com/files/itinerary.pdf".into()),
+        ),
+        2 => AttachmentSummary::new(
+            AttachmentKind::Audio,
+            if vi {
                 "Tin nhắn thoại (0:14)"
             } else {
                 "Voice message (0:14)"
-            }
-            .into(),
-            url: Some("https://example.com/audio/voice.mp4".into()),
-        },
-        3 => AttachmentSummary {
-            kind: AttachmentKind::Video,
-            title: "VID_20241130.mp4".into(),
-            url: Some("https://example.com/videos/VID_20241130.mp4".into()),
-        },
-        _ => AttachmentSummary {
-            kind: AttachmentKind::Sticker,
-            title: if vi {
+            },
+            Some("https://example.com/audio/voice.mp4".into()),
+        ),
+        3 => demo_media(
+            AttachmentKind::Video,
+            "VID_20241130.mp4",
+            "video/20241130",
+            (1280, 720),
+        ),
+        _ => demo_media(
+            AttachmentKind::Sticker,
+            if vi {
                 "Nhãn dán"
             } else {
                 "Thumbs up sticker"
-            }
-            .into(),
-            url: None,
-        },
+            },
+            "sticker/thumbs-up",
+            (120, 120),
+        ),
     }
 }
 
@@ -972,4 +1112,96 @@ impl Rng {
             (self.next() % n as u64) as usize
         }
     }
+}
+
+/// Answer a `LoadImage` in the demo: local files are decoded for real, `demo:` pictures
+/// are drawn, anything else would need the network.
+fn load_demo_image(key: &ImageKey) -> Result<DecodedImage, String> {
+    match &key.source {
+        MediaSource::File(path) => std::fs::read(path)
+            .map_err(|e| e.to_string())
+            .and_then(|b| super::media::decode(&b, key.max_side).map_err(|e| format!("{e:#}"))),
+        MediaSource::Url(url) => match url.strip_prefix("demo:") {
+            Some(spec) => Ok(draw_demo_picture(spec, key.max_side)),
+            None => Err("Demo mode: no network.".into()),
+        },
+    }
+}
+
+/// A small landscape (photos and videos) or a smiley (stickers), `name?WxH`.
+fn draw_demo_picture(spec: &str, max_side: u32) -> DecodedImage {
+    let (name, size) = spec.split_once('?').unwrap_or((spec, "640x480"));
+    let (w, h) = size
+        .split_once('x')
+        .and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)))
+        .unwrap_or((640, 480));
+    let scale = (max_side as f32 / w.max(h) as f32).min(1.0);
+    let (w, h) = (
+        ((w as f32 * scale) as u32).max(1),
+        ((h as f32 * scale) as u32).max(1),
+    );
+    let seed = name
+        .bytes()
+        .fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
+    let hue = (seed % 360) as f32;
+    let sticker = name.starts_with("sticker");
+    let video = name.starts_with("video");
+    let aspect = h as f32 / w as f32;
+    let mut px = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let (fx, fy) = (x as f32 / w as f32, y as f32 / h as f32);
+            let rgba: [f32; 4] = if sticker {
+                let (dx, dy) = (fx - 0.5, fy - 0.5);
+                let r = (dx * dx + dy * dy).sqrt();
+                let eye = ((fx - 0.36).powi(2) + (fy - 0.4).powi(2)).sqrt() < 0.05
+                    || ((fx - 0.64).powi(2) + (fy - 0.4).powi(2)).sqrt() < 0.05;
+                let smile = (r - 0.25).abs() < 0.03 && fy > 0.55;
+                if r > 0.46 {
+                    [0.0, 0.0, 0.0, 0.0]
+                } else if eye || smile {
+                    [0.25, 0.15, 0.05, 1.0]
+                } else {
+                    [1.0, 0.8, 0.2, 1.0]
+                }
+            } else {
+                let hills = 0.62 + 0.08 * (fx * 9.0 + seed as f32).sin();
+                let sun = ((fx - 0.72).powi(2) + ((fy - 0.28) * aspect).powi(2)).sqrt() < 0.09;
+                let dark = if video { 0.55 } else { 1.0 };
+                let c = if sun {
+                    [1.0, 0.92, 0.6]
+                } else if fy > hills {
+                    hsv(hue + 120.0, 0.45, 0.55 - 0.2 * (fy - hills))
+                } else {
+                    hsv(hue, 0.35 + 0.3 * fy, 0.95 - 0.25 * fy)
+                };
+                [c[0] * dark, c[1] * dark, c[2] * dark, 1.0]
+            };
+            let i = ((y * w + x) * 4) as usize;
+            for (k, v) in rgba.iter().enumerate() {
+                px[i + k] = (v.clamp(0.0, 1.0) * 255.0) as u8;
+            }
+        }
+    }
+    DecodedImage {
+        width: w,
+        height: h,
+        rgba: px.into(),
+    }
+}
+
+fn hsv(h: f32, s: f32, v: f32) -> [f32; 3] {
+    let h = h.rem_euclid(360.0) / 60.0;
+    let c = v * s;
+    let x = c * (1.0 - (h % 2.0 - 1.0).abs());
+    let (r, g, b) = match h as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = v - c;
+    [r + m, g + m, b + m]
 }

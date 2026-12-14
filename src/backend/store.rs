@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 
 use crate::proto::http::Cookies;
 
-fn data_dir() -> Result<PathBuf> {
+pub(super) fn data_dir() -> Result<PathBuf> {
     let dir = dirs::data_local_dir()
         .context("no data folder on this system")?
         .join("messenger-native");

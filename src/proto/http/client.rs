@@ -26,6 +26,8 @@ const HEADER_TIMEOUT: Duration = Duration::from_secs(20);
 /// MX `LightspeedSyncTimeout` / `LightspeedSyncHeaderTimeout` (GraphQL docs with SlowQuery).
 const LS_SYNC_TIMEOUT: Duration = Duration::from_secs(90);
 const LS_SYNC_HEADER_TIMEOUT: Duration = Duration::from_secs(60);
+/// MX `MediaUploadTimeout`: total and per-read limit of a media upload.
+const MEDIA_UPLOAD_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// MX `checkHTTPRedirect`: `len(via) > 5` fails.
 const MAX_REDIRECTS: usize = 5;
 
@@ -82,6 +84,7 @@ pub struct HttpClient {
 struct Inner {
     http: reqwest::Client,
     ls_sync_http: reqwest::Client,
+    upload_http: reqwest::Client,
     endpoints: Endpoints,
     cookies: Mutex<Cookies>,
     config: RwLock<Option<Arc<PageConfig>>>,
@@ -107,6 +110,7 @@ impl HttpClient {
             inner: Arc::new(Inner {
                 http: build_reqwest(GLOBAL_TIMEOUT, HEADER_TIMEOUT)?,
                 ls_sync_http: build_reqwest(LS_SYNC_TIMEOUT, LS_SYNC_HEADER_TIMEOUT)?,
+                upload_http: build_reqwest(MEDIA_UPLOAD_TIMEOUT, MEDIA_UPLOAD_TIMEOUT)?,
                 endpoints: Endpoints::for_platform(cookies.platform()),
                 cookies: Mutex::new(cookies),
                 config: RwLock::new(None),
@@ -114,6 +118,11 @@ impl HttpClient {
                 ls_requests: AtomicI64::new(0),
             }),
         })
+    }
+
+    /// MX `uploadClient`: long timeouts for media uploads.
+    pub(crate) fn upload_http(&self) -> &reqwest::Client {
+        &self.inner.upload_http
     }
 
     /// Current cookies (refreshed from `Set-Cookie` headers). Persist them after requests.

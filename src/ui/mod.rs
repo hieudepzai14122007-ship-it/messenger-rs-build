@@ -4,6 +4,7 @@ mod chat_list;
 mod conversation;
 mod fonts;
 mod login;
+mod media;
 mod status_bar;
 mod store;
 mod text;
@@ -16,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use egui::{Align2, FontId, RichText};
 
-use crate::model::{ConnState, ThreadKey, UiCommand, UiEvent};
+use crate::model::{AttachmentSummary, ConnState, ThreadKey, UiCommand, UiEvent};
 use conversation::ThreadView;
 use login::LoginForm;
 use store::Store;
@@ -25,6 +26,7 @@ use store::Store;
 const NOTICE_TTL: Duration = Duration::from_secs(6);
 
 pub struct App {
+    ctx: egui::Context,
     tx: Sender<UiCommand>,
     rx: Receiver<UiEvent>,
     /// `None` until the backend reports its first state.
@@ -38,6 +40,9 @@ pub struct App {
     notice: Option<(String, Instant)>,
     confirm_logout: bool,
     fonts_checked: bool,
+    media: media::MediaCache,
+    /// Photo shown in the full-window viewer.
+    viewer: Option<AttachmentSummary>,
 }
 
 impl App {
@@ -49,6 +54,7 @@ impl App {
         fonts::install(&cc.egui_ctx);
         theme::install(&cc.egui_ctx);
         Self {
+            ctx: cc.egui_ctx.clone(),
             tx,
             rx,
             state: None,
@@ -61,6 +67,8 @@ impl App {
             notice: None,
             confirm_logout: false,
             fonts_checked: false,
+            media: media::MediaCache::default(),
+            viewer: None,
         }
     }
 
@@ -89,6 +97,7 @@ impl App {
         self.views.clear();
         self.selected = None;
         self.confirm_logout = false;
+        self.viewer = None;
     }
 
     fn drain_events(&mut self) {
@@ -145,6 +154,13 @@ impl App {
                 }
                 self.store.apply_send_result(thread, &otid, result);
             }
+            UiEvent::UploadProgress {
+                otid, sent, total, ..
+            } => self.store.set_upload_progress(&otid, sent, total),
+            UiEvent::ImageLoaded { key, result } => {
+                let ctx = self.ctx.clone();
+                self.media.insert(&ctx, key, result);
+            }
             UiEvent::Notice(text) => {
                 tracing::info!(notice = %text);
                 self.notice = Some((text, Instant::now()));
@@ -197,6 +213,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.check_fonts(&ctx);
+        self.media.begin_frame();
 
         // Repaint when the notice should disappear (no continuous repaint).
         if let Some((_, at)) = &self.notice {
@@ -224,8 +241,12 @@ impl eframe::App for App {
                     self.startup_ui(ui, "Loading your chats…");
                 } else {
                     self.main_ui(ui);
+                    self.viewer_ui(&ctx);
                 }
             }
+        }
+        for key in self.media.take_requests() {
+            self.send(UiCommand::LoadImage(key));
         }
     }
 
@@ -235,6 +256,34 @@ impl eframe::App for App {
 }
 
 impl App {
+    fn viewer_ui(&mut self, ctx: &egui::Context) {
+        let Some(a) = self.viewer.clone() else {
+            return;
+        };
+        let thumb = media::thumb_key(&a);
+        let full = media::full_key(&a);
+        // Look the thumbnail up first: it is shown while the full photo loads.
+        let thumb_tex = thumb.and_then(|k| self.media.peek(&k).cloned());
+        let lookup = full.as_ref().map(|k| self.media.get(k));
+        match media::viewer_ui(ctx, &a, lookup, thumb_tex.as_ref()) {
+            media::ViewerAction::None => {}
+            media::ViewerAction::Close => self.viewer = None,
+            media::ViewerAction::Open | media::ViewerAction::Save if a.url.is_none() => {}
+            action => {
+                let save = matches!(action, media::ViewerAction::Save);
+                self.send(UiCommand::OpenMedia {
+                    url: a.url.clone().unwrap_or_default(),
+                    filename: a.title.clone(),
+                    save,
+                });
+                self.notice = Some((
+                    if save { "Saving…" } else { "Opening…" }.to_string(),
+                    Instant::now(),
+                ));
+            }
+        }
+    }
+
     fn main_ui(&mut self, ui: &mut egui::Ui) {
         let p = theme::palette(ui.ctx());
         egui::Panel::left("chat_list")

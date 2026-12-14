@@ -7,6 +7,8 @@
 
 use std::collections::HashMap;
 
+use std::path::PathBuf;
+
 use crate::model::{ChatMessage, ThreadKey, ThreadSummary};
 
 #[derive(Default)]
@@ -20,6 +22,8 @@ pub struct Store {
     messages: HashMap<ThreadKey, Vec<ChatMessage>>,
     /// Why a send failed, by otid.
     send_errors: HashMap<String, String>,
+    /// Upload progress (0..=1) of files being sent, by otid.
+    uploads: HashMap<String, f32>,
 }
 
 impl Store {
@@ -70,6 +74,29 @@ impl Store {
 
     pub fn messages(&self, thread: ThreadKey) -> &[ChatMessage] {
         self.messages.get(&thread).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn upload_progress(&self, otid: &str) -> Option<f32> {
+        self.uploads.get(otid).copied()
+    }
+
+    pub fn set_upload_progress(&mut self, otid: &str, sent: u64, total: u64) {
+        let f = if total == 0 {
+            1.0
+        } else {
+            (sent as f64 / total as f64) as f32
+        };
+        self.uploads.insert(otid.to_string(), f.clamp(0.0, 1.0));
+    }
+
+    /// The file of a failed media message, to send it again.
+    pub fn failed_file(&self, thread: ThreadKey, otid: &str) -> Option<PathBuf> {
+        self.messages(thread)
+            .iter()
+            .find(|m| m.failed && m.otid.as_deref() == Some(otid))?
+            .attachments
+            .iter()
+            .find_map(|a| a.local_path.clone())
     }
 
     pub fn send_error(&self, otid: &str) -> Option<&str> {
@@ -132,6 +159,7 @@ impl Store {
         otid: &str,
         result: Result<String, String>,
     ) {
+        self.uploads.remove(otid);
         let Some(list) = self.messages.get_mut(&thread) else {
             return;
         };
@@ -181,6 +209,7 @@ impl Store {
         let text = m.text.clone();
         list.sort_by_key(|m| m.timestamp_ms);
         self.send_errors.remove(old_otid);
+        self.uploads.remove(old_otid);
         Some(text)
     }
 }

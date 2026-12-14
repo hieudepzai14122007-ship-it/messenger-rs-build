@@ -103,6 +103,11 @@ pub struct Mapper {
     has_more_before: HashMap<ThreadKey, bool>,
 }
 
+/// A pixel size from the server (0 when missing or nonsense).
+fn dimension(v: i64) -> u32 {
+    u32::try_from(v).ok().filter(|&v| v <= 20_000).unwrap_or(0)
+}
+
 fn non_empty(s: &str) -> Option<String> {
     (!s.is_empty()).then(|| s.to_string())
 }
@@ -131,7 +136,7 @@ impl Mapper {
         self.messages
             .get(&thread)?
             .values()
-            .filter(|m| !m.pending)
+            .filter(|m| !m.pending && !m.failed)
             .min_by_key(|m| m.timestamp_ms)
             .map(|m| (m.timestamp_ms, m.id.clone()))
     }
@@ -400,10 +405,28 @@ impl Mapper {
             } else {
                 a.filename.clone()
             };
+            let preview_url = match kind {
+                AttachmentKind::Image | AttachmentKind::Video | AttachmentKind::Sticker => {
+                    non_empty(&a.preview_url)
+                        .or_else(|| non_empty(&a.preview_url_large))
+                        .or_else(|| {
+                            (kind != AttachmentKind::Video)
+                                .then(|| non_empty(&a.playable_url))
+                                .flatten()
+                        })
+                }
+                _ => None,
+            };
             attach(
                 a.thread_key,
                 &a.message_id,
-                AttachmentSummary { kind, title, url },
+                AttachmentSummary {
+                    preview_url,
+                    width: dimension(a.preview_width),
+                    height: dimension(a.preview_height),
+                    duration_ms: a.playable_duration_ms.max(0),
+                    ..AttachmentSummary::new(kind, title, url)
+                },
             );
         }
         for a in &t.ls_insert_xma_attachment {
@@ -418,11 +441,7 @@ impl Mapper {
             attach(
                 a.thread_key,
                 &a.message_id,
-                AttachmentSummary {
-                    kind: AttachmentKind::Link,
-                    title,
-                    url,
-                },
+                AttachmentSummary::new(AttachmentKind::Link, title, url),
             );
         }
         for a in &t.ls_insert_sticker_attachment {
@@ -431,14 +450,17 @@ impl Mapper {
             } else {
                 a.accessibility_summary_text.clone()
             };
-            let url = non_empty(&a.preview_url).or_else(|| non_empty(&a.playable_url));
+            let preview = non_empty(&a.preview_url)
+                .or_else(|| non_empty(&a.image_url))
+                .or_else(|| non_empty(&a.playable_url));
             attach(
                 a.thread_key,
                 &a.message_id,
                 AttachmentSummary {
-                    kind: AttachmentKind::Sticker,
-                    title,
-                    url,
+                    preview_url: preview.clone(),
+                    width: dimension(a.preview_width),
+                    height: dimension(a.preview_height),
+                    ..AttachmentSummary::new(AttachmentKind::Sticker, title, preview)
                 },
             );
         }
@@ -528,6 +550,22 @@ impl Mapper {
             failed: false,
             attachments: Vec::new(),
         };
+        self.messages
+            .entry(thread)
+            .or_default()
+            .insert(msg.id.clone(), msg.clone());
+        msg
+    }
+
+    /// A file we are sending, shown before the server confirms it.
+    pub fn pending_media(
+        &mut self,
+        thread: ThreadKey,
+        otid: &str,
+        attachment: AttachmentSummary,
+    ) -> ChatMessage {
+        let mut msg = self.pending_message(thread, otid, "");
+        msg.attachments.push(attachment);
         self.messages
             .entry(thread)
             .or_default()
@@ -794,6 +832,10 @@ mod tests {
             attachment_type: AttachmentType::VIDEO,
             filename: "clip.mp4".into(),
             playable_url: "https://vid/clip.mp4".into(),
+            preview_url: "https://vid/thumb.jpg".into(),
+            preview_width: 1280,
+            preview_height: 720,
+            playable_duration_ms: 14_000,
             ..Default::default()
         });
         let msgs = messages_of(&m.apply(&t));
@@ -809,6 +851,15 @@ mod tests {
             (a[1].kind, a[1].title.as_str()),
             (AttachmentKind::Video, "clip.mp4")
         );
+        // Videos: the file to play, plus a thumbnail and its size for the tile.
+        assert_eq!(a[1].url.as_deref(), Some("https://vid/clip.mp4"));
+        assert_eq!(a[1].preview_url.as_deref(), Some("https://vid/thumb.jpg"));
+        assert_eq!(
+            (a[1].width, a[1].height, a[1].duration_ms),
+            (1280, 720, 14_000)
+        );
+        // Photos: the picture itself is the preview.
+        assert_eq!(a[0].preview_url.as_deref(), Some("https://img/p.jpg"));
     }
 
     #[test]

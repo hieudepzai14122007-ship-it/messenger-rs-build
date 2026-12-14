@@ -3,6 +3,7 @@
 
 pub mod demo;
 mod mapper;
+mod media;
 mod store;
 
 use std::sync::Arc;
@@ -12,7 +13,7 @@ use anyhow::{Context, Result};
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 
-use crate::model::{ConnState, ThreadKey, UiCommand, UiEvent};
+use crate::model::{AttachmentKind, AttachmentSummary, ConnState, ThreadKey, UiCommand, UiEvent};
 use crate::proto::client::{
     Client, ClientConfig, ClientEvent, apply_page_sync, parent_thread_keys,
 };
@@ -71,6 +72,7 @@ enum Internal {
     State(ConnState),
     Ready {
         client: Client,
+        http: HttpClient,
         me: i64,
         name: String,
         page: Option<Box<LsTable>>,
@@ -95,12 +97,14 @@ struct Backend {
     client_rx: Option<mpsc::UnboundedReceiver<ClientEvent>>,
     session: Option<Session>,
     mapper: Mapper,
+    media: media::Media,
 }
 
 struct Session {
     supervisor: JoinHandle<()>,
     retry: Arc<Notify>,
     client: Option<Client>,
+    http: Option<HttpClient>,
     connected: bool,
 }
 
@@ -108,6 +112,7 @@ impl Backend {
     fn new(ctx: egui::Context, ui: std::sync::mpsc::Sender<UiEvent>) -> Self {
         let (internal_tx, internal_rx) = mpsc::unbounded_channel();
         let (client_tx, client_rx) = mpsc::unbounded_channel();
+        let media = media::Media::new(ui.clone(), ctx.clone());
         Self {
             ctx,
             ui,
@@ -117,6 +122,7 @@ impl Backend {
             client_rx: Some(client_rx),
             session: None,
             mapper: Mapper::new(0),
+            media,
         }
     }
 
@@ -170,6 +176,7 @@ impl Backend {
             supervisor,
             retry,
             client: None,
+            http: None,
             connected: false,
         });
     }
@@ -182,6 +189,14 @@ impl Backend {
             }
         }
         self.mapper = Mapper::new(0);
+    }
+
+    /// The HTTP client of a connected session (for uploads).
+    fn http(&self) -> Option<&HttpClient> {
+        self.session
+            .as_ref()
+            .filter(|s| s.connected)
+            .and_then(|s| s.http.as_ref())
     }
 
     fn client(&self) -> Option<&Client> {
@@ -218,9 +233,17 @@ impl Backend {
                 if let Err(e) = store::delete_cookies() {
                     tracing::warn!(error = %e, "could not delete the saved session");
                 }
+                media::clear_cache();
                 self.mapper = Mapper::new(0);
                 self.emit(UiEvent::State(ConnState::LoggedOut));
             }
+            UiCommand::SendFile { thread, path, otid } => self.send_file(thread, path, otid),
+            UiCommand::LoadImage(key) => self.media.load_image(key),
+            UiCommand::OpenMedia {
+                url,
+                filename,
+                save,
+            } => self.media.open(url, filename, save),
             UiCommand::Retry => {
                 if let Some(s) = &self.session {
                     s.retry.notify_one();
@@ -324,6 +347,88 @@ impl Backend {
         }
     }
 
+    /// Upload a file and send it as its own message (pending until confirmed).
+    fn send_file(&mut self, thread: ThreadKey, path: std::path::PathBuf, otid: String) {
+        let filename = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "file".into());
+        let head = read_head(&path);
+        let ftype = media::detect(&path, &head);
+        let size = std::fs::metadata(&path).map(|m| m.len());
+        let (width, height) = if ftype.kind == AttachmentKind::Image {
+            media::image_dimensions(&path).unwrap_or((0, 0))
+        } else {
+            (0, 0)
+        };
+        let attachment = AttachmentSummary {
+            width,
+            height,
+            local_path: Some(path.clone()),
+            ..AttachmentSummary::new(ftype.kind, filename.clone(), None)
+        };
+        let pending = self.mapper.pending_media(thread, &otid, attachment);
+        self.emit(UiEvent::MessagesUpserted {
+            thread,
+            messages: vec![pending],
+        });
+
+        let refuse = |this: &mut Self, reason: String| {
+            this.on_internal(Internal::SendDone {
+                thread,
+                otid: otid.clone(),
+                result: Err(reason),
+            });
+        };
+        let size = match size {
+            Ok(n) => n,
+            Err(e) => return refuse(self, format!("Could not read the file: {e}")),
+        };
+        if size > media::MAX_UPLOAD_BYTES {
+            return refuse(
+                self,
+                format!(
+                    "This file is {:.1} MB; Messenger accepts up to 25 MB.",
+                    size as f64 / (1024.0 * 1024.0)
+                ),
+            );
+        }
+        if self.mapper.thread(thread).is_some_and(|t| t.encrypted) {
+            return refuse(
+                self,
+                "End-to-end encrypted chats are not supported yet.".into(),
+            );
+        }
+        let (Some(client), Some(http)) = (self.client().cloned(), self.http().cloned()) else {
+            return refuse(self, "Not connected.".into());
+        };
+
+        let tx = self.internal_tx.clone();
+        let progress = upload_progress(self.ui.clone(), self.ctx.clone(), thread, otid.clone());
+        tokio::spawn(async move {
+            let result: Result<String> = async {
+                let data = tokio::fs::read(&path).await.context("reading the file")?;
+                let uploaded = http
+                    .upload_media(thread, &filename, ftype.mime, &data, Some(progress))
+                    .await?;
+                tracing::info!(thread, kind = ?ftype.kind, size = data.len(), "file uploaded");
+                client
+                    .send_media(thread, &otid, vec![uploaded.fbid()])
+                    .await
+            }
+            .await;
+            let result = result.map_err(|e| {
+                tracing::warn!(thread, error = format!("{e:#}"), "sending a file failed");
+                format!("{e:#}")
+            });
+            let _ = tx.send(Internal::SendDone {
+                thread,
+                otid,
+                result,
+            });
+        });
+    }
+
     fn on_internal(&mut self, ev: Internal) {
         match ev {
             Internal::State(state) => {
@@ -334,6 +439,7 @@ impl Backend {
             }
             Internal::Ready {
                 client,
+                http,
                 me,
                 name,
                 page,
@@ -341,6 +447,7 @@ impl Backend {
                 self.mapper = Mapper::new(me);
                 if let Some(s) = &mut self.session {
                     s.client = Some(client);
+                    s.http = Some(http);
                 }
                 self.emit(UiEvent::Me { user_id: me, name });
                 if let Some(page) = page {
@@ -408,6 +515,39 @@ impl Backend {
             }
         }
     }
+}
+
+/// The first bytes of a file, for type detection.
+fn read_head(path: &std::path::Path) -> Vec<u8> {
+    use std::io::Read;
+    let mut head = vec![0u8; 32];
+    let n = std::fs::File::open(path)
+        .and_then(|mut f| f.read(&mut head))
+        .unwrap_or(0);
+    head.truncate(n);
+    head
+}
+
+/// Reports upload progress to the UI, at most once per percent.
+fn upload_progress(
+    ui: std::sync::mpsc::Sender<UiEvent>,
+    ctx: egui::Context,
+    thread: ThreadKey,
+    otid: String,
+) -> crate::proto::http::mercury::Progress {
+    let last = std::sync::atomic::AtomicU64::new(u64::MAX);
+    Arc::new(move |sent, total| {
+        let pct = sent * 100 / total.max(1);
+        if last.swap(pct, std::sync::atomic::Ordering::Relaxed) != pct {
+            let _ = ui.send(UiEvent::UploadProgress {
+                thread,
+                otid: otid.clone(),
+                sent,
+                total,
+            });
+            ctx.request_repaint();
+        }
+    })
 }
 
 fn is_auth_error(e: &anyhow::Error) -> bool {
@@ -572,6 +712,7 @@ async fn prepare(
     let client = Client::new(socket, cfg, sync, client_events);
     let _ = internal.send(Internal::Ready {
         client: client.clone(),
+        http: http.clone(),
         me: page.user_id,
         name: page.name.clone(),
         page: table.map(Box::new),

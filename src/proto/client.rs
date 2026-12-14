@@ -475,7 +475,25 @@ impl Client {
     /// Send a text message; returns the server message id.
     pub async fn send_text(&self, thread: ThreadKey, otid: &str, text: &str) -> Result<String> {
         let otid_num: i64 = otid.parse().context("bad otid")?;
-        let send = SendMessageTask::text(thread, otid_num, text);
+        self.send_message(SendMessageTask::text(thread, otid_num, text), otid)
+            .await
+    }
+
+    /// Send uploaded media (ids from `HttpClient::upload_media`); returns the message id.
+    pub async fn send_media(
+        &self,
+        thread: ThreadKey,
+        otid: &str,
+        fbids: Vec<i64>,
+    ) -> Result<String> {
+        let otid_num: i64 = otid.parse().context("bad otid")?;
+        self.send_message(SendMessageTask::media(thread, otid_num, fbids), otid)
+            .await
+    }
+
+    /// MX ToMeta: the message task plus a read receipt for the thread.
+    async fn send_message(&self, send: SendMessageTask, otid: &str) -> Result<String> {
+        let thread = send.thread_id;
         let read = ThreadMarkReadTask {
             thread_id: thread,
             last_read_watermark_ts: now_ms(),
@@ -598,6 +616,8 @@ mod tests {
     #[derive(Debug, Clone, PartialEq)]
     enum Seen {
         Tasks(Vec<i64>),
+        /// A SendMessage task with attachments: (send_type, attachment_fbids).
+        Media(i64, Vec<i64>),
         Db {
             db: i64,
             kind: u64,
@@ -715,6 +735,12 @@ mod tests {
                     }
                     46 => {
                         let otid = body["otid"].as_str().unwrap();
+                        if let Some(ids) = body["attachment_fbids"].as_array() {
+                            seen.lock().unwrap().push(Seen::Media(
+                                body["send_type"].as_i64().unwrap(),
+                                ids.iter().map(|i| i.as_i64().unwrap()).collect(),
+                            ));
+                        }
                         calls.push(call(
                             "replaceOptimsiticMessage",
                             2,
@@ -957,6 +983,24 @@ mod tests {
         assert_eq!(
             gw.seen.lock().unwrap().last(),
             Some(&Seen::Tasks(vec![46, 21]))
+        );
+
+        // Media: the uploaded ids go in attachment_fbids with send_type 3.
+        let mid = timeout(
+            WAIT,
+            client.send_media(THREAD, "7000000000000000002", vec![9007199254740993]),
+        )
+        .await
+        .expect("media send timed out")
+        .expect("media send failed");
+        assert_eq!(mid, "mid.$test1");
+        let seen = gw.seen.lock().unwrap().clone();
+        assert_eq!(
+            seen[seen.len() - 2..],
+            [
+                Seen::Tasks(vec![46, 21]),
+                Seen::Media(3, vec![9007199254740993])
+            ]
         );
 
         // A live message pushed on the inbox stream arrives as a table.

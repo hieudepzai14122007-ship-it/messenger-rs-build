@@ -1,6 +1,9 @@
 //! App-level data shared by the backend (protocol) and the UI.
 //! The UI only ever sees these types, never raw protocol tables.
 
+use std::path::PathBuf;
+use std::sync::Arc;
+
 /// Messenger thread (conversation) identifier.
 pub type ThreadKey = i64;
 
@@ -35,7 +38,64 @@ pub struct AttachmentSummary {
     pub kind: AttachmentKind,
     /// File name, link title or a short description.
     pub title: String,
+    /// The full file (photo, video, document) or a link's target.
     pub url: Option<String>,
+    /// Image shown in the chat: the photo itself, a video's thumbnail or a sticker.
+    pub preview_url: Option<String>,
+    /// Pixel size of the preview; 0 when unknown.
+    pub width: u32,
+    pub height: u32,
+    /// Length of a video or voice message; 0 when unknown.
+    pub duration_ms: i64,
+    /// A file on this computer that we are sending, shown until the server copy arrives.
+    pub local_path: Option<PathBuf>,
+}
+
+impl AttachmentSummary {
+    pub fn new(kind: AttachmentKind, title: impl Into<String>, url: Option<String>) -> Self {
+        Self {
+            kind,
+            title: title.into(),
+            url,
+            preview_url: None,
+            width: 0,
+            height: 0,
+            duration_ms: 0,
+            local_path: None,
+        }
+    }
+
+    /// Where to get the picture shown in the chat, if there is one.
+    pub fn preview_source(&self) -> Option<MediaSource> {
+        if let Some(p) = &self.local_path
+            && matches!(self.kind, AttachmentKind::Image | AttachmentKind::Sticker)
+        {
+            return Some(MediaSource::File(p.clone()));
+        }
+        self.preview_url.clone().map(MediaSource::Url)
+    }
+}
+
+/// Where an image comes from.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum MediaSource {
+    Url(String),
+    File(PathBuf),
+}
+
+/// An image to decode, scaled down so that neither side exceeds `max_side`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ImageKey {
+    pub source: MediaSource,
+    pub max_side: u32,
+}
+
+/// A decoded image, RGBA8, not premultiplied.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecodedImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Arc<[u8]>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -92,6 +152,21 @@ pub enum UiCommand {
         text: String,
         otid: String,
     },
+    /// Send a photo, video or other file as its own message.
+    SendFile {
+        thread: ThreadKey,
+        path: PathBuf,
+        otid: String,
+    },
+    /// Download (or read) and decode an image; answered with `ImageLoaded`.
+    LoadImage(ImageKey),
+    /// Download a photo or video, then open it in the system's default app, or save it
+    /// in the Downloads folder.
+    OpenMedia {
+        url: String,
+        filename: String,
+        save: bool,
+    },
     /// Reconnect now after a failure.
     Retry,
 }
@@ -126,6 +201,17 @@ pub enum UiEvent {
         thread: ThreadKey,
         otid: String,
         result: Result<String, String>,
+    },
+    /// Upload progress of a file we are sending (pending message `otid`).
+    UploadProgress {
+        thread: ThreadKey,
+        otid: String,
+        sent: u64,
+        total: u64,
+    },
+    ImageLoaded {
+        key: ImageKey,
+        result: Result<DecodedImage, String>,
     },
     /// Short message for the status bar.
     Notice(String),
