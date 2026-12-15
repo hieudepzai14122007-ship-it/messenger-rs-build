@@ -149,10 +149,15 @@ Hover over a message to see three buttons next to it: **react**, **reply** and
 - **Search:** Ctrl+F (⌘F), or the magnifier in the chat header, searches the
   messages loaded in the chat, ignoring case and Vietnamese accents (*hang* finds
   *Hằng*). Enter goes to the next older match, Shift+Enter to the newer one; matches
-  are highlighted. *Search older* loads older messages and keeps looking. Esc closes
-  the search bar.
+  are highlighted. *Search older* (or Enter at the oldest match) loads older messages
+  and keeps looking. Esc closes the search bar. Ctrl+K (⌘K) still searches your
+  chats by name.
 
 ![Searching a chat (demo data)](docs/screenshots/search.png)
+
+None of this works in end-to-end encrypted chats yet (they come in stage 3).
+Search only looks through messages the app has loaded; Messenger's own search of a
+whole chat's history is not used.
 
 In the demo (`--demo`), send a message in an open chat and the other side will
 read it, type, and answer, sometimes quoting you or reacting.

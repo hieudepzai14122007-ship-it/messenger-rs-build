@@ -68,6 +68,12 @@ pub struct ThreadView {
     anchor: Option<(String, f32)>,
     /// Was the list scrolled to the bottom last frame?
     was_at_bottom: bool,
+    /// Keep the newest message in view when the list grows (a new message,
+    /// "Seen", the typing dots, a picture that finished loading).
+    follow: bool,
+    /// Height of the scrolled content and the scroll offset, last frame.
+    content_height: f32,
+    last_offset: f32,
     /// The list has reached the bottom since the chat was opened. Until then
     /// the top of the list is not a request for older history.
     settled: bool,
@@ -78,6 +84,8 @@ pub struct ThreadView {
     /// back from the backend a frame or more later).
     pub(super) reveal: Vec<String>,
     focus_composer: bool,
+    /// Put the text cursor at the end of the draft (it was filled in for us).
+    cursor_to_end: bool,
     /// Height of the composer text last frame (the row is sized from it).
     composer_height: f32,
     /// The message the next one replies to (banner above the composer).
@@ -127,12 +135,14 @@ impl ThreadView {
         }
         self.draft = m.text.clone();
         self.focus_composer = true;
+        self.cursor_to_end = true;
     }
 
     /// Leave edit mode and put the earlier draft back.
     fn stop_editing(&mut self) {
         if let Some((_, saved)) = self.editing.take() {
             self.draft = saved;
+            self.cursor_to_end = true;
         }
     }
 
@@ -262,10 +272,7 @@ fn pasted_files(text: &str) -> Option<Vec<std::path::PathBuf>> {
                 url.to_file_path().ok()
             } else {
                 let path = std::path::PathBuf::from(l);
-                let ext = path
-                    .extension()?
-                    .to_str()?
-                    .to_ascii_lowercase();
+                let ext = path.extension()?.to_str()?.to_ascii_lowercase();
                 (path.is_absolute() && MEDIA_EXTENSIONS.contains(&ext.as_str()) && path.is_file())
                     .then_some(path)
             }
@@ -314,16 +321,12 @@ impl App {
             let view = self.views.entry(key).or_default();
             let action = egui::Panel::top("conversation_search")
                 .resizable(false)
-                .frame(
-                    Frame::new()
-                        .fill(p.bg)
-                        .inner_margin(Margin {
-                            left: 16,
-                            right: 16,
-                            top: 0,
-                            bottom: 8,
-                        }),
-                )
+                .frame(Frame::new().fill(p.bg).inner_margin(Margin {
+                    left: 16,
+                    right: 16,
+                    top: 0,
+                    bottom: 8,
+                }))
                 .show(ui, |ui| match &mut view.search {
                     Some(s) => search::bar(ui, s, key, can_load_older),
                     None => search::BarAction::None,
@@ -384,7 +387,12 @@ impl App {
 
         let key = thread.key;
         if self.voice.recording_in(key) {
-            let height = self.views.entry(key).or_default().composer_height.clamp(36.0, 140.0);
+            let height = self
+                .views
+                .entry(key)
+                .or_default()
+                .composer_height
+                .clamp(36.0, 140.0);
             match voice::recording_bar(ui, &self.voice, height) {
                 voice::BarAction::None => {}
                 voice::BarAction::Cancel => self.voice.cancel_recording(),
@@ -453,6 +461,15 @@ impl App {
                         );
                         if std::mem::take(&mut view.focus_composer) {
                             response.request_focus();
+                        }
+                        if std::mem::take(&mut view.cursor_to_end) {
+                            let mut state =
+                                TextEdit::load_state(ui.ctx(), response.id).unwrap_or_default();
+                            let end = egui::text::CCursor::new(view.draft.chars().count());
+                            state
+                                .cursor
+                                .set_char_range(Some(egui::text::CCursorRange::one(end)));
+                            state.store(ui.ctx(), response.id);
                         }
                         typed = response.changed();
                         if response.has_focus() {
@@ -572,13 +589,13 @@ impl App {
                 } else {
                     detail
                 };
-                let g = widgets::one_line(ui, &hint, FontId::proportional(12.5), p.text_weak, text_w);
+                let g =
+                    widgets::one_line(ui, &hint, FontId::proportional(12.5), p.text_weak, text_w);
                 let (r, _) = ui.allocate_exact_size(g.size(), Sense::hover());
                 ui.painter().galley(r.min, g, p.text_weak);
             });
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                let x = ui
-                    .add(egui::Button::new(RichText::new("\u{2715}").color(p.text_weak)).frame(false))
+                let x = widgets::icon_button(ui, 26.0, widgets::close_icon, p.text_weak, true)
                     .on_hover_text("Cancel (Esc)");
                 close = x.clicked();
             });
@@ -705,42 +722,47 @@ impl App {
         };
         let p = theme::palette(ctx);
         let mut answer = None;
-        let modal = egui::Modal::new(Id::unique(("unsend", key))).show(ctx, |ui| {
-            ui.set_width(340.0);
-            ui.label(
-                RichText::new("Unsend this message?")
-                    .font(FontId::new(17.0, fonts::bold()))
-                    .color(p.text),
-            );
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new(
-                    "It will be removed for everyone in the chat. They may have seen it \
+        let frame = Frame::popup(&ctx.global_style())
+            .inner_margin(Margin::same(20))
+            .corner_radius(CornerRadius::same(12));
+        let modal = egui::Modal::new(Id::unique(("unsend", key)))
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.set_width(340.0);
+                ui.label(
+                    RichText::new("Unsend this message?")
+                        .font(FontId::new(17.0, fonts::bold()))
+                        .color(p.text),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "It will be removed for everyone in the chat. They may have seen it \
                      already.",
-                )
-                .color(p.text_weak),
-            );
-            ui.add_space(14.0);
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                let unsend = egui::Button::new(
-                    RichText::new("Unsend")
-                        .font(FontId::new(14.0, fonts::bold()))
-                        .color(Color32::WHITE),
-                )
-                .fill(p.error)
-                .corner_radius(CornerRadius::same(8))
-                .min_size(vec2(84.0, 32.0));
-                if ui.add(unsend).clicked() {
-                    answer = Some(true);
-                }
-                let cancel = egui::Button::new("Cancel")
+                    )
+                    .color(p.text_weak),
+                );
+                ui.add_space(14.0);
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    let unsend = egui::Button::new(
+                        RichText::new("Unsend")
+                            .font(FontId::new(14.0, fonts::bold()))
+                            .color(Color32::WHITE),
+                    )
+                    .fill(p.error)
                     .corner_radius(CornerRadius::same(8))
                     .min_size(vec2(84.0, 32.0));
-                if ui.add(cancel).clicked() {
-                    answer = Some(false);
-                }
+                    if ui.add(unsend).clicked() {
+                        answer = Some(true);
+                    }
+                    let cancel = egui::Button::new("Cancel")
+                        .corner_radius(CornerRadius::same(8))
+                        .min_size(vec2(84.0, 32.0));
+                    if ui.add(cancel).clicked() {
+                        answer = Some(false);
+                    }
+                });
             });
-        });
         if modal.should_close() && answer.is_none() {
             answer = Some(false);
         }
@@ -957,7 +979,11 @@ impl App {
             .as_ref()
             .and_then(|s| s.selected())
             .map(str::to_owned);
-        if view.flash.as_ref().is_some_and(|(_, t)| t.elapsed() > FLASH) {
+        if view
+            .flash
+            .as_ref()
+            .is_some_and(|(_, t)| t.elapsed() > FLASH)
+        {
             view.flash = None;
         }
         let flash = view.flash.as_ref().map(|(id, t)| (id.clone(), t.elapsed()));
@@ -991,6 +1017,9 @@ impl App {
         let mut first_anchor = None;
         let scroll_to_bottom = std::mem::take(&mut view.scroll_to_bottom);
         let mut revealed: Vec<String> = Vec::new();
+        // Scrolled to a message this frame (search, a quote): stop following
+        // the bottom, or growth below would pull the view back down.
+        let mut jumped = false;
 
         let mut area = egui::ScrollArea::vertical()
             .id_salt(("messages", key))
@@ -1085,6 +1114,7 @@ impl App {
                     let rect = Rect::from_x_y_ranges(0.0..=width, top..=ui.cursor().top());
                     ui.scroll_to_rect(rect, Some(Align::Center));
                     view.scroll_to = None;
+                    jumped = true;
                     view.flash = Some((m.id.clone(), Instant::now()));
                 }
                 ui.add_space(if last_in_group { 10.0 } else { 2.0 });
@@ -1096,6 +1126,9 @@ impl App {
                 typing_bubble(ui, &p, &typists, thread.is_group);
             }
             ui.add_space(4.0);
+            let height = ui.cursor().top() - content_top;
+            let grew = height > view.content_height + 0.5;
+            view.content_height = height;
             if scroll_to_bottom || !revealed.is_empty() {
                 // Animate only "Jump to latest"; a chat being opened or a file we
                 // just sent lands on the bottom at once (an animation can be
@@ -1109,6 +1142,13 @@ impl App {
                         egui::style::ScrollAnimation::none(),
                     );
                 }
+            } else if grew && view.follow && view.settled && !jumped && view.scroll_to.is_none() {
+                // egui's own stick-to-bottom gives up after an animated scroll
+                // that ends a fraction of a point short, so follow by hand.
+                ui.scroll_to_cursor_animation(
+                    Some(Align::BOTTOM),
+                    egui::style::ScrollAnimation::none(),
+                );
             }
         });
 
@@ -1138,6 +1178,13 @@ impl App {
         view.anchor = first_anchor;
         view.reveal.retain(|o| !revealed.contains(o));
         view.was_at_bottom = offset >= max_offset - 2.0;
+        // Still following while at the bottom or on the way down to it (the
+        // "Jump to latest" animation); scrolling up stops it.
+        view.follow = scroll_to_bottom
+            || !revealed.is_empty()
+            || (!jumped
+                && (view.was_at_bottom || (view.follow && offset >= view.last_offset - 0.1)));
+        view.last_offset = offset;
         // A slow first frame must not read as "scrolled to the top".
         view.settled |= view.was_at_bottom && !scroll_to_bottom;
 
@@ -1209,8 +1256,7 @@ impl App {
                         ui.ctx().request_repaint();
                     } else {
                         self.notice = Some((
-                            "That message isn't loaded. Scroll up to load older messages."
-                                .into(),
+                            "That message isn't loaded. Scroll up to load older messages.".into(),
                             Instant::now(),
                         ));
                     }
@@ -1397,7 +1443,6 @@ impl MessageRow<'_> {
         action
     }
 
-
     /// The line above a message: who replied to whom, the group sender's name,
     /// "Edited".
     fn header_text(&self) -> Option<String> {
@@ -1508,9 +1553,8 @@ impl MessageRow<'_> {
                     ui.close();
                 }
             }
-            let unsend = egui::Button::new(
-                RichText::new("Unsend").color(theme::palette(ui.ctx()).error),
-            );
+            let unsend =
+                egui::Button::new(RichText::new("Unsend").color(theme::palette(ui.ctx()).error));
             if ui.add(unsend).clicked() {
                 action = Some(Action::AskUnsend(m.id.clone()));
                 ui.close();
@@ -1535,9 +1579,7 @@ impl MessageRow<'_> {
             Id::unique(("reply", &m.id)),
             Id::unique(("more", &m.id)),
         ];
-        let open = |i: usize| {
-            egui::Popup::is_id_open(ui.ctx(), ids[i].with("popup"))
-        };
+        let open = |i: usize| egui::Popup::is_id_open(ui.ctx(), ids[i].with("popup"));
         if !hovered && !open(0) && !open(2) {
             return None;
         }
@@ -1558,7 +1600,8 @@ impl MessageRow<'_> {
             let rect = Rect::from_center_size(pos2(cx, cy), vec2(ACTION_SIZE, ACTION_SIZE));
             let resp = ui.interact(rect, *id, Sense::click());
             if resp.hovered() || open(i) {
-                ui.painter().circle_filled(rect.center(), ACTION_SIZE / 2.0, p.row_hover);
+                ui.painter()
+                    .circle_filled(rect.center(), ACTION_SIZE / 2.0, p.row_hover);
             }
             let color = if resp.hovered() { p.text } else { p.text_weak };
             let (tip, icon): (&str, Icon) = match i {
@@ -1635,11 +1678,7 @@ impl MessageRow<'_> {
                 r.left() + SIDE_PAD + GUTTER + 4.0
             };
             if m.reply_to.is_some() {
-                let icon = if m.outgoing {
-                    x - 10.0
-                } else {
-                    x + 1.0
-                };
+                let icon = if m.outgoing { x - 10.0 } else { x + 1.0 };
                 widgets::reply_icon(
                     ui.painter(),
                     pos2(icon, r.top() + g.size().y / 2.0),
@@ -1681,8 +1720,7 @@ impl MessageRow<'_> {
             } else {
                 p.field_bg
             };
-            ui.painter()
-                .rect_filled(rect, CornerRadius::same(16), fill);
+            ui.painter().rect_filled(rect, CornerRadius::same(16), fill);
             ui.painter().galley(rect.min + BUBBLE_PAD, g, p.text_weak);
             if resp
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -1859,7 +1897,8 @@ impl MessageRow<'_> {
             // Right click anywhere on the message: its menu (tiles keep their own).
             let can_act = actionable(m);
             if can_act {
-                let resp = ui.interact(content_rect, Id::unique(("content", &m.id)), Sense::click());
+                let resp =
+                    ui.interact(content_rect, Id::unique(("content", &m.id)), Sense::click());
                 resp.context_menu(|ui| {
                     if let Some(a) = self.menu_items(ui, true) {
                         action = Some(a);
@@ -2023,6 +2062,9 @@ impl MessageRow<'_> {
                 }
             }
         }
+        // `ui.put` (the selectable text) moves the layout cursor back up to the
+        // bottom of the text; the next row starts under this one.
+        ui.advance_cursor_after_rect(row);
 
         // Status line under our own pending / failed messages.
         if m.outgoing && (m.pending || m.failed) {
@@ -2091,17 +2133,32 @@ fn seen_line(
         }
     };
     let width = ui.available_width();
-    let g = widgets::one_line(ui, &label, FontId::proportional(11.5), p.text_weak, width / 2.0);
+    let g = widgets::one_line(
+        ui,
+        &label,
+        FontId::proportional(11.5),
+        p.text_weak,
+        width / 2.0,
+    );
     let avatars = seers.len().min(4);
     let (r, resp) = ui.allocate_exact_size(vec2(width, 16.0), Sense::hover());
     let mut x = r.right() - SIDE_PAD;
     for s in seers.iter().take(avatars) {
-        widgets::avatar(ui.painter(), pos2(x - 7.0, r.center().y), 7.0, &s.name, s.user_id);
+        widgets::avatar(
+            ui.painter(),
+            pos2(x - 7.0, r.center().y),
+            7.0,
+            &s.name,
+            s.user_id,
+        );
         x -= 16.0;
     }
     let text_x = x - if avatars > 0 { 4.0 } else { 0.0 } - g.size().x;
-    ui.painter()
-        .galley(pos2(text_x, r.center().y - g.size().y / 2.0), g, p.text_weak);
+    ui.painter().galley(
+        pos2(text_x, r.center().y - g.size().y / 2.0),
+        g,
+        p.text_weak,
+    );
     if !seers.is_empty() && is_group {
         let all: Vec<String> = seers.iter().map(|r| r.name.clone()).collect();
         resp.on_hover_text(format!("Seen by {}", all.join(", ")));
@@ -2210,8 +2267,20 @@ mod tests {
         };
         assert!(can_edit(&m, now));
         assert!(!can_edit(&m, now + EDIT_WINDOW_MS));
-        assert!(!can_edit(&ChatMessage { outgoing: false, ..m.clone() }, now));
-        assert!(!can_edit(&ChatMessage { unsent: true, ..m.clone() }, now));
+        assert!(!can_edit(
+            &ChatMessage {
+                outgoing: false,
+                ..m.clone()
+            },
+            now
+        ));
+        assert!(!can_edit(
+            &ChatMessage {
+                unsent: true,
+                ..m.clone()
+            },
+            now
+        ));
         let names = |v: &[&str]| join_names(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
         assert_eq!(names(&["Ann"]), "Ann");
         assert_eq!(names(&["Ann", "Bob"]), "Ann and Bob");

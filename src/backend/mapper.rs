@@ -4,8 +4,8 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::model::{
-    AttachmentKind, AttachmentSummary, ChatMessage, ReadReceipt, ReplyTo, ThreadKey,
-    ThreadSummary, UiEvent,
+    AttachmentKind, AttachmentSummary, ChatMessage, ReadReceipt, ReplyTo, ThreadKey, ThreadSummary,
+    UiEvent,
 };
 use crate::proto::table::LsTable;
 
@@ -1186,13 +1186,14 @@ mod tests {
         assert_eq!(msgs.len(), 2, "the reaction placeholder is not shown");
         let r = msgs[1].reply_to.as_ref().unwrap();
         assert_eq!(
-            (r.message_id.as_str(), r.sender_name.as_str(), r.text.as_str()),
+            (
+                r.message_id.as_str(),
+                r.sender_name.as_str(),
+                r.text.as_str()
+            ),
             ("mid.1", "Bob", "lunch?")
         );
-        assert_eq!(
-            m.reply_preview(GROUP, "mid.2").unwrap().sender_name,
-            "You"
-        );
+        assert_eq!(m.reply_preview(GROUP, "mid.2").unwrap().sender_name, "You");
 
         let mut t = LsTable::default();
         t.ls_insert_message
@@ -1240,14 +1241,15 @@ mod tests {
 
         // An unsend: the message stays as an empty placeholder.
         let mut t = LsTable::default();
-        t.ls_delete_then_insert_message.push(LsDeleteThenInsertMessage {
-            thread_key: GROUP,
-            message_id: "mid.3".into(),
-            sender_id: ME,
-            timestamp_ms: 40,
-            is_unsent: true,
-            ..Default::default()
-        });
+        t.ls_delete_then_insert_message
+            .push(LsDeleteThenInsertMessage {
+                thread_key: GROUP,
+                message_id: "mid.3".into(),
+                sender_id: ME,
+                timestamp_ms: 40,
+                is_unsent: true,
+                ..Default::default()
+            });
         let ev = m.apply(&t);
         let u = &messages_of(&ev)[0];
         assert!(u.unsent && u.text.is_empty() && !u.edited);
@@ -1261,7 +1263,10 @@ mod tests {
         let (before, after) = m
             .update_message(GROUP, "mid.2", |x| x.text = "changed".into())
             .unwrap();
-        assert_eq!((before.text.as_str(), after.text.as_str()), ("yes!", "changed"));
+        assert_eq!(
+            (before.text.as_str(), after.text.as_str()),
+            ("yes!", "changed")
+        );
         assert_eq!(m.restore(before).text, "yes!");
         assert_eq!(m.message(GROUP, "mid.2").unwrap().text, "yes!");
     }
@@ -1293,7 +1298,10 @@ mod tests {
             .expect("receipts");
         // Not us, and not people who have read nothing.
         assert_eq!(receipts.len(), 1);
-        assert_eq!((receipts[0].name.as_str(), receipts[0].watermark_ms), ("Bob", 30));
+        assert_eq!(
+            (receipts[0].name.as_str(), receipts[0].watermark_ms),
+            ("Bob", 30)
+        );
 
         let mut t = LsTable::default();
         t.ls_update_read_receipt.push(LsUpdateReadReceipt {
@@ -1339,7 +1347,10 @@ mod tests {
             })
             .collect();
         assert_eq!(typing, [(BOB, "Bob".to_string(), true)]);
-        assert_eq!(m.thread_kind(GROUP), Some((i64::from(ThreadType::GROUP_THREAD), true)));
+        assert_eq!(
+            m.thread_kind(GROUP),
+            Some((i64::from(ThreadType::GROUP_THREAD), true))
+        );
     }
 
     #[test]

@@ -208,7 +208,8 @@ fn worker(
             Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => {
                 let mut error = shared.lock_error();
                 if stream.is_some() && error.is_none() && last_sound.elapsed() > super::STALL {
-                    *error = Some("Recording stopped: the microphone stopped sending sound.".into());
+                    *error =
+                        Some("Recording stopped: the microphone stopped sending sound.".into());
                 }
             }
         }
@@ -253,7 +254,10 @@ fn pick_config(device: &cpal::Device) -> Result<(StreamConfig, SampleFormat)> {
     Ok((chosen.config(), chosen.sample_format()))
 }
 
-fn open_input(tx: SyncSender<Vec<f32>>, shared: Arc<Shared>) -> Result<(cpal::Stream, u32, String)> {
+fn open_input(
+    tx: SyncSender<Vec<f32>>,
+    shared: Arc<Shared>,
+) -> Result<(cpal::Stream, u32, String)> {
     let host = cpal::default_host();
     let device = host
         .default_input_device()

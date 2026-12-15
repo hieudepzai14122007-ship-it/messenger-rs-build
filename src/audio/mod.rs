@@ -49,7 +49,9 @@ pub fn peaks(samples: &[i16], bars: usize) -> Vec<f32> {
     (0..bars)
         .map(|i| {
             let a = i * samples.len() / bars;
-            let b = ((i + 1) * samples.len() / bars).max(a + 1).min(samples.len());
+            let b = ((i + 1) * samples.len() / bars)
+                .max(a + 1)
+                .min(samples.len());
             let part = &samples[a..b];
             let ms = part
                 .iter()
@@ -111,7 +113,9 @@ mod tests {
 
     #[test]
     fn downsampled_levels_keep_peaks() {
-        let v: Vec<f32> = (0..1000).map(|i| if i == 500 { 1.0 } else { 0.1 }).collect();
+        let v: Vec<f32> = (0..1000)
+            .map(|i| if i == 500 { 1.0 } else { 0.1 })
+            .collect();
         let d = downsample_levels(&v, 300);
         assert_eq!(d.len(), 300);
         assert!(d.contains(&1.0));
@@ -137,7 +141,11 @@ mod device_tests {
         let mut max_level = 0f32;
         // Some devices take a moment to deliver their first samples.
         while rec.elapsed_ms() < 2000 {
-            assert!(t.elapsed() < Duration::from_secs(10), "{} ms recorded", rec.elapsed_ms());
+            assert!(
+                t.elapsed() < Duration::from_secs(10),
+                "{} ms recorded",
+                rec.elapsed_ms()
+            );
             std::thread::sleep(Duration::from_millis(50));
             max_level = max_level.max(rec.level());
             assert!(rec.error().is_none(), "{:?}", rec.error());

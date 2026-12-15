@@ -39,8 +39,15 @@ impl App {
                 });
                 ui.add_space(6.0);
                 let search_id = egui::Id::unique("chat_search");
+                // Ctrl+F searches the open chat (if it can be searched); Ctrl+K
+                // always finds a chat.
+                let chat_open = self
+                    .selected
+                    .and_then(|k| self.store.thread(k))
+                    .is_some_and(|t| !t.encrypted);
                 let focus_search = ui.input_mut(|i| {
-                    i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::F))
+                    (!chat_open
+                        && i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::F)))
                         || i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::K))
                 });
                 let response = ui.add(

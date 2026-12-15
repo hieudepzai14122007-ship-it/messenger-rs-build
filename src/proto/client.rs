@@ -1069,10 +1069,13 @@ mod tests {
         }
 
         // Send: the server confirms with the message id.
-        let mid = timeout(WAIT, client.send_text(THREAD, "7000000000000000001", "hi", None))
-            .await
-            .expect("send timed out")
-            .expect("send failed");
+        let mid = timeout(
+            WAIT,
+            client.send_text(THREAD, "7000000000000000001", "hi", None),
+        )
+        .await
+        .expect("send timed out")
+        .expect("send failed");
         assert_eq!(mid, "mid.$test1");
         assert_eq!(
             gw.seen.lock().unwrap().last(),

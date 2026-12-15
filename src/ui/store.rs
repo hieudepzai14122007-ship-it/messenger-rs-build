@@ -15,6 +15,9 @@ use crate::model::{ChatMessage, ReadReceipt, ThreadKey, ThreadSummary};
 /// (it repeats them every ~3 s while someone types).
 const TYPING_TIMEOUT: Duration = Duration::from_secs(6);
 
+/// What a reply shows in place of a message that was unsent.
+pub const UNSENT_QUOTE: &str = "Message unsent";
+
 /// Someone typing in a chat.
 #[derive(Debug, Clone)]
 pub struct Typist {
@@ -164,6 +167,19 @@ impl Store {
                     .any(|m| !m.outgoing && m.sender_id == t.user_id && m.timestamp_ms > 0)
             });
         }
+        // Replies quoting a message that was edited or unsent show the change.
+        let requoted: Vec<(String, String)> = incoming
+            .iter()
+            .filter_map(|m| {
+                if m.unsent {
+                    Some((m.id.clone(), UNSENT_QUOTE.to_string()))
+                } else if m.edited && !m.text.is_empty() {
+                    Some((m.id.clone(), m.text.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect();
         let list = self.messages.entry(thread).or_default();
         let newest_before = list.last().map(|m| m.timestamp_ms);
         let mut added_newer = false;
@@ -196,6 +212,15 @@ impl Store {
             }
         }
         list.sort_by_key(|m| m.timestamp_ms);
+        for (id, text) in &requoted {
+            for m in list.iter_mut() {
+                if let Some(q) = &mut m.reply_to
+                    && q.message_id == *id
+                {
+                    q.text.clone_from(text);
+                }
+            }
+        }
         added_newer
     }
 
@@ -394,6 +419,28 @@ mod tests {
         assert!(next.is_some_and(|d| d <= TYPING_TIMEOUT));
         s.set_typing(1, 8, String::new(), false);
         assert!(s.typists(1).0.is_empty());
+    }
+
+    #[test]
+    fn quotes_follow_edits_and_unsends() {
+        let mut s = Store::default();
+        let mut reply = msg("r", None, 20, false);
+        reply.reply_to = Some(crate::model::ReplyTo {
+            message_id: "a".into(),
+            text: "old".into(),
+            ..Default::default()
+        });
+        s.upsert_messages(1, vec![msg("a", None, 10, false), reply]);
+        let mut a = msg("a", None, 10, false);
+        a.text = "new".into();
+        a.edited = true;
+        s.upsert_messages(1, vec![a.clone()]);
+        let quote = |s: &Store| s.messages(1)[1].reply_to.clone().unwrap().text;
+        assert_eq!(quote(&s), "new");
+        a.text.clear();
+        a.unsent = true;
+        s.upsert_messages(1, vec![a]);
+        assert_eq!(quote(&s), UNSENT_QUOTE);
     }
 
     #[test]

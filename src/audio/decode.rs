@@ -58,7 +58,10 @@ fn is_ogg_opus(b: &[u8]) -> bool {
 }
 
 fn too_long() -> anyhow::Error {
-    anyhow!("longer than {} minutes, too long to play here", MAX_SECONDS / 60)
+    anyhow!(
+        "longer than {} minutes, too long to play here",
+        MAX_SECONDS / 60
+    )
 }
 
 fn decode_opus(bytes: &[u8]) -> Result<Vec<f32>> {
@@ -93,7 +96,10 @@ fn decode_opus(bytes: &[u8]) -> Result<Vec<f32>> {
 }
 
 fn decode_other(bytes: Vec<u8>) -> Result<Vec<f32>> {
-    let mss = MediaSourceStream::new(Box::new(Cursor::new(bytes)), MediaSourceStreamOptions::default());
+    let mss = MediaSourceStream::new(
+        Box::new(Cursor::new(bytes)),
+        MediaSourceStreamOptions::default(),
+    );
     let mut format = symphonia::default::get_probe()
         .probe(
             &Hint::new(),
@@ -222,7 +228,11 @@ pub(crate) mod tests {
         }
         let out = decode(&wav(22_050, 2, &s)).unwrap();
         assert_eq!(out.samples.len(), 24_000);
-        let peak = out.samples[1000..23_000].iter().map(|s| s.abs()).max().unwrap();
+        let peak = out.samples[1000..23_000]
+            .iter()
+            .map(|s| s.abs())
+            .max()
+            .unwrap();
         // Half the left channel's amplitude.
         assert!((7_500..8_500).contains(&peak), "peak {peak}");
     }
@@ -234,7 +244,11 @@ pub(crate) mod tests {
         let out = decode(include_bytes!("testdata/tone-aac.m4a")).unwrap();
         let secs = out.samples.len() as f32 / RATE as f32;
         assert!((0.95..1.1).contains(&secs), "{secs} s");
-        let peak = out.samples[4800..40_000].iter().map(|s| s.abs()).max().unwrap();
+        let peak = out.samples[4800..40_000]
+            .iter()
+            .map(|s| s.abs())
+            .max()
+            .unwrap();
         assert!(peak > 3_000, "peak {peak}");
     }
 

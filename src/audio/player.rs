@@ -181,7 +181,13 @@ impl Player {
         else {
             return;
         };
-        if let Some(err) = e.shared.error.lock().unwrap_or_else(|p| p.into_inner()).take() {
+        if let Some(err) = e
+            .shared
+            .error
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
             self.error = Some(err);
         }
         tracing::debug!(
@@ -220,8 +226,10 @@ impl Engine {
             .spawn(move || {
                 if let Err(e) = run(samples, from, &thread_shared, rx) {
                     tracing::warn!(error = %e, "voice playback failed");
-                    *thread_shared.error.lock().unwrap_or_else(|p| p.into_inner()) =
-                        Some(format!("{e:#}"));
+                    *thread_shared
+                        .error
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner()) = Some(format!("{e:#}"));
                 }
                 thread_shared.ended.store(true, Ordering::Relaxed);
             });
@@ -291,7 +299,12 @@ fn run(samples: Arc<[i16]>, from: u64, shared: &Arc<Shared>, ctl: Receiver<Ctl>)
     // Watch for a stream that silently stopped moving.
     let mut last = (shared.position.load(Ordering::Relaxed), Instant::now());
     loop {
-        if shared.error.lock().unwrap_or_else(|p| p.into_inner()).is_some() {
+        if shared
+            .error
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some()
+        {
             return Ok(());
         }
         let position = shared.position.load(Ordering::Relaxed);
@@ -346,16 +359,19 @@ fn pick_config(device: &cpal::Device) -> Result<(StreamConfig, SampleFormat)> {
     let default = device
         .default_output_config()
         .map_err(|e| anyhow!(speaker_problem(&e)))?;
-    let preferred = device.supported_output_configs().ok().and_then(|mut ranges| {
-        ranges
-            .find(|r| {
-                r.sample_format() == default.sample_format()
-                    && r.channels() == default.channels()
-                    && r.min_sample_rate() <= RATE
-                    && RATE <= r.max_sample_rate()
-            })
-            .map(|r| r.with_sample_rate(RATE))
-    });
+    let preferred = device
+        .supported_output_configs()
+        .ok()
+        .and_then(|mut ranges| {
+            ranges
+                .find(|r| {
+                    r.sample_format() == default.sample_format()
+                        && r.channels() == default.channels()
+                        && r.min_sample_rate() <= RATE
+                        && RATE <= r.max_sample_rate()
+                })
+                .map(|r| r.with_sample_rate(RATE))
+        });
     let chosen = preferred.unwrap_or(default);
     Ok((chosen.config(), chosen.sample_format()))
 }
@@ -507,7 +523,10 @@ mod tests {
             let out = drain(&mut feed, &sh, 2);
             let frames = out.len() / 2;
             // One second of audio, padded with silence to the last buffer.
-            assert!(frames >= rate as usize && frames < rate as usize + 512, "{rate}: {frames}");
+            assert!(
+                frames >= rate as usize && frames < rate as usize + 512,
+                "{rate}: {frames}"
+            );
             assert!(out.chunks(2).all(|f| f[0] == f[1]));
             assert_eq!(sh.position.load(Ordering::Relaxed), 48_000);
         }

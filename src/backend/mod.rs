@@ -334,23 +334,21 @@ impl Backend {
                 clip,
                 otid,
                 reply_to,
-            } => {
-                match media::save_voice(&otid, &clip.ogg) {
-                    Ok(path) => {
-                        let voice = Voice {
-                            duration_ms: clip.duration_ms,
-                            levels: clip.levels,
-                        };
-                        self.send_file(thread, path, otid, Some(voice), reply_to);
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = format!("{e:#}"), "could not save a voice message");
-                        self.emit(UiEvent::Notice(format!(
-                            "Could not save the voice message: {e:#}"
-                        )));
-                    }
+            } => match media::save_voice(&otid, &clip.ogg) {
+                Ok(path) => {
+                    let voice = Voice {
+                        duration_ms: clip.duration_ms,
+                        levels: clip.levels,
+                    };
+                    self.send_file(thread, path, otid, Some(voice), reply_to);
                 }
-            }
+                Err(e) => {
+                    tracing::warn!(error = format!("{e:#}"), "could not save a voice message");
+                    self.emit(UiEvent::Notice(format!(
+                        "Could not save the voice message: {e:#}"
+                    )));
+                }
+            },
             UiCommand::LoadImage(key) => self.media.load_image(key),
             UiCommand::LoadAudio(source) => self.media.load_audio(source),
             UiCommand::OpenMedia {
@@ -426,16 +424,14 @@ impl Backend {
                 let Some(client) = self.connected_client() else {
                     return;
                 };
-                let Some((before, after)) =
-                    self.mapper.update_message(thread, &message_id, |m| {
-                        m.unsent = true;
-                        m.text.clear();
-                        m.attachments.clear();
-                        m.reactions.clear();
-                        m.reply_to = None;
-                        m.edited = false;
-                    })
-                else {
+                let Some((before, after)) = self.mapper.update_message(thread, &message_id, |m| {
+                    m.unsent = true;
+                    m.text.clear();
+                    m.attachments.clear();
+                    m.reactions.clear();
+                    m.reply_to = None;
+                    m.edited = false;
+                }) else {
                     return;
                 };
                 self.emit(UiEvent::MessagesUpserted {
@@ -461,12 +457,10 @@ impl Backend {
                 let Some(client) = self.connected_client() else {
                     return;
                 };
-                let Some((before, after)) =
-                    self.mapper.update_message(thread, &message_id, |m| {
-                        m.text = text.clone();
-                        m.edited = true;
-                    })
-                else {
+                let Some((before, after)) = self.mapper.update_message(thread, &message_id, |m| {
+                    m.text = text.clone();
+                    m.edited = true;
+                }) else {
                     return;
                 };
                 self.emit(UiEvent::MessagesUpserted {

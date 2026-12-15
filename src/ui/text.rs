@@ -35,9 +35,7 @@ pub fn find_folded(text: &str, query: &[char]) -> Vec<std::ops::Range<usize>> {
             .all(|((_, c), q)| c == q)
         {
             let start = chars[i].0;
-            let end = chars
-                .get(i + query.len())
-                .map_or(text.len(), |(b, _)| *b);
+            let end = chars.get(i + query.len()).map_or(text.len(), |(b, _)| *b);
             out.push(start..end);
             i += query.len();
         } else {

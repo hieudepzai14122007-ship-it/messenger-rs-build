@@ -105,7 +105,11 @@ pub fn wrapped_highlighted(
     job.wrap.max_width = max_width.max(1.0);
     let mut at = 0;
     for r in ranges {
-        if r.start < at || r.end > s.len() || !s.is_char_boundary(r.start) || !s.is_char_boundary(r.end) {
+        if r.start < at
+            || r.end > s.len()
+            || !s.is_char_boundary(r.start)
+            || !s.is_char_boundary(r.end)
+        {
             continue;
         }
         job.append(&s[at..r.start], 0.0, normal.clone());
@@ -171,7 +175,10 @@ pub fn reply_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
         .map(|i| {
             let t = i as f32 / 8.0;
             let a = std::f32::consts::PI * (1.5 + 0.5 * t);
-            pos2(center.x + s * 0.2 + s * 0.55 * a.cos(), center.y + s * 0.15 + s * 0.55 * (a.sin() + 1.0))
+            pos2(
+                center.x + s * 0.2 + s * 0.55 * a.cos(),
+                center.y + s * 0.15 + s * 0.55 * (a.sin() + 1.0),
+            )
         })
         .collect();
     let start = pos2(center.x - s * 0.7, center.y - s * 0.4);
@@ -183,9 +190,69 @@ pub fn reply_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
     painter.line_segment([start, start + vec2(s * 0.4, s * 0.38)], stroke);
 }
 
+/// An "×" (close), `size` points across. Painted: "✕" is missing from many fonts.
+pub fn close_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    let d = size * 0.32;
+    let stroke = Stroke::new(size * 0.11, color);
+    painter.line_segment([center + vec2(-d, -d), center + vec2(d, d)], stroke);
+    painter.line_segment([center + vec2(-d, d), center + vec2(d, -d)], stroke);
+}
+
+/// A chevron pointing up, `size` points across.
+pub fn chevron_up_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    chevron(painter, center, size, color, -1.0);
+}
+
+/// A chevron pointing down, `size` points across.
+pub fn chevron_down_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    chevron(painter, center, size, color, 1.0);
+}
+
+fn chevron(painter: &Painter, center: Pos2, size: f32, color: Color32, dir: f32) {
+    let (w, h) = (size * 0.36, size * 0.18 * dir);
+    painter.add(egui::Shape::line(
+        vec![
+            center + vec2(-w, -h),
+            center + vec2(0.0, h),
+            center + vec2(w, -h),
+        ],
+        Stroke::new(size * 0.11, color),
+    ));
+}
+
+/// A round, frameless button showing a painted icon; `size` points across.
+pub fn icon_button(
+    ui: &mut Ui,
+    size: f32,
+    icon: fn(&Painter, Pos2, f32, Color32),
+    color: Color32,
+    enabled: bool,
+) -> egui::Response {
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(vec2(size, size), sense);
+    let hover = ui.visuals().widgets.hovered.weak_bg_fill;
+    if enabled && resp.hovered() {
+        ui.painter().circle_filled(rect.center(), size / 2.0, hover);
+    }
+    icon(ui.painter(), rect.center(), size * 0.55, color);
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
 /// Three dots in a row (the "more" button), `size` points across.
 pub fn dots_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
     for i in -1..=1 {
-        painter.circle_filled(center + vec2(i as f32 * size * 0.34, 0.0), size * 0.1, color);
+        painter.circle_filled(
+            center + vec2(i as f32 * size * 0.34, 0.0),
+            size * 0.1,
+            color,
+        );
     }
 }

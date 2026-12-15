@@ -315,11 +315,7 @@ impl App {
                     bytes = clip.ogg.len(),
                     "sending a voice message"
                 );
-                let reply_to = self
-                    .view(thread)
-                    .replying_to
-                    .take()
-                    .map(|r| r.message_id);
+                let reply_to = self.view(thread).replying_to.take().map(|r| r.message_id);
                 self.send(UiCommand::SendVoice {
                     thread,
                     clip,

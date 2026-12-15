@@ -491,7 +491,10 @@ pub fn stateless_task<T: Task>(task: &T, version_id: i64) -> String {
         payload: String,
         version: String,
     }
-    debug_assert!(task.queue_name().is_empty(), "stateful task sent as stateless");
+    debug_assert!(
+        task.queue_name().is_empty(),
+        "stateful task sent as stateless"
+    );
     serde_json::to_string(&Stateless {
         label: task.label(),
         payload: serde_json::to_string(task).expect("task payloads always serialize"),
@@ -569,7 +572,12 @@ mod tests {
             serde_json::json!({"reply_source_id":"mid.$abc","reply_source_type":1,"reply_type":0})
         );
         let t = SendMessageTask::text(5, 7, "ok").replying_to(Some(""));
-        assert!(serde_json::to_value(&t).unwrap().get("reply_metadata").is_none());
+        assert!(
+            serde_json::to_value(&t)
+                .unwrap()
+                .get("reply_metadata")
+                .is_none()
+        );
 
         let mut r = SendReactionTask::new(5, "mid.$abc", 42, "\u{2764}\u{fe0f}");
         r.timestamp_ms = 1000;
@@ -582,15 +590,25 @@ mod tests {
                 "sync_group": 1, "send_attribution": 65537
             })
         );
-        assert!(serde_json::to_string(&r).unwrap().starts_with(r#"{"thread_key":5,"timestamp_ms""#));
+        assert!(
+            serde_json::to_string(&r)
+                .unwrap()
+                .starts_with(r#"{"thread_key":5,"timestamp_ms""#)
+        );
         assert_eq!(r.label(), "29");
         assert_eq!(r.queue_name(), r#"["reaction","mid.$abc"]"#);
 
         let d = DeleteMessageTask {
             message_id: "mid.$x".into(),
         };
-        assert_eq!(serde_json::to_string(&d).unwrap(), r#"{"message_id":"mid.$x"}"#);
-        assert_eq!((d.label(), d.queue_name().as_str()), ("33", "unsend_message"));
+        assert_eq!(
+            serde_json::to_string(&d).unwrap(),
+            r#"{"message_id":"mid.$x"}"#
+        );
+        assert_eq!(
+            (d.label(), d.queue_name().as_str()),
+            ("33", "unsend_message")
+        );
 
         let e = EditMessageTask {
             message_id: "mid.$x".into(),
@@ -600,7 +618,10 @@ mod tests {
             serde_json::to_string(&e).unwrap(),
             r#"{"message_id":"mid.$x","text":"fixed"}"#
         );
-        assert_eq!((e.label(), e.queue_name().as_str()), ("742", "edit_message"));
+        assert_eq!(
+            (e.label(), e.queue_name().as_str()),
+            ("742", "edit_message")
+        );
 
         let p = UpdatePresenceTask {
             thread_key: 5,

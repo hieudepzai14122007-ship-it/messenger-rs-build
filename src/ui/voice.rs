@@ -200,9 +200,7 @@ impl Voice {
                 state,
                 last_used: self.frame,
             },
-        ) && let ClipState::Ready {
-            audio: Some(a), ..
-        } = old.state
+        ) && let ClipState::Ready { audio: Some(a), .. } = old.state
         {
             self.samples -= a.samples.len();
         }
@@ -220,8 +218,7 @@ impl Voice {
                 .clips
                 .iter()
                 .filter(|(k, c)| {
-                    *k != keep
-                        && matches!(c.state, ClipState::Ready { audio: Some(_), .. })
+                    *k != keep && matches!(c.state, ClipState::Ready { audio: Some(_), .. })
                 })
                 .min_by_key(|(_, c)| c.last_used)
                 .map(|(k, _)| k.clone());
@@ -395,7 +392,10 @@ pub fn recording_bar(ui: &mut egui::Ui, voice: &Voice, height: f32) -> BarAction
             let x = right - i as f32 * step - 1.25;
             let h = 3.0 + level * 22.0;
             painter.line_segment(
-                [pos2(x, bar.center().y - h / 2.0), pos2(x, bar.center().y + h / 2.0)],
+                [
+                    pos2(x, bar.center().y - h / 2.0),
+                    pos2(x, bar.center().y + h / 2.0),
+                ],
                 Stroke::new(2.5, p.on_accent),
             );
         }
@@ -403,7 +403,11 @@ pub fn recording_bar(ui: &mut egui::Ui, voice: &Voice, height: f32) -> BarAction
             // Not heard yet: a dotted line.
             for i in r.levels.len()..n {
                 let x = right - i as f32 * step - 1.25;
-                painter.circle_filled(pos2(x, bar.center().y), 1.2, p.on_accent.gamma_multiply(0.6));
+                painter.circle_filled(
+                    pos2(x, bar.center().y),
+                    1.2,
+                    p.on_accent.gamma_multiply(0.6),
+                );
             }
         }
 
@@ -451,10 +455,7 @@ fn cross(painter: &egui::Painter, c: Pos2, size: f32, color: Color32) {
 /// A microphone, `size` points tall.
 pub fn mic_icon(painter: &egui::Painter, c: Pos2, size: f32, color: Color32) {
     let w = size * 0.42;
-    let head = Rect::from_min_size(
-        pos2(c.x - w / 2.0, c.y - size / 2.0),
-        vec2(w, size * 0.62),
-    );
+    let head = Rect::from_min_size(pos2(c.x - w / 2.0, c.y - size / 2.0), vec2(w, size * 0.62));
     painter.rect_filled(head, w / 2.0, color);
     let stroke = Stroke::new(size * 0.1, color);
     // The cradle: a U around the bottom of the head.
@@ -471,7 +472,10 @@ pub fn mic_icon(painter: &egui::Painter, c: Pos2, size: f32, color: Color32) {
     let bottom = c.y + size / 2.0;
     painter.line_segment([pos2(c.x, stem_top), pos2(c.x, bottom)], stroke);
     painter.line_segment(
-        [pos2(c.x - size * 0.22, bottom), pos2(c.x + size * 0.22, bottom)],
+        [
+            pos2(c.x - size * 0.22, bottom),
+            pos2(c.x + size * 0.22, bottom),
+        ],
         stroke,
     );
 }
@@ -529,7 +533,11 @@ pub fn tile(
     } else {
         (p.bubble_in, p.bubble_in_text)
     };
-    let fill = if look.faded { fill.gamma_multiply(0.6) } else { fill };
+    let fill = if look.faded {
+        fill.gamma_multiply(0.6)
+    } else {
+        fill
+    };
     if !ui.is_rect_visible(rect) {
         return;
     }
@@ -544,7 +552,8 @@ pub fn tile(
     let playing = state.is_some_and(|s| s.playing);
 
     // Play / pause button.
-    let button = Rect::from_center_size(pos2(rect.left() + 22.0, rect.center().y), vec2(28.0, 28.0));
+    let button =
+        Rect::from_center_size(pos2(rect.left() + 22.0, rect.center().y), vec2(28.0, 28.0));
     let b = ui.interact(button, id.with("play"), Sense::click());
     painter.circle_filled(button.center(), 14.0, fg);
     let failed = matches!(lookup, Lookup::Failed(_));
@@ -571,7 +580,9 @@ pub fn tile(
         (_, true) => "Pause".to_string(),
         _ => "Play".to_string(),
     };
-    let b = b.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(hint);
+    let b = b
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(hint);
     if b.clicked() {
         voice.toggle(&source);
     }
@@ -615,7 +626,10 @@ pub fn tile(
                 let level = peaks.get(i * peaks.len() / n).copied().unwrap_or(0.0);
                 let h = (3.0 + level.powf(1.5) * (wave.height() - 3.0)).min(wave.height());
                 painter.line_segment(
-                    [pos2(x, wave.center().y - h / 2.0), pos2(x, wave.center().y + h / 2.0)],
+                    [
+                        pos2(x, wave.center().y - h / 2.0),
+                        pos2(x, wave.center().y + h / 2.0),
+                    ],
                     Stroke::new(2.5, color),
                 );
             }
@@ -655,9 +669,15 @@ mod tests {
         let mut a = AttachmentSummary::new(AttachmentKind::Audio, "Voice message", None);
         assert!(!is_voice(&a));
         a.url = Some("https://cdn/a.mp4".into());
-        assert_eq!(audio_source(&a), Some(MediaSource::Url("https://cdn/a.mp4".into())));
+        assert_eq!(
+            audio_source(&a),
+            Some(MediaSource::Url("https://cdn/a.mp4".into()))
+        );
         a.local_path = Some("/tmp/v.ogg".into());
-        assert_eq!(audio_source(&a), Some(MediaSource::File("/tmp/v.ogg".into())));
+        assert_eq!(
+            audio_source(&a),
+            Some(MediaSource::File("/tmp/v.ogg".into()))
+        );
         let f = AttachmentSummary::new(AttachmentKind::File, "a.pdf", Some("https://x".into()));
         assert!(!is_voice(&f));
     }
@@ -676,7 +696,13 @@ mod tests {
         assert!(matches!(v.lookup(&a), Lookup::Loading));
         assert_eq!(v.take_requests(), vec![a.clone()]);
         v.loaded(a.clone(), Ok(clip(200)));
-        assert!(matches!(v.lookup(&a), Lookup::Ready { duration_ms: 200_000, .. }));
+        assert!(matches!(
+            v.lookup(&a),
+            Lookup::Ready {
+                duration_ms: 200_000,
+                ..
+            }
+        ));
         v.begin_frame();
         let b = MediaSource::Url("https://cdn/b".into());
         v.lookup(&b);
@@ -687,7 +713,10 @@ mod tests {
         assert!(matches!(v.lookup(&a), Lookup::Ready { .. }));
         assert_eq!(v.samples, 48_000 * 200);
         v.loaded(MediaSource::Url("x".into()), Err("404".into()));
-        assert!(matches!(v.lookup(&MediaSource::Url("x".into())), Lookup::Failed(_)));
+        assert!(matches!(
+            v.lookup(&MediaSource::Url("x".into())),
+            Lookup::Failed(_)
+        ));
     }
 
     #[test]

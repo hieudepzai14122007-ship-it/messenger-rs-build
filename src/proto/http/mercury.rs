@@ -435,7 +435,9 @@ mod tests {
              {{\"amplitudes\":[0.0,0.25,1.0,0.123],\"sampling_freq\":10}}\r\n"
         );
         assert!(text.starts_with(&(voice + &wave)), "{text}");
-        assert!(text.contains("name=\"farr\"; filename=\"audioclip-1.ogg\"\r\nContent-Type: audio/ogg\r\n\r\nOggS...."));
+        assert!(text.contains(
+            "name=\"farr\"; filename=\"audioclip-1.ogg\"\r\nContent-Type: audio/ogg\r\n\r\nOggS...."
+        ));
     }
 
     #[test]

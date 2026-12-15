@@ -361,7 +361,9 @@ impl Demo {
                 if let Err(e) =
                     std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, &*clip.ogg))
                 {
-                    self.emit(UiEvent::Notice(format!("Could not save the voice message: {e}")));
+                    self.emit(UiEvent::Notice(format!(
+                        "Could not save the voice message: {e}"
+                    )));
                     return;
                 }
                 let attachment = AttachmentSummary {
@@ -433,13 +435,13 @@ impl Demo {
     }
 
     fn send_demo_file(
-&mut self,
-thread: ThreadKey,
-path: std::path::PathBuf,
-otid: String,
-reply_to: Option<String>,
+        &mut self,
+        thread: ThreadKey,
+        path: std::path::PathBuf,
+        otid: String,
+        reply_to: Option<String>,
     ) {
-let reply_to = reply_to.and_then(|id| self.quote(thread, &id));
+        let reply_to = reply_to.and_then(|id| self.quote(thread, &id));
         let head = std::fs::read(&path)
             .map(|b| b[..b.len().min(32)].to_vec())
             .unwrap_or_default();
@@ -789,7 +791,10 @@ let reply_to = reply_to.and_then(|id| self.quote(thread, &id));
                 let who = t.people[0].0;
                 self.answering.push(thread);
                 self.after(Duration::from_millis(1_200), Action::Seen(thread));
-                self.after(Duration::from_millis(2_400), Action::TypingStart(thread, who));
+                self.after(
+                    Duration::from_millis(2_400),
+                    Action::TypingStart(thread, who),
+                );
                 self.after(
                     Duration::from_millis(6_500),
                     Action::Answer {
@@ -854,8 +859,8 @@ let reply_to = reply_to.and_then(|id| self.quote(thread, &id));
                 EN_LINES
             };
             let text = pool[self.rng.below(pool.len())].to_string();
-            let attachment = (quote.is_none() && self.rng.below(6) == 0)
-                .then(|| photo(t.lang, &mut self.rng));
+            let attachment =
+                (quote.is_none() && self.rng.below(6) == 0).then(|| photo(t.lang, &mut self.rng));
             (who, text, attachment)
         };
         let t = &mut self.threads[idx];
@@ -1604,8 +1609,13 @@ fn babble(seconds: u32, seed: u64) -> Vec<i16> {
             if t + len > total - 0.2 {
                 break;
             }
-            let vowel = [(730.0, 1090.0), (530.0, 1840.0), (270.0, 2290.0), (570.0, 840.0), (300.0, 870.0)]
-                [rng.below(5)];
+            let vowel = [
+                (730.0, 1090.0),
+                (530.0, 1840.0),
+                (270.0, 2290.0),
+                (570.0, 840.0),
+                (300.0, 870.0),
+            ][rng.below(5)];
             syllables.push((t, len, 190.0 + rng.below(70) as f32, vowel.0, vowel.1));
             t += len + 0.02;
         }

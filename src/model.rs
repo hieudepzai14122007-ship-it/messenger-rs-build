@@ -148,11 +148,22 @@ pub struct ReadReceipt {
 }
 
 /// A photo pasted from the clipboard: RGBA8, not premultiplied.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct PastedImage {
     pub width: u32,
     pub height: u32,
     pub rgba: Arc<[u8]>,
+}
+
+// Not derived: logs of the command would hold every pixel.
+impl std::fmt::Debug for PastedImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PastedImage")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("bytes", &self.rgba.len())
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]

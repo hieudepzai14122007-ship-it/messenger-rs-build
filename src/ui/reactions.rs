@@ -34,6 +34,23 @@ pub fn display(emoji: &str) -> String {
         .collect()
 }
 
+/// The bundled emoji font has no colours: tint the usual reactions the way
+/// Messenger colours them (red love, blue like, yellow faces, orange angry).
+pub fn tint(emoji: &str, default: egui::Color32) -> egui::Color32 {
+    use egui::Color32;
+    match display(emoji).as_str() {
+        "\u{2764}" | "\u{1f496}" | "\u{1f495}" | "\u{1f60d}" | "\u{1f970}" => {
+            Color32::from_rgb(0xF3, 0x3E, 0x58)
+        }
+        "\u{1f44d}" => Color32::from_rgb(0x20, 0x78, 0xF4),
+        "\u{1f620}" | "\u{1f621}" => Color32::from_rgb(0xE9, 0x71, 0x0F),
+        "\u{1f606}" | "\u{1f602}" | "\u{1f62e}" | "\u{1f622}" | "\u{1f62d}" => {
+            Color32::from_rgb(0xE0, 0x9B, 0x00)
+        }
+        _ => default,
+    }
+}
+
 /// Reactions grouped by emoji, the most used first (ties: first reacted first).
 pub fn groups(reactions: &[Reaction]) -> Vec<Group> {
     let mut out: Vec<Group> = Vec::new();
@@ -110,7 +127,7 @@ pub fn pill(ui: &mut Ui, rect: Rect, id: Id, groups: &[Group], mine: bool) -> Re
             Align2::CENTER_CENTER,
             &g.emoji,
             FontId::proportional(PILL_EMOJI),
-            p.text,
+            tint(&g.emoji, p.text),
         );
         x += PILL_EMOJI + 3.0;
     }
@@ -155,7 +172,7 @@ pub fn picker(ui: &mut Ui, current: Option<&str>) -> Option<String> {
                 Align2::CENTER_CENTER,
                 *emoji,
                 FontId::proportional(size),
-                p.text,
+                tint(emoji, p.text),
             );
             let tip = if selected {
                 format!("{name} (click to remove)")

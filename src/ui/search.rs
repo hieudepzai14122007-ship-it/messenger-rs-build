@@ -2,9 +2,9 @@
 //! the loaded messages (ignoring case and Vietnamese diacritics), highlighted, and
 //! stepped through from the newest.
 
-use egui::{CornerRadius, FontId, Frame, Id, Key, Margin, RichText, Sense, TextEdit, vec2};
+use egui::{CornerRadius, Frame, Id, Key, Margin, RichText, TextEdit};
 
-use super::{text, theme};
+use super::{text, theme, widgets};
 use crate::model::ChatMessage;
 
 #[derive(Default)]
@@ -18,6 +18,8 @@ pub struct Search {
     pub focus: bool,
     /// The query the selection was made for (a new query selects the newest match).
     last_query: String,
+    /// "Search older" was asked for: select the next older match once it loads.
+    older_requested: bool,
 }
 
 /// What the search bar asks for.
@@ -60,11 +62,19 @@ impl Search {
         if self.query != self.last_query {
             self.last_query = self.query.clone();
             self.current = 0;
+            self.older_requested = false;
         } else if let Some(id) = &before {
             // Keep the same message selected when older ones are added.
             if let Some(i) = self.matches.iter().position(|m| m == id) {
                 self.current = i;
             }
+            // Older messages came in after "Search older": go on to the next match.
+            if self.older_requested && self.current + 1 < self.matches.len() {
+                self.current += 1;
+                self.older_requested = false;
+            }
+        } else if !self.matches.is_empty() {
+            self.older_requested = false;
         }
         self.current = self.current.min(self.matches.len().saturating_sub(1));
         let after = self.selected().map(str::to_owned);
@@ -123,16 +133,20 @@ pub fn bar(ui: &mut egui::Ui, s: &mut Search, key: i64, can_load_older: bool) ->
         };
         ui.label(RichText::new(label).color(p.text_weak).small());
 
+        // Enter at the oldest match loaded looks further back.
+        let was_at_end = n == 0 || s.current + 1 >= n;
         let older_enabled = n > 0 && s.current + 1 < n;
         let newer_enabled = n > 0 && s.current > 0;
-        let older = nav_button(ui, "\u{25b2}", "Older match (Enter)", older_enabled);
-        let newer = nav_button(ui, "\u{25bc}", "Newer match (Shift+Enter)", newer_enabled);
+        let older = nav_button(ui, true, "Older match (Enter)", older_enabled);
+        let newer = nav_button(ui, false, "Newer match (Shift+Enter)", newer_enabled);
         let go_older = older || (submitted && !shift && older_enabled);
         let go_newer = newer || (submitted && shift && newer_enabled);
         if go_older {
             s.current += 1;
+            s.older_requested = false;
         } else if go_newer {
             s.current -= 1;
+            s.older_requested = false;
         }
         if (go_older || go_newer)
             && let Some(id) = s.selected()
@@ -145,14 +159,14 @@ pub fn bar(ui: &mut egui::Ui, s: &mut Search, key: i64, can_load_older: bool) ->
             let more = ui
                 .add(egui::Button::new(RichText::new("Search older").small()).frame(false))
                 .on_hover_text("Load older messages and keep searching");
-            if more.clicked() || (submitted && !shift) {
+            if more.clicked() || (submitted && !shift && was_at_end) {
+                s.older_requested = true;
                 action = BarAction::LoadOlder;
             }
         }
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let close = ui
-                .add(egui::Button::new(RichText::new("\u{2715}").color(p.text_weak)).frame(false))
+            let close = widgets::icon_button(ui, 26.0, widgets::close_icon, p.text_weak, true)
                 .on_hover_text("Close search (Esc)");
             if close.clicked() {
                 action = BarAction::Close;
@@ -162,24 +176,19 @@ pub fn bar(ui: &mut egui::Ui, s: &mut Search, key: i64, can_load_older: bool) ->
     action
 }
 
-fn nav_button(ui: &mut egui::Ui, label: &str, tip: &str, enabled: bool) -> bool {
+fn nav_button(ui: &mut egui::Ui, up: bool, tip: &str, enabled: bool) -> bool {
     let p = theme::palette(ui.ctx());
-    let (rect, resp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
     let color = if enabled {
         p.text
     } else {
         p.text_weak.gamma_multiply(0.5)
     };
-    if enabled && resp.hovered() {
-        ui.painter().circle_filled(rect.center(), 13.0, p.row_hover);
-    }
-    ui.painter().text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        label,
-        FontId::proportional(11.0),
-        color,
-    );
+    let icon = if up {
+        widgets::chevron_up_icon
+    } else {
+        widgets::chevron_down_icon
+    };
+    let resp = widgets::icon_button(ui, 26.0, icon, color, enabled);
     enabled && resp.on_hover_text(tip).clicked()
 }
 
@@ -217,5 +226,24 @@ mod tests {
         s.query = "  ".into();
         s.refresh(&msgs);
         assert!(s.matches.is_empty() && s.selected().is_none());
+    }
+
+    #[test]
+    fn search_older_moves_on_once_older_matches_load() {
+        let mut s = Search::opened();
+        s.query = "pho".into();
+        let mut msgs = vec![m("a", "phở", 1), m("b", "no", 2)];
+        assert!(s.refresh(&msgs));
+        assert_eq!(s.selected(), Some("a"));
+        s.older_requested = true;
+        // A page with no match: keep waiting.
+        msgs.insert(0, m("y", "nothing", 0));
+        assert!(!s.refresh(&msgs));
+        assert!(s.older_requested);
+        // A page with one: it is selected.
+        msgs.insert(0, m("x", "Phố cổ", -1));
+        assert!(s.refresh(&msgs));
+        assert_eq!(s.selected(), Some("x"));
+        assert!(!s.older_requested);
     }
 }

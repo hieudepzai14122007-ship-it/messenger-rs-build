@@ -183,7 +183,8 @@ pub fn encode_png(img: &crate::model::PastedImage) -> Result<Vec<u8>> {
     );
     let opaque = img.rgba.chunks_exact(4).all(|px| px[3] == 255);
     let mut out = Vec::new();
-    let encoder = PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::Adaptive);
+    let encoder =
+        PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::Adaptive);
     if opaque {
         // No alpha channel: a quarter smaller.
         let rgb: Vec<u8> = img
@@ -193,7 +194,12 @@ pub fn encode_png(img: &crate::model::PastedImage) -> Result<Vec<u8>> {
             .collect();
         encoder.write_image(&rgb, img.width, img.height, image::ExtendedColorType::Rgb8)
     } else {
-        encoder.write_image(&img.rgba, img.width, img.height, image::ExtendedColorType::Rgba8)
+        encoder.write_image(
+            &img.rgba,
+            img.width,
+            img.height,
+            image::ExtendedColorType::Rgba8,
+        )
     }
     .context("encoding the pasted image")?;
     Ok(out)
