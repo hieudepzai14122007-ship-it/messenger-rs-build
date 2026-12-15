@@ -9,6 +9,8 @@
 //! - A page of recent messages on `OpenThread`, two older pages on `LoadOlder`.
 //! - `SendText`: echoed as pending, confirmed after 600 ms; every 5th send fails.
 //! - `SendFile`: a pending photo/video with a fake upload progress, then confirmed.
+//! - `SendVoice`: the same for a recorded voice message (kept in the temp folder).
+//! - Voice messages from others play a voice-like sound made up here (`demo:voice`).
 //! - Photos, videos and stickers have pictures drawn here (`demo:` URLs); local files
 //!   being sent are decoded for real.
 //! - An incoming message in some chat every ~20 s.
@@ -19,9 +21,12 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use crate::model::{
-    AttachmentKind, AttachmentSummary, ChatMessage, ConnState, DecodedImage, ImageKey, MediaSource,
-    ThreadKey, ThreadSummary, UiCommand, UiEvent,
+    AttachmentKind, AttachmentSummary, ChatMessage, ConnState, DecodedAudio, DecodedImage,
+    ImageKey, MediaSource, ThreadKey, ThreadSummary, UiCommand, UiEvent,
 };
+
+/// The chat whose latest message follows a voice message.
+const VOICE_CHAT: &str = "Nguyễn Thị Hằng";
 
 /// Demo session that starts logged in (`--demo`).
 pub fn spawn(ctx: egui::Context) -> (Sender<UiCommand>, Receiver<UiEvent>) {
@@ -253,15 +258,26 @@ impl Demo {
                 let ftype = super::media::detect(&path, &head);
                 let (width, height) = super::media::image_dimensions(&path).unwrap_or((0, 0));
                 let total = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let voice = name.starts_with("voice-") && name.ends_with(".ogg");
                 let attachment = AttachmentSummary {
                     width,
                     height,
+                    duration_ms: if voice {
+                        std::fs::read(&path)
+                            .ok()
+                            .and_then(|b| crate::audio::decode::ogg_opus_duration_ms(&b))
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    },
                     local_path: Some(path.clone()),
                     ..AttachmentSummary::new(
                         ftype.kind,
-                        path.file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_default(),
+                        if voice { "Voice message".into() } else { name },
                         None,
                     )
                 };
@@ -288,6 +304,54 @@ impl Demo {
                     attachment,
                     total,
                     step: 0,
+                });
+            }
+            UiCommand::SendVoice { thread, clip, otid } => {
+                let dir = std::env::temp_dir().join("messenger-native-demo");
+                let path = dir.join(format!("voice-{otid}.ogg"));
+                if let Err(e) =
+                    std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, &*clip.ogg))
+                {
+                    self.emit(UiEvent::Notice(format!("Could not save the voice message: {e}")));
+                    return;
+                }
+                let attachment = AttachmentSummary {
+                    duration_ms: clip.duration_ms,
+                    local_path: Some(path),
+                    ..AttachmentSummary::new(AttachmentKind::Audio, "Voice message", None)
+                };
+                let pending = ChatMessage {
+                    id: otid.clone(),
+                    otid: Some(otid.clone()),
+                    thread,
+                    sender_id: MY_ID,
+                    sender_name: MY_NAME.into(),
+                    text: String::new(),
+                    timestamp_ms: now_ms(),
+                    outgoing: true,
+                    pending: true,
+                    failed: false,
+                    attachments: vec![attachment.clone()],
+                };
+                self.emit(UiEvent::MessagesUpserted {
+                    thread,
+                    messages: vec![pending],
+                });
+                self.fire(Action::Upload {
+                    thread,
+                    otid,
+                    attachment,
+                    total: clip.ogg.len() as u64,
+                    step: 0,
+                });
+            }
+            UiCommand::LoadAudio(source) => {
+                let tx = self.tx.clone();
+                let ctx = self.ctx.clone();
+                std::thread::spawn(move || {
+                    let result = load_demo_audio(&source);
+                    let _ = tx.send(UiEvent::AudioLoaded { source, result });
+                    ctx.request_repaint();
                 });
             }
             UiCommand::LoadImage(key) => {
@@ -641,6 +705,22 @@ impl Demo {
             let last = self.scripted_last(&t, spec, last_ts);
             t.summary.snippet = snippet_for(t.lang, t.summary.is_group, &last);
             let mut page = self.random_page(&t, last_ts, PAGE_SIZE - 1);
+            if spec.name == VOICE_CHAT {
+                let voice = ChatMessage {
+                    id: self.mid(),
+                    otid: None,
+                    thread: t.summary.key,
+                    sender_id: t.people[0].0,
+                    sender_name: t.people[0].1.clone(),
+                    text: String::new(),
+                    timestamp_ms: last_ts - 40_000,
+                    outgoing: false,
+                    pending: false,
+                    failed: false,
+                    attachments: vec![voice_message(t.lang, 9, 7)],
+                };
+                page.push(voice);
+            }
             page.push(last);
             let mut oldest = page.first().map_or(last_ts, |m| m.timestamp_ms);
             t.messages = page;
@@ -762,10 +842,12 @@ fn snippet_for(lang: Lang, is_group: bool, m: &ChatMessage) -> String {
             (Lang::Vi, AttachmentKind::Image) => "đã gửi một ảnh.",
             (Lang::Vi, AttachmentKind::Video) => "đã gửi một video.",
             (Lang::Vi, AttachmentKind::Sticker) => "đã gửi một nhãn dán.",
+            (Lang::Vi, AttachmentKind::Audio) => "đã gửi một tin nhắn thoại.",
             (Lang::Vi, _) => "đã gửi một tệp đính kèm.",
             (Lang::En, AttachmentKind::Image) => "sent a photo.",
             (Lang::En, AttachmentKind::Video) => "sent a video.",
             (Lang::En, AttachmentKind::Sticker) => "sent a sticker.",
+            (Lang::En, AttachmentKind::Audio) => "sent a voice message.",
             (Lang::En, _) => "sent an attachment.",
         };
         return format!("{who} {what}");
@@ -820,6 +902,22 @@ fn demo_media(
     }
 }
 
+/// A voice message of `seconds` whose sound the demo makes up (`demo:voice` URLs).
+fn voice_message(lang: Lang, seconds: u32, seed: u32) -> AttachmentSummary {
+    let title = match lang {
+        Lang::Vi => "Tin nhắn thoại",
+        Lang::En => "Voice message",
+    };
+    AttachmentSummary {
+        duration_ms: i64::from(seconds) * 1000,
+        ..AttachmentSummary::new(
+            AttachmentKind::Audio,
+            title,
+            Some(format!("demo:voice?{seconds}&{seed}")),
+        )
+    }
+}
+
 fn other_attachment(lang: Lang, rng: &mut Rng) -> AttachmentSummary {
     let vi = lang == Lang::Vi;
     match rng.below(5) {
@@ -837,15 +935,7 @@ fn other_attachment(lang: Lang, rng: &mut Rng) -> AttachmentSummary {
             },
             Some("https://example.com/files/itinerary.pdf".into()),
         ),
-        2 => AttachmentSummary::new(
-            AttachmentKind::Audio,
-            if vi {
-                "Tin nhắn thoại (0:14)"
-            } else {
-                "Voice message (0:14)"
-            },
-            Some("https://example.com/audio/voice.mp4".into()),
-        ),
+        2 => voice_message(lang, 3 + rng.below(25) as u32, rng.below(1000) as u32),
         3 => demo_media(
             AttachmentKind::Video,
             "VID_20241130.mp4",
@@ -1126,6 +1216,89 @@ fn load_demo_image(key: &ImageKey) -> Result<DecodedImage, String> {
             None => Err("Demo mode: no network.".into()),
         },
     }
+}
+
+/// Answer a `LoadAudio` in the demo: local files are decoded for real, `demo:voice`
+/// messages are made up.
+fn load_demo_audio(source: &MediaSource) -> Result<DecodedAudio, String> {
+    match source {
+        MediaSource::File(path) => std::fs::read(path)
+            .map_err(|e| e.to_string())
+            .and_then(|b| crate::audio::decode::decode(&b).map_err(|e| format!("{e:#}"))),
+        MediaSource::Url(url) => match url.strip_prefix("demo:voice?") {
+            Some(spec) => {
+                let (secs, seed) = spec.split_once('&').unwrap_or((spec, "1"));
+                let secs = secs.parse::<u32>().unwrap_or(5).clamp(1, 120);
+                let seed = seed.parse::<u64>().unwrap_or(1);
+                Ok(DecodedAudio {
+                    samples: babble(secs, seed).into(),
+                })
+            }
+            None => Err("Demo mode: no network.".into()),
+        },
+    }
+}
+
+/// Something that sounds like someone talking: voiced syllables with a moving
+/// pitch and vowel colour, grouped into words with pauses.
+fn babble(seconds: u32, seed: u64) -> Vec<i16> {
+    use std::f32::consts::TAU;
+    let rate = crate::audio::RATE as f32;
+    let n = (seconds * crate::audio::RATE) as usize;
+    let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+    let mut out = Vec::with_capacity(n);
+    // (start, length, pitch, first formant, second formant) per syllable.
+    let mut syllables = Vec::new();
+    let mut t = 0.25f32;
+    let total = seconds as f32;
+    while t < total - 0.3 {
+        for _ in 0..1 + rng.below(4) {
+            let len = 0.12 + rng.below(160) as f32 / 1000.0;
+            if t + len > total - 0.2 {
+                break;
+            }
+            let vowel = [(730.0, 1090.0), (530.0, 1840.0), (270.0, 2290.0), (570.0, 840.0), (300.0, 870.0)]
+                [rng.below(5)];
+            syllables.push((t, len, 190.0 + rng.below(70) as f32, vowel.0, vowel.1));
+            t += len + 0.02;
+        }
+        t += 0.12 + rng.below(350) as f32 / 1000.0;
+    }
+    let mut phase = 0f32;
+    let mut current = 0;
+    for i in 0..n {
+        let time = i as f32 / rate;
+        while current + 1 < syllables.len() && time > syllables[current].0 + syllables[current].1 {
+            current += 1;
+        }
+        let Some(&(start, len, f0, f1, f2)) = syllables.get(current) else {
+            out.push(0);
+            continue;
+        };
+        let x = (time - start) / len;
+        let env = if (0.0..=1.0).contains(&x) {
+            (x * 8.0).min(1.0) * ((1.0 - x) * 5.0).min(1.0)
+        } else {
+            0.0
+        };
+        // Pitch falls a little over each syllable, with a slight wobble.
+        let pitch = f0 * (1.0 - 0.12 * x.clamp(0.0, 1.0)) * (1.0 + 0.01 * (time * 31.0).sin());
+        phase = (phase + pitch / rate).fract();
+        let mut v = 0.0;
+        if env > 0.0 {
+            for k in 1..=24 {
+                let f = pitch * k as f32;
+                if f > 4000.0 {
+                    break;
+                }
+                let weight = |c: f32, bw: f32| 1.0 / (1.0 + ((f - c) / bw).powi(2));
+                let a = (weight(f1, 120.0) + 0.6 * weight(f2, 180.0) + 0.15) / k as f32;
+                v += a * (TAU * k as f32 * phase).sin();
+            }
+        }
+        out.push((v * env * 0.35 * 32767.0).clamp(-32768.0, 32767.0) as i16);
+    }
+    out
 }
 
 /// A small landscape (photos and videos) or a smiley (stickers), `name?WxH`.

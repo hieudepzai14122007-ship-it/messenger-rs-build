@@ -18,6 +18,7 @@ use crate::proto::client::{
     Client, ClientConfig, ClientEvent, apply_page_sync, parent_thread_keys,
 };
 use crate::proto::dgw::{DgwError, Socket, SocketOptions};
+use crate::proto::http::mercury::Waveform;
 use crate::proto::http::{Cookies, HttpClient, load_messages_page};
 use crate::proto::sync::{CHANNEL_CONTACT, CHANNEL_MAILBOX, SyncParams, SyncState};
 use crate::proto::table::LsTable;
@@ -68,6 +69,33 @@ pub fn spawn(
 }
 
 /// Results of background work, fed back into the main loop.
+/// A voice message to send: its length and loudness every 100 ms (worked out from
+/// the file when empty).
+struct Voice {
+    duration_ms: i64,
+    levels: Vec<f32>,
+}
+
+impl Voice {
+    async fn waveform(self, ogg: &[u8]) -> Waveform {
+        let Voice {
+            mut duration_ms,
+            mut levels,
+        } = self;
+        if levels.is_empty() {
+            let ogg = ogg.to_vec();
+            let decoded =
+                tokio::task::spawn_blocking(move || crate::audio::decode::decode(&ogg)).await;
+            if let Ok(Ok(audio)) = decoded {
+                duration_ms = audio.duration_ms();
+                let bars = (duration_ms / 100).clamp(1, 9000) as usize;
+                levels = crate::audio::peaks(&audio.samples, bars);
+            }
+        }
+        Waveform::new(&levels, duration_ms)
+    }
+}
+
 enum Internal {
     State(ConnState),
     Ready {
@@ -237,8 +265,36 @@ impl Backend {
                 self.mapper = Mapper::new(0);
                 self.emit(UiEvent::State(ConnState::LoggedOut));
             }
-            UiCommand::SendFile { thread, path, otid } => self.send_file(thread, path, otid),
+            UiCommand::SendFile { thread, path, otid } => {
+                // A voice message being sent again after a failure.
+                let voice = media::is_voice_file(&path).then(|| Voice {
+                    duration_ms: std::fs::read(&path)
+                        .ok()
+                        .and_then(|b| crate::audio::decode::ogg_opus_duration_ms(&b))
+                        .unwrap_or(0),
+                    levels: Vec::new(),
+                });
+                self.send_file(thread, path, otid, voice)
+            }
+            UiCommand::SendVoice { thread, clip, otid } => {
+                match media::save_voice(&otid, &clip.ogg) {
+                    Ok(path) => {
+                        let voice = Voice {
+                            duration_ms: clip.duration_ms,
+                            levels: clip.levels,
+                        };
+                        self.send_file(thread, path, otid, Some(voice));
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = format!("{e:#}"), "could not save a voice message");
+                        self.emit(UiEvent::Notice(format!(
+                            "Could not save the voice message: {e:#}"
+                        )));
+                    }
+                }
+            }
             UiCommand::LoadImage(key) => self.media.load_image(key),
+            UiCommand::LoadAudio(source) => self.media.load_audio(source),
             UiCommand::OpenMedia {
                 url,
                 filename,
@@ -347,14 +403,29 @@ impl Backend {
         }
     }
 
-    /// Upload a file and send it as its own message (pending until confirmed).
-    fn send_file(&mut self, thread: ThreadKey, path: std::path::PathBuf, otid: String) {
+    /// Upload a file and send it as its own message (pending until confirmed), or as
+    /// a voice message.
+    fn send_file(
+        &mut self,
+        thread: ThreadKey,
+        path: std::path::PathBuf,
+        otid: String,
+        voice: Option<Voice>,
+    ) {
         let filename = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "file".into());
         let head = read_head(&path);
         let ftype = media::detect(&path, &head);
+        let (title, filename) = match &voice {
+            // Named like the clips Messenger's own apps record.
+            Some(_) => (
+                "Voice message".to_string(),
+                format!("audioclip-{}.ogg", crate::proto::socket::now_ms()),
+            ),
+            None => (filename.clone(), filename),
+        };
         let size = std::fs::metadata(&path).map(|m| m.len());
         let (width, height) = if ftype.kind == AttachmentKind::Image {
             media::image_dimensions(&path).unwrap_or((0, 0))
@@ -364,8 +435,9 @@ impl Backend {
         let attachment = AttachmentSummary {
             width,
             height,
+            duration_ms: voice.as_ref().map_or(0, |v| v.duration_ms),
             local_path: Some(path.clone()),
-            ..AttachmentSummary::new(ftype.kind, filename.clone(), None)
+            ..AttachmentSummary::new(ftype.kind, title, None)
         };
         let pending = self.mapper.pending_media(thread, &otid, attachment);
         self.emit(UiEvent::MessagesUpserted {
@@ -408,8 +480,19 @@ impl Backend {
         tokio::spawn(async move {
             let result: Result<String> = async {
                 let data = tokio::fs::read(&path).await.context("reading the file")?;
+                let waveform = match voice {
+                    Some(v) => Some(v.waveform(&data).await),
+                    None => None,
+                };
                 let uploaded = http
-                    .upload_media(thread, &filename, ftype.mime, &data, Some(progress))
+                    .upload_media(
+                        thread,
+                        &filename,
+                        ftype.mime,
+                        &data,
+                        waveform.as_ref(),
+                        Some(progress),
+                    )
                     .await?;
                 tracing::info!(thread, kind = ?ftype.kind, size = data.len(), "file uploaded");
                 client

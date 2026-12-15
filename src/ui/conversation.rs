@@ -9,6 +9,7 @@ use egui::{
 };
 
 use super::media::{self, Lookup, MediaCache, TileState};
+use super::voice::{self, Voice};
 use super::{App, fonts, text, theme, widgets};
 use crate::model::{
     AttachmentKind, AttachmentSummary, ChatMessage, ImageKey, ThreadKey, ThreadSummary, UiCommand,
@@ -61,7 +62,7 @@ pub struct ThreadView {
     scroll_to_bottom: bool,
     /// Files just sent: scroll down once their messages show up (they come
     /// back from the backend a frame or more later).
-    reveal: Vec<String>,
+    pub(super) reveal: Vec<String>,
     focus_composer: bool,
     /// Height of the composer text last frame (the row is sized from it).
     composer_height: f32,
@@ -187,8 +188,22 @@ impl App {
         }
 
         let key = thread.key;
+        if self.voice.recording_in(key) {
+            let height = self.views.entry(key).or_default().composer_height.clamp(36.0, 140.0);
+            match voice::recording_bar(ui, &self.voice, height) {
+                voice::BarAction::None => {}
+                voice::BarAction::Cancel => self.voice.cancel_recording(),
+                voice::BarAction::Send => {
+                    if let Some(end) = self.voice.finish_recording() {
+                        self.voice_recorded(key, end);
+                    }
+                }
+            }
+            return;
+        }
         let mut send_now = false;
         let mut pick = false;
+        let mut record = false;
         let view = self.views.entry(key).or_default();
         let button_size = vec2(68.0, 36.0);
         let attach_size = vec2(36.0, 36.0);
@@ -210,6 +225,11 @@ impl App {
                 .clicked()
             {
                 pick = true;
+            }
+            let mic = voice::round_button(ui, p.field_bg, "Record a voice message");
+            voice::mic_icon(ui.painter(), mic.rect.center(), 17.0, p.accent);
+            if mic.clicked() {
+                record = true;
             }
             let text_width = (ui.available_width() - button_size.x - gap).max(80.0);
             ui.allocate_ui(vec2(text_width, row_height), |ui| {
@@ -270,6 +290,10 @@ impl App {
         }
         if pick {
             self.pick_files(key);
+        }
+        if record && let Err(e) = self.voice.start_recording(key) {
+            tracing::warn!(error = %e, "could not start recording");
+            self.notice = Some((e, Instant::now()));
         }
     }
 
@@ -425,6 +449,7 @@ impl App {
         let now = text::now_ms();
         let store = &self.store;
         let media = &mut self.media;
+        let voice = &mut self.voice;
         let view = self.views.entry(key).or_default();
         let msgs = store.messages(key);
 
@@ -528,7 +553,7 @@ impl App {
                     error: m.otid.as_deref().and_then(|o| store.send_error(o)),
                     progress: m.otid.as_deref().and_then(|o| store.upload_progress(o)),
                 };
-                if let Some(action) = row.show(ui, &p, media) {
+                if let Some(action) = row.show(ui, &p, media, voice) {
                     actions.push(action);
                 }
                 ui.add_space(if last_in_group { 10.0 } else { 2.0 });
@@ -760,6 +785,7 @@ impl MessageRow<'_> {
         ui: &mut egui::Ui,
         p: &theme::Palette,
         media: &mut MediaCache,
+        voice: &mut Voice,
     ) -> Option<Action> {
         let m = self.msg;
         let mut action = None;
@@ -808,7 +834,7 @@ impl MessageRow<'_> {
         let chips: Vec<Chip> = m
             .attachments
             .iter()
-            .filter(|a| !media::is_visual(a))
+            .filter(|a| !media::is_visual(a) && !voice::is_voice(a))
             .map(|a| Chip {
                 label: format!("[{}] {}", kind_label(a.kind), a.title),
                 url: a.url.clone(),
@@ -854,16 +880,20 @@ impl MessageRow<'_> {
             egui::Vec2::ZERO
         };
 
-        // Photos, videos and stickers: tiles under the bubble, one per line.
+        // Photos, videos, stickers and voice messages: tiles under the bubble, one
+        // per line.
         let visuals: Vec<&AttachmentSummary> = m
             .attachments
             .iter()
-            .filter(|a| media::is_visual(a))
+            .filter(|a| media::is_visual(a) || voice::is_voice(a))
             .collect();
         let tile_gap = 4.0;
         let tile_sizes: Vec<egui::Vec2> = visuals
             .iter()
             .map(|a| {
+                if voice::is_voice(a) {
+                    return voice::tile_size(max_bubble_w);
+                }
                 let loaded =
                     media::thumb_key(a).and_then(|k| media.peek(&k).map(|t| t.resolution()));
                 media::tile_size(a, loaded, max_bubble_w)
@@ -927,7 +957,13 @@ impl MessageRow<'_> {
             }
 
             for (i, (a, r)) in visuals.iter().zip(&tile_rects).enumerate() {
-                if let Some(act) = self.tile(ui, a, *r, i, media) {
+                if voice::is_voice(a) {
+                    let look = voice::TileLook {
+                        outgoing: m.outgoing,
+                        faded: m.pending || m.failed,
+                    };
+                    voice::tile(ui, *r, Id::unique(("voice", &m.id, i)), a, look, voice);
+                } else if let Some(act) = self.tile(ui, a, *r, i, media) {
                     action = Some(act);
                 }
             }

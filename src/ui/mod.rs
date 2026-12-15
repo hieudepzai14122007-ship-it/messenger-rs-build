@@ -9,6 +9,7 @@ mod status_bar;
 mod store;
 mod text;
 mod theme;
+mod voice;
 mod widgets;
 
 use std::collections::HashMap;
@@ -41,6 +42,8 @@ pub struct App {
     confirm_logout: bool,
     fonts_checked: bool,
     media: media::MediaCache,
+    /// Voice messages: playing, recording and their sound.
+    voice: voice::Voice,
     /// Photo shown in the full-window viewer.
     viewer: Option<AttachmentSummary>,
 }
@@ -68,6 +71,7 @@ impl App {
             confirm_logout: false,
             fonts_checked: false,
             media: media::MediaCache::default(),
+            voice: voice::Voice::default(),
             viewer: None,
         }
     }
@@ -87,6 +91,10 @@ impl App {
         if self.selected == Some(key) {
             return;
         }
+        if self.voice.recording.is_some() {
+            self.voice.cancel_recording();
+            self.notice = Some(("Voice message discarded.".into(), Instant::now()));
+        }
         self.selected = Some(key);
         self.view(key).on_open();
         self.send(UiCommand::OpenThread { thread: key });
@@ -98,6 +106,7 @@ impl App {
         self.selected = None;
         self.confirm_logout = false;
         self.viewer = None;
+        self.voice.reset();
     }
 
     fn drain_events(&mut self) {
@@ -161,6 +170,12 @@ impl App {
                 let ctx = self.ctx.clone();
                 self.media.insert(&ctx, key, result);
             }
+            UiEvent::AudioLoaded { source, result } => {
+                if let Err(e) = &result {
+                    tracing::debug!(error = %e, "audio not loaded");
+                }
+                self.voice.loaded(source, result);
+            }
             UiEvent::Notice(text) => {
                 tracing::info!(notice = %text);
                 self.notice = Some((text, Instant::now()));
@@ -214,6 +229,8 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.check_fonts(&ctx);
         self.media.begin_frame();
+        self.voice.begin_frame();
+        self.voice_tick();
 
         // Repaint when the notice should disappear (no continuous repaint).
         if let Some((_, at)) = &self.notice {
@@ -248,6 +265,12 @@ impl eframe::App for App {
         for key in self.media.take_requests() {
             self.send(UiCommand::LoadImage(key));
         }
+        for source in self.voice.take_requests() {
+            self.send(UiCommand::LoadAudio(source));
+        }
+        if let Some(every) = self.voice.wants_repaint() {
+            ctx.request_repaint_after(every);
+        }
     }
 
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
@@ -256,6 +279,34 @@ impl eframe::App for App {
 }
 
 impl App {
+    /// Playback errors, and a recording that stopped by itself.
+    fn voice_tick(&mut self) {
+        if let Some(e) = self.voice.take_error() {
+            self.notice = Some((e, Instant::now()));
+        }
+        let thread = self.voice.recording.as_ref().map(|r| r.thread);
+        if let (Some(thread), Some(end)) = (thread, self.voice.poll_recording()) {
+            self.voice_recorded(thread, end);
+        }
+    }
+
+    /// Send a finished recording, or say why there is nothing to send.
+    fn voice_recorded(&mut self, thread: ThreadKey, end: voice::RecEnd) {
+        match end {
+            voice::RecEnd::Send(clip) => {
+                let otid = crate::model::new_otid();
+                self.view(thread).reveal.push(otid.clone());
+                tracing::info!(
+                    duration_ms = clip.duration_ms,
+                    bytes = clip.ogg.len(),
+                    "sending a voice message"
+                );
+                self.send(UiCommand::SendVoice { thread, clip, otid });
+            }
+            voice::RecEnd::Problem(text) => self.notice = Some((text, Instant::now())),
+        }
+    }
+
     fn viewer_ui(&mut self, ctx: &egui::Context) {
         let Some(a) = self.viewer.clone() else {
             return;

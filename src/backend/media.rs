@@ -13,7 +13,7 @@ use image::{DynamicImage, ImageDecoder, ImageReader};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Semaphore;
 
-use crate::model::{AttachmentKind, DecodedImage, ImageKey, MediaSource, UiEvent};
+use crate::model::{AttachmentKind, DecodedAudio, DecodedImage, ImageKey, MediaSource, UiEvent};
 
 /// Messenger refuses attachments above 25 MB.
 pub const MAX_UPLOAD_BYTES: u64 = 25 * 1024 * 1024;
@@ -21,6 +21,8 @@ pub const MAX_UPLOAD_BYTES: u64 = 25 * 1024 * 1024;
 const MAX_IMAGE_BYTES: u64 = 40 * 1024 * 1024;
 /// Videos and photos downloaded to open or save.
 const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
+/// Voice messages and audio files downloaded to play.
+const MAX_AUDIO_BYTES: u64 = 30 * 1024 * 1024;
 /// Images downloaded and decoded at the same time.
 const PARALLEL_IMAGES: usize = 4;
 
@@ -69,6 +71,9 @@ pub fn detect(path: &Path, head: &[u8]) -> FileType {
             _ => FileType::new(Video, "video/mp4"),
         };
     }
+    if at(0, b"OggS") {
+        return FileType::new(Audio, "audio/ogg");
+    }
     if at(0, b"\x1a\x45\xdf\xa3") {
         let mkv = extension(path).as_deref() == Some("mkv");
         return FileType::new(
@@ -92,6 +97,7 @@ pub fn detect(path: &Path, head: &[u8]) -> FileType {
         Some("mkv") => FileType::new(Video, "video/x-matroska"),
         Some("mp3") => FileType::new(Audio, "audio/mpeg"),
         Some("m4a") => FileType::new(Audio, "audio/mp4"),
+        Some("ogg" | "opus") => FileType::new(Audio, "audio/ogg"),
         Some("pdf") => FileType::new(File, "application/pdf"),
         Some("txt") => FileType::new(File, "text/plain"),
         Some("zip") => FileType::new(File, "application/zip"),
@@ -148,6 +154,30 @@ pub fn decode(bytes: &[u8], max_side: u32) -> Result<DecodedImage> {
 /// Photos and videos downloaded to be opened in another app.
 fn cache_dir() -> Result<PathBuf> {
     Ok(super::store::data_dir()?.join("media"))
+}
+
+/// Where the voice messages we record are kept until they are sent (and for a
+/// retry if sending fails). Cleared with the media cache on log out.
+fn voice_dir() -> Result<PathBuf> {
+    Ok(cache_dir()?.join("voice"))
+}
+
+/// Save a recorded voice message, returning its path.
+pub fn save_voice(otid: &str, ogg: &[u8]) -> Result<PathBuf> {
+    let dir = voice_dir()?;
+    std::fs::create_dir_all(&dir).context("creating the voice folder")?;
+    let name: String = otid.chars().filter(char::is_ascii_alphanumeric).collect();
+    let path = dir.join(format!("voice-{name}.ogg"));
+    std::fs::write(&path, ogg).context("saving the voice message")?;
+    Ok(path)
+}
+
+/// A voice message recorded here, as opposed to an audio file the user picked.
+pub fn is_voice_file(path: &Path) -> bool {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    name.starts_with("voice-")
+        && name.ends_with(".ogg")
+        && voice_dir().is_ok_and(|d| path.parent() == Some(d.as_path()))
 }
 
 /// Delete the downloaded photos and videos (on log out: they are other
@@ -214,6 +244,7 @@ pub fn media_extension(content_type: &str) -> Option<&'static str> {
         "video/3gpp" => "3gp",
         "audio/mp4" | "audio/m4a" => "m4a",
         "audio/mpeg" => "mp3",
+        "audio/ogg" | "audio/opus" => "ogg",
         _ => return None,
     })
 }
@@ -244,6 +275,7 @@ pub struct Media {
     ui: std::sync::mpsc::Sender<UiEvent>,
     ctx: egui::Context,
     inflight: Arc<Mutex<HashSet<ImageKey>>>,
+    audio_inflight: Arc<Mutex<HashSet<MediaSource>>>,
     slots: Arc<Semaphore>,
 }
 
@@ -261,6 +293,7 @@ impl Media {
             ui,
             ctx,
             inflight: Arc::new(Mutex::new(HashSet::new())),
+            audio_inflight: Arc::new(Mutex::new(HashSet::new())),
             slots: Arc::new(Semaphore::new(PARALLEL_IMAGES)),
         }
     }
@@ -305,6 +338,40 @@ impl Media {
         };
         let max_side = key.max_side;
         tokio::task::spawn_blocking(move || decode(&bytes, max_side)).await?
+    }
+
+    /// Load a voice message or audio file in the background; answers with
+    /// `UiEvent::AudioLoaded`.
+    pub fn load_audio(&self, source: MediaSource) {
+        if !self.audio_inflight.lock().unwrap().insert(source.clone()) {
+            return;
+        }
+        let this = self.clone();
+        tokio::spawn(async move {
+            let result = this.fetch_audio(&source).await;
+            if let Err(e) = &result {
+                tracing::debug!(error = format!("{e:#}"), "audio not loaded");
+            }
+            this.audio_inflight.lock().unwrap().remove(&source);
+            this.emit(UiEvent::AudioLoaded {
+                source,
+                result: result.map_err(|e| format!("{e:#}")),
+            });
+        });
+    }
+
+    async fn fetch_audio(&self, source: &MediaSource) -> Result<DecodedAudio> {
+        let bytes = match source {
+            MediaSource::File(path) => {
+                let len = tokio::fs::metadata(path).await?.len();
+                if len > MAX_AUDIO_BYTES {
+                    bail!("audio file too large to play here");
+                }
+                tokio::fs::read(path).await.context("reading the file")?
+            }
+            MediaSource::Url(url) => self.download(url, MAX_AUDIO_BYTES).await?.1,
+        };
+        tokio::task::spawn_blocking(move || crate::audio::decode::decode(&bytes)).await?
     }
 
     /// GET a URL into memory. Returns (content type, body).
@@ -451,6 +518,8 @@ mod tests {
         assert_eq!(detect(p, b"\0\0\0\x14ftypqt  ").mime, "video/quicktime");
         assert_eq!(detect(p, b"\0\0\0\x18ftypheic").kind, AttachmentKind::Image);
         assert_eq!(detect(p, b"\x1a\x45\xdf\xa3").mime, "video/webm");
+        assert_eq!(detect(p, b"OggS\0\x02").mime, "audio/ogg");
+        assert_eq!(detect(Path::new("a.opus"), b"").kind, AttachmentKind::Audio);
         assert_eq!(
             detect(Path::new("a.MKV"), b"\x1a\x45\xdf\xa3").mime,
             "video/x-matroska"
@@ -507,9 +576,19 @@ mod tests {
     }
 
     #[test]
+    fn only_our_recordings_are_voice_files() {
+        let dir = voice_dir().unwrap();
+        assert!(is_voice_file(&dir.join("voice-123.ogg")));
+        assert!(!is_voice_file(Path::new("/tmp/voice-123.ogg")));
+        assert!(!is_voice_file(&dir.join("song.ogg")));
+        assert!(!is_voice_file(&dir.join("voice-1.mp3")));
+    }
+
+    #[test]
     fn only_media_types_get_an_extension() {
         assert_eq!(media_extension("image/jpeg"), Some("jpg"));
         assert_eq!(media_extension("video/mp4; codecs=avc1"), Some("mp4"));
+        assert_eq!(media_extension("audio/ogg"), Some("ogg"));
         assert_eq!(media_extension("application/x-msdownload"), None);
         assert_eq!(media_extension("text/html"), None);
         assert_eq!(media_extension(""), None);

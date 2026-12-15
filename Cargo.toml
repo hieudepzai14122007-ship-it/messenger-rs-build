@@ -32,6 +32,10 @@ dirs = "7"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
 open = "5.4.5"
 rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
+# voice messages: Opus encoding/decoding, other audio decoding, microphone and speakers
+opus-pure = "0.2.6"
+symphonia = { version = "0.6.1", default-features = false, features = ["aac", "isomp4", "mp3", "ogg", "vorbis", "wav", "pcm"] }
+cpal = "0.18.2"
 
 [profile.release]
 lto = true

@@ -110,6 +110,58 @@ pub fn parse_upload_response(body: &[u8]) -> Result<UploadedMedia> {
     Ok(media)
 }
 
+/// The loudness curve Messenger draws for a voice message (MX `WaveformData`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Waveform {
+    /// 0..=1, evenly spread over the clip.
+    pub amplitudes: Vec<f32>,
+    /// Amplitudes per second.
+    pub sampling_freq: u32,
+}
+
+impl Waveform {
+    /// At most this many values are sent (MX `ruploadWaveformMaxSamples`).
+    pub const MAX_SAMPLES: usize = 300;
+
+    /// From evenly spread loudness values over a clip of `duration_ms`: pooled
+    /// down to `MAX_SAMPLES` keeping the peaks, like MX `downsampleWaveform`.
+    pub fn new(levels: &[f32], duration_ms: i64) -> Self {
+        let amplitudes: Vec<f32> = if levels.len() <= Self::MAX_SAMPLES {
+            levels.to_vec()
+        } else {
+            let n = levels.len();
+            (0..Self::MAX_SAMPLES)
+                .map(|i| {
+                    levels[i * n / Self::MAX_SAMPLES..(i + 1) * n / Self::MAX_SAMPLES]
+                        .iter()
+                        .copied()
+                        .fold(0.0, f32::max)
+                })
+                .collect()
+        };
+        // MX `makeWaveformData`: 9 per second when the length is unknown.
+        let sampling_freq = if duration_ms > 0 {
+            ((amplitudes.len() as f64 * 1000.0 / duration_ms as f64).round() as u32).max(1)
+        } else {
+            9
+        };
+        Self {
+            amplitudes,
+            sampling_freq,
+        }
+    }
+
+    fn to_json(&self) -> String {
+        let amplitudes: Vec<f64> = self
+            .amplitudes
+            .iter()
+            .map(|&a| (f64::from(a.clamp(0.0, 1.0)) * 1000.0).round() / 1000.0)
+            .collect();
+        serde_json::json!({ "amplitudes": amplitudes, "sampling_freq": self.sampling_freq })
+            .to_string()
+    }
+}
+
 /// Keep a file name safe inside a quoted multipart header.
 fn header_filename(name: &str) -> String {
     let cleaned: String = name
@@ -127,8 +179,14 @@ fn header_filename(name: &str) -> String {
     }
 }
 
-/// MX `newMercuryMediaPayload`: one `farr` part. Returns (body, content type).
-pub fn multipart_body(filename: &str, mime: &str, data: &[u8]) -> (Vec<u8>, String) {
+/// MX `newMercuryMediaPayload`: one `farr` part, after the voice clip fields for a
+/// voice message. Returns (body, content type).
+pub fn multipart_body(
+    filename: &str,
+    mime: &str,
+    data: &[u8],
+    voice: Option<&Waveform>,
+) -> (Vec<u8>, String) {
     const ALNUM: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     let suffix: String = (0..16)
         .map(|_| ALNUM[rand::random_range(0..ALNUM.len())] as char)
@@ -140,6 +198,18 @@ pub fn multipart_body(filename: &str, mime: &str, data: &[u8]) -> (Vec<u8>, Stri
         mime
     };
     let mut body = Vec::with_capacity(data.len() + 256);
+    if let Some(waveform) = voice {
+        let mut field = |name: &str, value: &str| {
+            body.extend_from_slice(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+                )
+                .as_bytes(),
+            );
+        };
+        field("voice_clip", "true");
+        field("voice_clip_waveform_data", &waveform.to_json());
+    }
     body.extend_from_slice(
         format!(
             "--{boundary}\r\nContent-Disposition: form-data; name=\"farr\"; filename=\"{}\"\r\n\
@@ -177,16 +247,17 @@ fn progress_chunks(
 
 impl HttpClient {
     /// Upload a file to Messenger and return its ids. `thread` is only used for the
-    /// referer, like the web client.
+    /// referer, like the web client. With `voice`, the file is sent as a voice message.
     pub async fn upload_media(
         &self,
         thread: i64,
         filename: &str,
         mime: &str,
         data: &[u8],
+        voice: Option<&Waveform>,
         progress: Option<Progress>,
     ) -> Result<UploadedMedia> {
-        let (body, content_type) = multipart_body(filename, mime, data);
+        let (body, content_type) = multipart_body(filename, mime, data, voice);
         let body = Arc::new(body);
         let mut attempt = 0;
         loop {
@@ -334,7 +405,7 @@ mod tests {
 
     #[test]
     fn multipart_body_has_one_farr_part() {
-        let (body, ct) = multipart_body("my \"pic\".jpg", "image/jpeg", b"\xff\xd8DATA");
+        let (body, ct) = multipart_body("my \"pic\".jpg", "image/jpeg", b"\xff\xd8DATA", None);
         let boundary = ct.strip_prefix("multipart/form-data; boundary=").unwrap();
         assert!(boundary.starts_with("----WebKitFormBoundary"));
         assert_eq!(boundary.len(), "----WebKitFormBoundary".len() + 16);
@@ -346,6 +417,38 @@ mod tests {
         assert!(text.contains("Content-Type: image/jpeg\r\n\r\n"));
         assert!(body.windows(6).any(|w| w == b"\xff\xd8DATA"));
         assert!(text.ends_with(&format!("\r\n--{boundary}--\r\n")));
+        assert!(!text.contains("voice_clip"));
+    }
+
+    #[test]
+    fn voice_clips_carry_their_waveform_before_the_file() {
+        let w = Waveform::new(&[0.0, 0.25, 1.0, 0.123_456], 400);
+        assert_eq!(w.sampling_freq, 10);
+        let (body, ct) = multipart_body("audioclip-1.ogg", "audio/ogg", b"OggS....", Some(&w));
+        let boundary = ct.strip_prefix("multipart/form-data; boundary=").unwrap();
+        let text = String::from_utf8_lossy(&body);
+        let voice = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"voice_clip\"\r\n\r\ntrue\r\n"
+        );
+        let wave = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"voice_clip_waveform_data\"\r\n\r\n\
+             {{\"amplitudes\":[0.0,0.25,1.0,0.123],\"sampling_freq\":10}}\r\n"
+        );
+        assert!(text.starts_with(&(voice + &wave)), "{text}");
+        assert!(text.contains("name=\"farr\"; filename=\"audioclip-1.ogg\"\r\nContent-Type: audio/ogg\r\n\r\nOggS...."));
+    }
+
+    #[test]
+    fn long_waveforms_are_pooled_to_300_values() {
+        let mut levels = vec![0.1f32; 3000];
+        levels[1234] = 0.9;
+        let w = Waveform::new(&levels, 300_000);
+        assert_eq!(w.amplitudes.len(), 300);
+        assert_eq!(w.sampling_freq, 1);
+        assert_eq!(w.amplitudes[123], 0.9);
+        assert_eq!(w.amplitudes.iter().filter(|&&a| a > 0.5).count(), 1);
+        assert_eq!(Waveform::new(&[0.5], 0).sampling_freq, 9);
+        assert_eq!(Waveform::new(&[0.5; 20], 2000).sampling_freq, 10);
     }
 
     #[tokio::test]

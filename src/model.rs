@@ -98,6 +98,27 @@ pub struct DecodedImage {
     pub rgba: Arc<[u8]>,
 }
 
+/// Audio ready to play: mono, 48 kHz.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecodedAudio {
+    pub samples: Arc<[i16]>,
+}
+
+impl DecodedAudio {
+    pub fn duration_ms(&self) -> i64 {
+        (self.samples.len() as u64 * 1000 / crate::audio::RATE as u64) as i64
+    }
+}
+
+/// A recorded voice message: Opus in Ogg, its length and a loudness value per
+/// 100 ms (0..=1) for the waveform.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VoiceClip {
+    pub ogg: Arc<[u8]>,
+    pub duration_ms: i64,
+    pub levels: Vec<f32>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChatMessage {
     /// Server message id ("mid.$..."), or the otid while still pending.
@@ -158,8 +179,17 @@ pub enum UiCommand {
         path: PathBuf,
         otid: String,
     },
+    /// Send a recorded voice message.
+    SendVoice {
+        thread: ThreadKey,
+        clip: VoiceClip,
+        otid: String,
+    },
     /// Download (or read) and decode an image; answered with `ImageLoaded`.
     LoadImage(ImageKey),
+    /// Download (or read) and decode a voice message or audio file; answered with
+    /// `AudioLoaded`.
+    LoadAudio(MediaSource),
     /// Download a photo or video, then open it in the system's default app, or save it
     /// in the Downloads folder.
     OpenMedia {
@@ -212,6 +242,10 @@ pub enum UiEvent {
     ImageLoaded {
         key: ImageKey,
         result: Result<DecodedImage, String>,
+    },
+    AudioLoaded {
+        source: MediaSource,
+        result: Result<DecodedAudio, String>,
     },
     /// Short message for the status bar.
     Notice(String),

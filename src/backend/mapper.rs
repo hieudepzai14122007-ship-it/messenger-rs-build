@@ -863,6 +863,30 @@ mod tests {
     }
 
     #[test]
+    fn voice_messages_keep_their_audio_and_length() {
+        let mut m = Mapper::new(ME);
+        let mut t = thread(GROUP, ThreadType::GROUP_THREAD, "Team", 10, 10);
+        t.ls_insert_message
+            .push(message(GROUP, "mid.v", BOB, "", 60));
+        t.ls_insert_blob_attachment.push(LsInsertBlobAttachment {
+            thread_key: GROUP,
+            message_id: "mid.v".into(),
+            attachment_type: AttachmentType::AUDIO,
+            filename: "audioclip-1734240000000-4520.mp4".into(),
+            playable_url: "https://cdn/audioclip.mp4".into(),
+            playable_duration_ms: 4520,
+            ..Default::default()
+        });
+        let msgs = messages_of(&m.apply(&t));
+        let a = &msgs[0].attachments[0];
+        assert_eq!(a.kind, AttachmentKind::Audio);
+        assert_eq!(a.url.as_deref(), Some("https://cdn/audioclip.mp4"));
+        assert_eq!(a.duration_ms, 4520);
+        // Nothing to draw: the chat shows a player instead.
+        assert_eq!(a.preview_source(), None);
+    }
+
+    #[test]
     fn deletes_remove_messages_and_threads() {
         let mut m = Mapper::new(ME);
         let mut t = thread(GROUP, ThreadType::GROUP_THREAD, "Team", 10, 10);

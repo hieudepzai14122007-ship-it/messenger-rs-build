@@ -17,6 +17,7 @@ client uses.
 |------|------|-------|
 | 1 | Log in with cookies, chat list, read and send text in normal chats | built, not yet tried with a real account |
 | 2 | Send and view photos and videos | built, not yet tried with a real account |
+| 2b | Record, send and play voice messages | built, not yet tried with a real account |
 | 3 | End-to-end encrypted 1:1 chats | planned |
 
 Most 1:1 chats on Messenger have been end-to-end encrypted since late 2023. Until
@@ -84,6 +85,39 @@ not yet under Wayland (the windowing library does not support it there): use the
 
 ![Photo viewer (demo data)](docs/screenshots/photo-viewer.png)
 
+## Voice messages
+
+![Recording a voice message (demo data)](docs/screenshots/recording-voice.png)
+
+- **Record:** click the microphone button next to 📎. A bar shows the time and how
+  loud the sound is. *Send* (or Enter) sends it; ✕ (or Esc) throws it away.
+  Up to 15 minutes. Opening another chat while recording throws the recording away.
+- **Play:** click ▶ on any voice message; click again to pause. Click on the
+  waveform to jump to that point. One message plays at a time, on your default
+  speakers or headphones.
+- Voice messages are recorded as Opus (about 3 KB per second of speech) and sent
+  with the waveform Messenger shows. Received ones (AAC, MP3, Ogg) are decoded by the
+  app itself: everything is Rust, with no ffmpeg or system codecs.
+- The ones you record are kept in a `voice` folder inside the `media` folder until
+  you log out, so a failed send can be retried.
+- Voice messages cannot be sent in end-to-end encrypted chats yet (stage 3).
+  Voice and video *calls* are not supported.
+
+The first time you record, your system may ask whether the app can use the microphone:
+
+- **Windows:** *Settings → Privacy & security → Microphone* must allow
+  *Let desktop apps access your microphone*.
+- **macOS:** allow it when asked, or later in *System Settings → Privacy & Security →
+  Microphone*. If you start the app from a terminal, it is the terminal app that
+  needs the permission.
+- **Linux:** the app uses ALSA, which reaches PulseAudio or PipeWire through their
+  ALSA plugins (installed by default on desktop distributions).
+
+If the app says nothing was recorded, the microphone is muted, turned off, or not
+allowed for the app.
+
+![Playing a voice message (demo data)](docs/screenshots/voice-message.png)
+
 ## Logs
 
 `messenger-native.log` is in the same folder. It never contains cookies, tokens
@@ -100,9 +134,15 @@ cargo build --release
 ```
 
 Linux needs the usual X11/Wayland development packages for egui
-(`libxkbcommon-dev`, `libgl1-mesa-dev`, `libwayland-dev`).
+(`libxkbcommon-dev`, `libgl1-mesa-dev`, `libwayland-dev`), and `libasound2-dev`
+for sound.
 
 Run `cargo run -- --demo` to try the UI with fake data and no network.
+
+`cargo test` needs no sound hardware. One more test records two seconds from the
+default microphone and plays them back; it runs only when asked:
+`cargo test -- --ignored record_then_play`. On a machine without sound hardware,
+PulseAudio null sinks work as a microphone and speakers.
 
 ## License
 
