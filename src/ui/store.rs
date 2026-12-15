@@ -6,10 +6,22 @@
 //!   (`MessagesUpserted` with the same otid) or `SendResult` arrives.
 
 use std::collections::HashMap;
-
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
-use crate::model::{ChatMessage, ThreadKey, ThreadSummary};
+use crate::model::{ChatMessage, ReadReceipt, ThreadKey, ThreadSummary};
+
+/// A typing indicator goes away this long after the last "typing" from the server
+/// (it repeats them every ~3 s while someone types).
+const TYPING_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// Someone typing in a chat.
+#[derive(Debug, Clone)]
+pub struct Typist {
+    pub user_id: i64,
+    pub name: String,
+    until: Instant,
+}
 
 #[derive(Default)]
 pub struct Store {
@@ -24,6 +36,9 @@ pub struct Store {
     send_errors: HashMap<String, String>,
     /// Upload progress (0..=1) of files being sent, by otid.
     uploads: HashMap<String, f32>,
+    /// The other people's read positions, per chat.
+    receipts: HashMap<ThreadKey, Vec<ReadReceipt>>,
+    typing: HashMap<ThreadKey, Vec<Typist>>,
 }
 
 impl Store {
@@ -76,6 +91,41 @@ impl Store {
         self.messages.get(&thread).map_or(&[], Vec::as_slice)
     }
 
+    pub fn message(&self, thread: ThreadKey, id: &str) -> Option<&ChatMessage> {
+        self.messages(thread).iter().find(|m| m.id == id)
+    }
+
+    pub fn receipts(&self, thread: ThreadKey) -> &[ReadReceipt] {
+        self.receipts.get(&thread).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn set_receipts(&mut self, thread: ThreadKey, receipts: Vec<ReadReceipt>) {
+        self.receipts.insert(thread, receipts);
+    }
+
+    pub fn set_typing(&mut self, thread: ThreadKey, user_id: i64, name: String, typing: bool) {
+        let list = self.typing.entry(thread).or_default();
+        list.retain(|t| t.user_id != user_id);
+        if typing {
+            list.push(Typist {
+                user_id,
+                name,
+                until: Instant::now() + TYPING_TIMEOUT,
+            });
+        }
+    }
+
+    /// Who is typing in a chat now, and when that next changes by itself.
+    pub fn typists(&mut self, thread: ThreadKey) -> (Vec<Typist>, Option<Duration>) {
+        let now = Instant::now();
+        let Some(list) = self.typing.get_mut(&thread) else {
+            return (Vec::new(), None);
+        };
+        list.retain(|t| t.until > now);
+        let next = list.iter().map(|t| t.until - now).min();
+        (list.clone(), next)
+    }
+
     pub fn upload_progress(&self, otid: &str) -> Option<f32> {
         self.uploads.get(otid).copied()
     }
@@ -106,6 +156,14 @@ impl Store {
     /// Insert or update messages. Returns true if a message was added that is newer than
     /// everything we had (i.e. something new at the bottom of the conversation).
     pub fn upsert_messages(&mut self, thread: ThreadKey, incoming: Vec<ChatMessage>) -> bool {
+        // Someone whose message arrives has stopped typing.
+        if let Some(typists) = self.typing.get_mut(&thread) {
+            typists.retain(|t| {
+                !incoming
+                    .iter()
+                    .any(|m| !m.outgoing && m.sender_id == t.user_id && m.timestamp_ms > 0)
+            });
+        }
         let list = self.messages.entry(thread).or_default();
         let newest_before = list.last().map(|m| m.timestamp_ms);
         let mut added_newer = false;
@@ -189,14 +247,14 @@ impl Store {
     }
 
     /// Turn a failed message back into a pending one with a fresh otid.
-    /// Returns the text to send again.
+    /// Returns the text to send again and the message it replies to.
     pub fn retry(
         &mut self,
         thread: ThreadKey,
         old_otid: &str,
         new_otid: &str,
         now_ms: i64,
-    ) -> Option<String> {
+    ) -> Option<(String, Option<String>)> {
         let list = self.messages.get_mut(&thread)?;
         let m = list
             .iter_mut()
@@ -207,10 +265,11 @@ impl Store {
         m.failed = false;
         m.timestamp_ms = now_ms;
         let text = m.text.clone();
+        let reply_to = m.reply_to.as_ref().map(|r| r.message_id.clone());
         list.sort_by_key(|m| m.timestamp_ms);
         self.send_errors.remove(old_otid);
         self.uploads.remove(old_otid);
-        Some(text)
+        Some((text, reply_to))
     }
 }
 
@@ -230,7 +289,7 @@ mod tests {
             outgoing: true,
             pending,
             failed: false,
-            attachments: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -309,13 +368,32 @@ mod tests {
         s.apply_send_result(1, "o1", Err("boom".into()));
         assert!(s.messages(1)[0].failed);
         assert_eq!(s.send_error("o1"), Some("boom"));
-        let text = s.retry(1, "o1", "o2", 300).unwrap();
+        let (text, reply_to) = s.retry(1, "o1", "o2", 300).unwrap();
         assert_eq!(text, "text o1");
+        assert_eq!(reply_to, None);
         let m = &s.messages(1)[0];
         assert!(m.pending && !m.failed);
         assert_eq!(m.id, "o2");
         assert_eq!(s.send_error("o1"), None);
         assert!(s.retry(1, "o1", "o3", 400).is_none());
+    }
+
+    #[test]
+    fn typing_stops_when_their_message_arrives() {
+        let mut s = Store::default();
+        s.set_typing(1, 9, "Bob".into(), true);
+        s.set_typing(1, 8, "Ann".into(), true);
+        assert_eq!(s.typists(1).0.len(), 2);
+        let mut m = msg("mid.z", None, 50, false);
+        m.outgoing = false;
+        m.sender_id = 9;
+        s.upsert_messages(1, vec![m]);
+        let (left, next) = s.typists(1);
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].name, "Ann");
+        assert!(next.is_some_and(|d| d <= TYPING_TIMEOUT));
+        s.set_typing(1, 8, String::new(), false);
+        assert!(s.typists(1).0.is_empty());
     }
 
     #[test]

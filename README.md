@@ -18,6 +18,7 @@ client uses.
 | 1 | Log in with cookies, chat list, read and send text in normal chats | built, not yet tried with a real account |
 | 2 | Send and view photos and videos | built, not yet tried with a real account |
 | 2b | Record, send and play voice messages | built, not yet tried with a real account |
+| 2c | Replies, reactions, paste images, seen and typing, unsend and edit, search in a chat | built, not yet tried with a real account |
 | 3 | End-to-end encrypted 1:1 chats | planned |
 
 Most 1:1 chats on Messenger have been end-to-end encrypted since late 2023. Until
@@ -117,6 +118,44 @@ If the app says nothing was recorded, the microphone is muted, turned off, or no
 allowed for the app.
 
 ![Playing a voice message (demo data)](docs/screenshots/voice-message.png)
+
+## Replies, reactions and more
+
+![Replies, reactions, Seen and typing (demo data)](docs/screenshots/reactions-replies.png)
+
+Hover over a message to see three buttons next to it: **react**, **reply** and
+**more**. Right-clicking a message opens the same menu with the reactions on top.
+
+- **Reply:** the composer shows *Replying to …* with the quoted text; your next
+  message, photo or voice message is sent as a reply. Esc or ✕ cancels it. A reply
+  shows the message it quotes above it: click the quote to scroll to it.
+- **React:** pick one of Messenger's six reactions (love, haha, wow, sad, angry,
+  like). Pick the same one again to remove it. Reactions show in a small pill under
+  the message; hover it to see who reacted.
+- **Paste images:** Ctrl+V (⌘V on macOS) in a chat sends a copied picture, such as
+  a screenshot or *Copy image* from a browser, as a photo (saved as PNG first).
+  Copied files from a file manager are sent too when the clipboard has them as
+  file links or paths (most Linux file managers do). Windows Explorer copies files
+  in a way the app cannot read yet: drag them onto the chat instead.
+- **Seen and typing:** under your last message the app shows *Sent*, *Seen*, or in
+  a group *Seen by …* with the readers' avatars. While someone types, three dots
+  bounce at the bottom of the chat. The other side sees when you type, too (it
+  stops 5 seconds after your last keystroke, or when you send or clear the text).
+- **Edit:** *More → Edit*, or ↑ in an empty message box, puts your last message's
+  text in the composer; Enter saves, Esc cancels. Messenger allows edits for 15
+  minutes after sending. Edited messages say *Edited*.
+- **Unsend:** *More → Unsend* removes your message for everyone after you confirm.
+  The chat shows *You unsent a message* in its place.
+- **Search:** Ctrl+F (⌘F), or the magnifier in the chat header, searches the
+  messages loaded in the chat, ignoring case and Vietnamese accents (*hang* finds
+  *Hằng*). Enter goes to the next older match, Shift+Enter to the newer one; matches
+  are highlighted. *Search older* loads older messages and keeps looking. Esc closes
+  the search bar.
+
+![Searching a chat (demo data)](docs/screenshots/search.png)
+
+In the demo (`--demo`), send a message in an open chat and the other side will
+read it, type, and answer, sometimes quoting you or reacting.
 
 ## Logs
 

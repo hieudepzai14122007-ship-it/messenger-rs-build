@@ -25,7 +25,6 @@ pub const INITIATING_SOURCE_FACEBOOK_INBOX: i64 = 1;
 /// Lightspeed request `type`: task batch, answered with a table.
 pub const LS_TYPE_TASKS: u8 = 3;
 /// Lightspeed request `type`: stateless task, no answer.
-#[allow(dead_code)] // used by stateless tasks (typing indicators, stage 2)
 pub const LS_TYPE_STATELESS: u8 = 4;
 /// Database query that carries sync params.
 pub const LS_TYPE_DB_SYNC_PARAMS: u8 = 1;
@@ -88,6 +87,18 @@ pub struct SendMessageTask {
 }
 
 impl SendMessageTask {
+    /// Make this message a reply to an earlier one (MX `ToMeta`: source type 1, type 0).
+    pub fn replying_to(mut self, message_id: Option<&str>) -> Self {
+        self.reply_metadata = message_id
+            .filter(|id| !id.is_empty())
+            .map(|id| ReplyMetadata {
+                reply_source_id: id.to_string(),
+                reply_source_type: 1,
+                reply_type: 0,
+            });
+        self
+    }
+
     /// A plain text message, with the same defaults the web client uses.
     pub fn text(thread: ThreadKey, otid: i64, text: impl Into<String>) -> Self {
         Self {
@@ -146,6 +157,106 @@ pub struct MentionData {
     pub mention_offsets: String,
     pub mention_lengths: String,
     pub mention_types: String,
+}
+
+/// React to a message, or remove our reaction (empty `reaction`).
+#[derive(Debug, Clone, Serialize)]
+pub struct SendReactionTask {
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub thread_key: i64,
+    pub timestamp_ms: i64,
+    pub message_id: String,
+    pub actor_id: i64,
+    /// Unicode emoji without variation selectors; empty removes the reaction.
+    pub reaction: String,
+    /// Always null.
+    pub reaction_style: Option<()>,
+    pub sync_group: i64,
+    pub send_attribution: i64,
+}
+
+impl SendReactionTask {
+    pub fn new(thread: ThreadKey, message_id: &str, actor_id: i64, reaction: &str) -> Self {
+        Self {
+            thread_key: thread,
+            timestamp_ms: now_ms(),
+            message_id: message_id.to_string(),
+            actor_id,
+            reaction: strip_variation_selectors(reaction),
+            reaction_style: None,
+            sync_group: 1,
+            send_attribution: SOURCE_MESSENGER_INBOX_IN_THREAD,
+        }
+    }
+}
+
+impl Task for SendReactionTask {
+    fn label(&self) -> &'static str {
+        "29"
+    }
+    fn queue_name(&self) -> String {
+        serde_json::to_string(&["reaction", self.message_id.as_str()])
+            .expect("strings always serialize")
+    }
+}
+
+/// Emoji as Messenger stores reactions: without U+FE0E / U+FE0F (MX does the same).
+pub fn strip_variation_selectors(s: &str) -> String {
+    s.chars()
+        .filter(|c| !matches!(c, '\u{fe0e}' | '\u{fe0f}'))
+        .collect()
+}
+
+/// Unsend one of our messages for everyone.
+#[derive(Debug, Clone, Serialize)]
+pub struct DeleteMessageTask {
+    pub message_id: String,
+}
+
+impl Task for DeleteMessageTask {
+    fn label(&self) -> &'static str {
+        "33"
+    }
+    fn queue_name(&self) -> String {
+        "unsend_message".to_string()
+    }
+}
+
+/// Change the text of one of our messages.
+#[derive(Debug, Clone, Serialize)]
+pub struct EditMessageTask {
+    pub message_id: String,
+    pub text: String,
+}
+
+impl Task for EditMessageTask {
+    fn label(&self) -> &'static str {
+        "742"
+    }
+    fn queue_name(&self) -> String {
+        "edit_message".to_string()
+    }
+}
+
+/// Typing indicator; sent as a stateless task (no queue, no answer).
+#[derive(Debug, Clone, Serialize)]
+pub struct UpdatePresenceTask {
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub thread_key: i64,
+    pub is_group_thread: i64,
+    pub is_typing: i64,
+    pub attribution: i64,
+    pub sync_group: i64,
+    pub thread_type: i64,
+}
+
+impl Task for UpdatePresenceTask {
+    fn label(&self) -> &'static str {
+        "3"
+    }
+    fn queue_name(&self) -> String {
+        String::new()
+    }
 }
 
 /// Mark a thread read up to a timestamp.
@@ -371,19 +482,20 @@ impl<'c> TaskBatch<'c> {
     }
 }
 
-#[allow(dead_code)] // stage 2
-/// Payload of a stateless task (request type 4): `{"label","payload","version"}`.
+/// Payload of a stateless task (request type 4): `{"label","payload","version"}`,
+/// the version as a string (MX `StatelessTaskData`).
 pub fn stateless_task<T: Task>(task: &T, version_id: i64) -> String {
     #[derive(Serialize)]
     struct Stateless<'a> {
         label: &'a str,
         payload: String,
-        version: i64,
+        version: String,
     }
+    debug_assert!(task.queue_name().is_empty(), "stateful task sent as stateless");
     serde_json::to_string(&Stateless {
         label: task.label(),
         payload: serde_json::to_string(task).expect("task payloads always serialize"),
-        version: version_id,
+        version: version_id.to_string(),
     })
     .expect("stateless task always serializes")
 }
@@ -445,6 +557,66 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&t).unwrap(),
             r#"{"thread_id":123,"otid":"7000000000000000001","source":65537,"send_type":3,"attachment_fbids":[9007199254740993],"sync_group":1,"initiating_source":1,"skip_url_preview_gen":0,"text_has_links":0,"multitab_env":0}"#
+        );
+    }
+
+    #[test]
+    fn reply_reaction_unsend_edit_and_typing_shapes() {
+        let t = SendMessageTask::text(5, 7, "ok").replying_to(Some("mid.$abc"));
+        let v: serde_json::Value = serde_json::to_value(&t).unwrap();
+        assert_eq!(
+            v["reply_metadata"],
+            serde_json::json!({"reply_source_id":"mid.$abc","reply_source_type":1,"reply_type":0})
+        );
+        let t = SendMessageTask::text(5, 7, "ok").replying_to(Some(""));
+        assert!(serde_json::to_value(&t).unwrap().get("reply_metadata").is_none());
+
+        let mut r = SendReactionTask::new(5, "mid.$abc", 42, "\u{2764}\u{fe0f}");
+        r.timestamp_ms = 1000;
+        let v: serde_json::Value = serde_json::to_value(&r).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "thread_key": 5, "timestamp_ms": 1000, "message_id": "mid.$abc",
+                "actor_id": 42, "reaction": "\u{2764}", "reaction_style": null,
+                "sync_group": 1, "send_attribution": 65537
+            })
+        );
+        assert!(serde_json::to_string(&r).unwrap().starts_with(r#"{"thread_key":5,"timestamp_ms""#));
+        assert_eq!(r.label(), "29");
+        assert_eq!(r.queue_name(), r#"["reaction","mid.$abc"]"#);
+
+        let d = DeleteMessageTask {
+            message_id: "mid.$x".into(),
+        };
+        assert_eq!(serde_json::to_string(&d).unwrap(), r#"{"message_id":"mid.$x"}"#);
+        assert_eq!((d.label(), d.queue_name().as_str()), ("33", "unsend_message"));
+
+        let e = EditMessageTask {
+            message_id: "mid.$x".into(),
+            text: "fixed".into(),
+        };
+        assert_eq!(
+            serde_json::to_string(&e).unwrap(),
+            r#"{"message_id":"mid.$x","text":"fixed"}"#
+        );
+        assert_eq!((e.label(), e.queue_name().as_str()), ("742", "edit_message"));
+
+        let p = UpdatePresenceTask {
+            thread_key: 5,
+            is_group_thread: 0,
+            is_typing: 1,
+            attribution: 0,
+            sync_group: 1,
+            thread_type: 1,
+        };
+        let payload = stateless_task(&p, 99);
+        let v: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(v["label"], "3");
+        assert_eq!(v["version"], "99");
+        assert_eq!(
+            v["payload"],
+            r#"{"thread_key":5,"is_group_thread":0,"is_typing":1,"attribution":0,"sync_group":1,"thread_type":1}"#
         );
     }
 

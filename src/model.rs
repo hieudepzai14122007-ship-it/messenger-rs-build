@@ -119,7 +119,43 @@ pub struct VoiceClip {
     pub levels: Vec<f32>,
 }
 
+/// The earlier message a reply quotes.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ReplyTo {
+    pub message_id: String,
+    /// Who wrote the quoted message; 0 when unknown.
+    pub sender_id: i64,
+    pub sender_name: String,
+    /// Its text, or a short description ("Photo") when it has none.
+    pub text: String,
+}
+
+/// One person's reaction to a message (Messenger allows one per person).
 #[derive(Debug, Clone, PartialEq)]
+pub struct Reaction {
+    pub actor_id: i64,
+    pub actor_name: String,
+    pub emoji: String,
+}
+
+/// Someone else's read position in a chat.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReadReceipt {
+    pub user_id: i64,
+    pub name: String,
+    /// Messages up to this time are seen.
+    pub watermark_ms: i64,
+}
+
+/// A photo pasted from the clipboard: RGBA8, not premultiplied.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PastedImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Arc<[u8]>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct ChatMessage {
     /// Server message id ("mid.$..."), or the otid while still pending.
     pub id: String,
@@ -135,6 +171,13 @@ pub struct ChatMessage {
     pub pending: bool,
     pub failed: bool,
     pub attachments: Vec<AttachmentSummary>,
+    /// The message this one replies to.
+    pub reply_to: Option<ReplyTo>,
+    pub reactions: Vec<Reaction>,
+    /// Changed by its sender after it was sent.
+    pub edited: bool,
+    /// Taken back by its sender: shown as a placeholder, without content.
+    pub unsent: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -172,18 +215,51 @@ pub enum UiCommand {
         thread: ThreadKey,
         text: String,
         otid: String,
+        /// Id of the message this one replies to.
+        reply_to: Option<String>,
     },
     /// Send a photo, video or other file as its own message.
     SendFile {
         thread: ThreadKey,
         path: PathBuf,
         otid: String,
+        reply_to: Option<String>,
     },
     /// Send a recorded voice message.
     SendVoice {
         thread: ThreadKey,
         clip: VoiceClip,
         otid: String,
+        reply_to: Option<String>,
+    },
+    /// Send a photo pasted from the clipboard (saved as PNG first).
+    SendPastedImage {
+        thread: ThreadKey,
+        image: PastedImage,
+        otid: String,
+        reply_to: Option<String>,
+    },
+    /// React to a message; an empty `emoji` removes our reaction.
+    React {
+        thread: ThreadKey,
+        message_id: String,
+        emoji: String,
+    },
+    /// Take back one of our messages for everyone.
+    Unsend {
+        thread: ThreadKey,
+        message_id: String,
+    },
+    /// Change the text of one of our messages.
+    Edit {
+        thread: ThreadKey,
+        message_id: String,
+        text: String,
+    },
+    /// We started (true) or stopped (false) typing in a chat.
+    Typing {
+        thread: ThreadKey,
+        typing: bool,
     },
     /// Download (or read) and decode an image; answered with `ImageLoaded`.
     LoadImage(ImageKey),
@@ -246,6 +322,19 @@ pub enum UiEvent {
     AudioLoaded {
         source: MediaSource,
         result: Result<DecodedAudio, String>,
+    },
+    /// Someone started or stopped typing in a chat.
+    Typing {
+        thread: ThreadKey,
+        user_id: i64,
+        name: String,
+        typing: bool,
+    },
+    /// Where the other people of a chat have read up to (all of them, replacing
+    /// what the UI had for this chat).
+    ReadReceipts {
+        thread: ThreadKey,
+        receipts: Vec<ReadReceipt>,
     },
     /// Short message for the status bar.
     Notice(String),

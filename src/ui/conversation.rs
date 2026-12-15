@@ -9,10 +9,13 @@ use egui::{
 };
 
 use super::media::{self, Lookup, MediaCache, TileState};
+use super::search::{self, Search};
+use super::store::Typist;
 use super::voice::{self, Voice};
-use super::{App, fonts, text, theme, widgets};
+use super::{App, fonts, reactions, text, theme, widgets};
 use crate::model::{
-    AttachmentKind, AttachmentSummary, ChatMessage, ImageKey, ThreadKey, ThreadSummary, UiCommand,
+    AttachmentKind, AttachmentSummary, ChatMessage, ImageKey, PastedImage, ReadReceipt, ReplyTo,
+    ThreadKey, ThreadSummary, UiCommand,
 };
 
 /// Most files sent at once (picker or drop).
@@ -40,6 +43,17 @@ const SIDE_PAD: f32 = 16.0;
 const GUTTER: f32 = 36.0;
 const BUBBLE_PAD: egui::Vec2 = egui::vec2(12.0, 8.0);
 const TOP_STRIP: f32 = 40.0;
+/// Messenger lets people edit a message for this long after sending it.
+const EDIT_WINDOW_MS: i64 = 15 * 60_000;
+/// "Typing" is sent again this often while typing, and "stopped" this long after the
+/// last keystroke.
+const TYPING_REFRESH: Duration = Duration::from_secs(4);
+const TYPING_IDLE: Duration = Duration::from_secs(5);
+/// A message we jumped to stays outlined this long.
+const FLASH: Duration = Duration::from_millis(1600);
+/// Round action buttons next to a hovered message.
+const ACTION_SIZE: f32 = 28.0;
+const ACTION_GAP: f32 = 4.0;
 
 /// UI state per conversation.
 #[derive(Default)]
@@ -66,6 +80,22 @@ pub struct ThreadView {
     focus_composer: bool,
     /// Height of the composer text last frame (the row is sized from it).
     composer_height: f32,
+    /// The message the next one replies to (banner above the composer).
+    pub(super) replying_to: Option<ReplyTo>,
+    /// Editing one of our messages: its id, and the draft to put back afterwards.
+    editing: Option<(String, String)>,
+    /// Search in this chat (Ctrl+F).
+    pub(super) search: Option<Search>,
+    /// Scroll this message into view on the next frame.
+    scroll_to: Option<String>,
+    /// A message outlined for a moment after jumping to it.
+    flash: Option<(String, Instant)>,
+    /// We told the chat we are typing: since when, and when we last said so.
+    pub(super) typing_since: Option<Instant>,
+    last_typing_sent: Option<Instant>,
+    last_keystroke: Option<Instant>,
+    /// A message waiting for the "unsend for everyone?" confirmation.
+    confirm_unsend: Option<String>,
 }
 
 impl ThreadView {
@@ -75,6 +105,42 @@ impl ThreadView {
         self.settled = false;
         self.reveal.clear();
         self.focus_composer = true;
+        self.scroll_to = None;
+        self.flash = None;
+    }
+
+    /// Start replying to a message.
+    fn reply_to(&mut self, quote: ReplyTo) {
+        self.stop_editing();
+        self.replying_to = Some(quote);
+        self.focus_composer = true;
+    }
+
+    /// Put a message's text in the composer to change it.
+    fn start_editing(&mut self, m: &ChatMessage) {
+        self.replying_to = None;
+        if self.editing.is_none() {
+            let saved = std::mem::take(&mut self.draft);
+            self.editing = Some((m.id.clone(), saved));
+        } else if let Some((id, _)) = &mut self.editing {
+            *id = m.id.clone();
+        }
+        self.draft = m.text.clone();
+        self.focus_composer = true;
+    }
+
+    /// Leave edit mode and put the earlier draft back.
+    fn stop_editing(&mut self) {
+        if let Some((_, saved)) = self.editing.take() {
+            self.draft = saved;
+        }
+    }
+
+    pub(super) fn open_search(&mut self) {
+        match &mut self.search {
+            Some(s) => s.focus = true,
+            None => self.search = Some(Search::opened()),
+        }
     }
 
     pub fn older_loaded(&mut self, has_more: bool) {
@@ -98,6 +164,17 @@ impl ThreadView {
 enum Action {
     LoadOlder,
     Retry(String),
+    /// React with an emoji ("" removes our reaction).
+    React {
+        id: String,
+        emoji: String,
+    },
+    Reply(ReplyTo),
+    Edit(String),
+    AskUnsend(String),
+    Copy(String),
+    /// Scroll to a message (a quote was clicked).
+    JumpTo(String),
     /// Show a photo in the viewer.
     View(AttachmentSummary),
     /// Open (or save) a photo or video with the system.
@@ -126,6 +203,76 @@ fn kind_label(kind: AttachmentKind) -> &'static str {
     }
 }
 
+/// Our own text message, confirmed, recent enough for Messenger to accept an edit.
+fn can_edit(m: &ChatMessage, now_ms: i64) -> bool {
+    m.outgoing
+        && !m.pending
+        && !m.failed
+        && !m.unsent
+        && !m.text.is_empty()
+        && now_ms - m.timestamp_ms < EDIT_WINDOW_MS
+}
+
+/// Messages people can act on (react, reply, …): confirmed and not taken back.
+fn actionable(m: &ChatMessage) -> bool {
+    !m.pending && !m.failed && !m.unsent
+}
+
+/// What a reply to `m` quotes.
+fn quote_of(m: &ChatMessage) -> ReplyTo {
+    let text = if !m.text.is_empty() {
+        m.text.clone()
+    } else if let Some(a) = m.attachments.first() {
+        if voice::is_voice(a) {
+            "Voice message".to_string()
+        } else {
+            kind_label(a.kind).to_string()
+        }
+    } else {
+        "Message".to_string()
+    };
+    ReplyTo {
+        message_id: m.id.clone(),
+        sender_id: m.sender_id,
+        sender_name: if m.outgoing {
+            "You".to_string()
+        } else {
+            m.sender_name.clone()
+        },
+        text,
+    }
+}
+
+/// Pasted text that is really a list of copied files: every line a `file://` link, or
+/// the path of a photo or video on this computer.
+fn pasted_files(text: &str) -> Option<Vec<std::path::PathBuf>> {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.is_empty() || lines.len() > MAX_FILES_AT_ONCE * 3 {
+        return None;
+    }
+    lines
+        .iter()
+        .map(|l| {
+            if let Some(rest) = l.strip_prefix("file://") {
+                let url = url::Url::parse(&format!("file://{rest}")).ok()?;
+                url.to_file_path().ok()
+            } else {
+                let path = std::path::PathBuf::from(l);
+                let ext = path
+                    .extension()?
+                    .to_str()?
+                    .to_ascii_lowercase();
+                (path.is_absolute() && MEDIA_EXTENSIONS.contains(&ext.as_str()) && path.is_file())
+                    .then_some(path)
+            }
+        })
+        .collect()
+}
+
 fn same_group(a: &ChatMessage, b: &ChatMessage) -> bool {
     a.sender_id == b.sender_id
         && a.outgoing == b.outgoing
@@ -141,16 +288,64 @@ impl App {
         let area = ui.max_rect();
         if !thread.encrypted {
             self.drop_files_ui(ui, key, area);
+            self.paste_ui(ui, key);
+            self.typing_tick(ui.ctx(), key);
+            if ui.input_mut(|i| {
+                i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::F))
+            }) {
+                self.view(key).open_search();
+            }
         }
 
-        egui::Panel::top("conversation_header")
+        let search_clicked = egui::Panel::top("conversation_header")
             .resizable(false)
             .frame(
                 Frame::new()
                     .fill(p.bg)
                     .inner_margin(Margin::symmetric(16, 10)),
             )
-            .show(ui, |ui| header_ui(ui, &thread));
+            .show(ui, |ui| header_ui(ui, &thread))
+            .inner;
+        if search_clicked {
+            self.view(key).open_search();
+        }
+        if self.view(key).search.is_some() {
+            let can_load_older = !self.view(key).exhausted;
+            let view = self.views.entry(key).or_default();
+            let action = egui::Panel::top("conversation_search")
+                .resizable(false)
+                .frame(
+                    Frame::new()
+                        .fill(p.bg)
+                        .inner_margin(Margin {
+                            left: 16,
+                            right: 16,
+                            top: 0,
+                            bottom: 8,
+                        }),
+                )
+                .show(ui, |ui| match &mut view.search {
+                    Some(s) => search::bar(ui, s, key, can_load_older),
+                    None => search::BarAction::None,
+                })
+                .inner;
+            match action {
+                search::BarAction::None => {}
+                search::BarAction::Close => {
+                    view.search = None;
+                    view.focus_composer = true;
+                }
+                search::BarAction::Show(id) => view.scroll_to = Some(id),
+                search::BarAction::LoadOlder => {
+                    if view.loading_older_since.is_none() {
+                        view.loading_older_since = Some(Instant::now());
+                        view.last_older = view.loading_older_since;
+                        self.send(UiCommand::LoadOlder { thread: key });
+                    }
+                }
+            }
+        }
+        self.unsend_dialog(ui.ctx(), key);
 
         egui::Panel::bottom("composer")
             .resizable(false)
@@ -201,10 +396,14 @@ impl App {
             }
             return;
         }
+        self.composer_banner(ui, key);
         let mut send_now = false;
         let mut pick = false;
         let mut record = false;
+        let mut edit_last = false;
+        let mut typed = false;
         let view = self.views.entry(key).or_default();
+        let editing = view.editing.is_some();
         let button_size = vec2(68.0, 36.0);
         let attach_size = vec2(36.0, 36.0);
         // A plain left-to-right row sized from last frame's text height: egui grows the row
@@ -255,10 +454,28 @@ impl App {
                         if std::mem::take(&mut view.focus_composer) {
                             response.request_focus();
                         }
-                        if response.has_focus()
-                            && ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift)
-                        {
-                            send_now = true;
+                        typed = response.changed();
+                        if response.has_focus() {
+                            let (enter, esc, up) = ui.input(|i| {
+                                (
+                                    i.key_pressed(Key::Enter) && !i.modifiers.shift,
+                                    i.key_pressed(Key::Escape),
+                                    i.key_pressed(Key::ArrowUp) && i.modifiers.is_none(),
+                                )
+                            });
+                            if enter {
+                                send_now = true;
+                            }
+                            if esc {
+                                // Esc leaves edit mode, then drops the reply.
+                                if view.editing.is_some() {
+                                    view.stop_editing();
+                                } else {
+                                    view.replying_to = None;
+                                }
+                            }
+                            // Up in an empty composer edits our last message.
+                            edit_last = up && view.draft.is_empty() && view.editing.is_none();
                         }
                     });
                 let wanted = output.content_size.y;
@@ -270,7 +487,7 @@ impl App {
 
             let can_send = !view.draft.trim().is_empty();
             let button = egui::Button::new(
-                RichText::new("Send")
+                RichText::new(if editing { "Save" } else { "Send" })
                     .font(FontId::new(14.0, fonts::bold()))
                     .color(p.on_accent),
             )
@@ -285,8 +502,27 @@ impl App {
                 send_now = true;
             }
         });
+        if typed && !editing {
+            self.typing_changed(key);
+        }
+        if edit_last {
+            let last = self
+                .store
+                .messages(key)
+                .iter()
+                .rev()
+                .find(|m| can_edit(m, text::now_ms()))
+                .cloned();
+            if let Some(m) = last {
+                self.view(key).start_editing(&m);
+            }
+        }
         if send_now {
-            self.send_draft(key);
+            if editing {
+                self.save_edit(key);
+            } else {
+                self.send_draft(key);
+            }
         }
         if pick {
             self.pick_files(key);
@@ -294,6 +530,253 @@ impl App {
         if record && let Err(e) = self.voice.start_recording(key) {
             tracing::warn!(error = %e, "could not start recording");
             self.notice = Some((e, Instant::now()));
+        }
+    }
+
+    /// "Replying to …" or "Editing message" above the composer, with a close button.
+    fn composer_banner(&mut self, ui: &mut egui::Ui, key: ThreadKey) {
+        let p = theme::palette(ui.ctx());
+        let me = self.store.me.as_ref().map_or(0, |m| m.0);
+        let view = self.views.entry(key).or_default();
+        let (title, detail) = if view.editing.is_some() {
+            ("Editing message".to_string(), String::new())
+        } else if let Some(r) = &view.replying_to {
+            let who = if r.sender_id == me && me != 0 {
+                "yourself".to_string()
+            } else if r.sender_name.is_empty() {
+                "a message".to_string()
+            } else {
+                r.sender_name.clone()
+            };
+            (format!("Replying to {who}"), r.text.clone())
+        } else {
+            return;
+        };
+        let mut close = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            let (bar, _) = ui.allocate_exact_size(vec2(3.0, 34.0), Sense::hover());
+            ui.painter()
+                .rect_filled(bar, CornerRadius::same(2), p.accent);
+            ui.add_space(4.0);
+            let text_w = (ui.available_width() - 40.0).max(60.0);
+            ui.vertical(|ui| {
+                ui.set_width(text_w);
+                ui.label(
+                    RichText::new(title)
+                        .font(FontId::new(13.0, fonts::bold()))
+                        .color(p.text),
+                );
+                let hint = if detail.is_empty() {
+                    "Enter to save, Esc to cancel".to_string()
+                } else {
+                    detail
+                };
+                let g = widgets::one_line(ui, &hint, FontId::proportional(12.5), p.text_weak, text_w);
+                let (r, _) = ui.allocate_exact_size(g.size(), Sense::hover());
+                ui.painter().galley(r.min, g, p.text_weak);
+            });
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                let x = ui
+                    .add(egui::Button::new(RichText::new("\u{2715}").color(p.text_weak)).frame(false))
+                    .on_hover_text("Cancel (Esc)");
+                close = x.clicked();
+            });
+        });
+        ui.add_space(6.0);
+        if close {
+            let view = self.view(key);
+            if view.editing.is_some() {
+                view.stop_editing();
+            } else {
+                view.replying_to = None;
+            }
+            view.focus_composer = true;
+        }
+    }
+
+    /// The draft changed: tell the chat we are typing (again every few seconds), or
+    /// that we stopped when it was emptied.
+    fn typing_changed(&mut self, key: ThreadKey) {
+        let now = Instant::now();
+        let view = self.view(key);
+        let empty = view.draft.trim().is_empty();
+        view.last_keystroke = Some(now);
+        let send = if empty {
+            view.typing_since.take().map(|_| false)
+        } else if view
+            .last_typing_sent
+            .is_none_or(|t| t.elapsed() >= TYPING_REFRESH)
+            || view.typing_since.is_none()
+        {
+            view.typing_since.get_or_insert(now);
+            view.last_typing_sent = Some(now);
+            Some(true)
+        } else {
+            None
+        };
+        if let Some(typing) = send {
+            self.send(UiCommand::Typing {
+                thread: key,
+                typing,
+            });
+        }
+    }
+
+    /// Say we stopped typing a while after the last keystroke.
+    fn typing_tick(&mut self, ctx: &egui::Context, key: ThreadKey) {
+        let view = self.view(key);
+        if view.typing_since.is_none() {
+            return;
+        }
+        let idle = view.last_keystroke.map_or(TYPING_IDLE, |t| t.elapsed());
+        if idle >= TYPING_IDLE {
+            self.stop_typing(key);
+        } else {
+            ctx.request_repaint_after(TYPING_IDLE - idle);
+        }
+    }
+
+    pub(super) fn stop_typing(&mut self, key: ThreadKey) {
+        if self.view(key).typing_since.take().is_some() {
+            self.send(UiCommand::Typing {
+                thread: key,
+                typing: false,
+            });
+        }
+    }
+
+    /// Ctrl+V with a picture (a screenshot, "Copy image" in a browser) sends it; so
+    /// does pasting copied files (as file:// links, or paths of photos/videos).
+    fn paste_ui(&mut self, ui: &egui::Ui, key: ThreadKey) {
+        if self.voice.recording_in(key) || self.view(key).editing.is_some() {
+            return;
+        }
+        let mut images = Vec::new();
+        let mut files = Vec::new();
+        ui.ctx().input_mut(|i| {
+            i.events.retain(|e| match e {
+                egui::Event::PasteImage(img) => {
+                    images.push(img.clone());
+                    false
+                }
+                egui::Event::Paste(text) => match pasted_files(text) {
+                    Some(paths) => {
+                        files.extend(paths);
+                        false
+                    }
+                    None => true,
+                },
+                _ => true,
+            });
+        });
+        for img in images {
+            let [w, h] = img.resolution();
+            let rgba: Vec<u8> = img
+                .pixels()
+                .iter()
+                .flat_map(|c| c.to_srgba_unmultiplied())
+                .collect();
+            let otid = crate::model::new_otid();
+            let view = self.view(key);
+            view.reveal.push(otid.clone());
+            let reply_to = view.replying_to.take().map(|r| r.message_id);
+            tracing::info!(width = w, height = h, "sending a pasted image");
+            self.send(UiCommand::SendPastedImage {
+                thread: key,
+                image: PastedImage {
+                    width: w as u32,
+                    height: h as u32,
+                    rgba: rgba.into(),
+                },
+                otid,
+                reply_to,
+            });
+        }
+        if !files.is_empty() {
+            self.send_files(key, files);
+        }
+    }
+
+    /// "Unsend for everyone?" before taking a message back.
+    fn unsend_dialog(&mut self, ctx: &egui::Context, key: ThreadKey) {
+        let Some(id) = self.view(key).confirm_unsend.clone() else {
+            return;
+        };
+        let p = theme::palette(ctx);
+        let mut answer = None;
+        let modal = egui::Modal::new(Id::unique(("unsend", key))).show(ctx, |ui| {
+            ui.set_width(340.0);
+            ui.label(
+                RichText::new("Unsend this message?")
+                    .font(FontId::new(17.0, fonts::bold()))
+                    .color(p.text),
+            );
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(
+                    "It will be removed for everyone in the chat. They may have seen it \
+                     already.",
+                )
+                .color(p.text_weak),
+            );
+            ui.add_space(14.0);
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                let unsend = egui::Button::new(
+                    RichText::new("Unsend")
+                        .font(FontId::new(14.0, fonts::bold()))
+                        .color(Color32::WHITE),
+                )
+                .fill(p.error)
+                .corner_radius(CornerRadius::same(8))
+                .min_size(vec2(84.0, 32.0));
+                if ui.add(unsend).clicked() {
+                    answer = Some(true);
+                }
+                let cancel = egui::Button::new("Cancel")
+                    .corner_radius(CornerRadius::same(8))
+                    .min_size(vec2(84.0, 32.0));
+                if ui.add(cancel).clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        if modal.should_close() && answer.is_none() {
+            answer = Some(false);
+        }
+        if let Some(yes) = answer {
+            let view = self.view(key);
+            view.confirm_unsend = None;
+            if view.editing.as_ref().is_some_and(|(e, _)| *e == id) {
+                view.stop_editing();
+            }
+            if yes {
+                self.send(UiCommand::Unsend {
+                    thread: key,
+                    message_id: id,
+                });
+            }
+        }
+    }
+
+    /// Save the composer's text as the new text of the message being edited.
+    fn save_edit(&mut self, key: ThreadKey) {
+        let view = self.views.entry(key).or_default();
+        let text = view.draft.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        let Some((id, saved)) = view.editing.take() else {
+            return;
+        };
+        view.draft = saved;
+        let unchanged = self.store.message(key, &id).is_some_and(|m| m.text == text);
+        if !unchanged {
+            self.send(UiCommand::Edit {
+                thread: key,
+                message_id: id,
+                text,
+            });
         }
     }
 
@@ -355,6 +838,8 @@ impl App {
                 Instant::now(),
             ));
         }
+        // A reply goes with the first file.
+        let mut reply_to = self.view(key).replying_to.take().map(|r| r.message_id);
         for path in files.into_iter().take(MAX_FILES_AT_ONCE) {
             let otid = crate::model::new_otid();
             self.view(key).reveal.push(otid.clone());
@@ -362,6 +847,7 @@ impl App {
                 thread: key,
                 path,
                 otid,
+                reply_to: reply_to.take(),
             });
         }
         // No `scroll_to_bottom` here: the view jumps once the messages show up.
@@ -375,8 +861,11 @@ impl App {
         }
         view.draft.clear();
         view.scroll_to_bottom = true;
+        let reply = view.replying_to.take();
+        self.stop_typing(key);
         let otid = crate::model::new_otid();
         let (my_id, my_name) = self.store.me.clone().unwrap_or((0, "You".into()));
+        let reply_to = reply.as_ref().map(|r| r.message_id.clone());
         self.store.add_pending(ChatMessage {
             id: otid.clone(),
             otid: Some(otid.clone()),
@@ -387,31 +876,34 @@ impl App {
             timestamp_ms: text::now_ms(),
             outgoing: true,
             pending: true,
-            failed: false,
-            attachments: Vec::new(),
+            reply_to: reply,
+            ..Default::default()
         });
         self.send(UiCommand::SendText {
             thread: key,
             text,
             otid,
+            reply_to,
         });
     }
 
     fn retry_send(&mut self, key: ThreadKey, old_otid: &str) {
         let otid = crate::model::new_otid();
         let file = self.store.failed_file(key, old_otid);
-        if let Some(text) = self.store.retry(key, old_otid, &otid, text::now_ms()) {
+        if let Some((text, reply_to)) = self.store.retry(key, old_otid, &otid, text::now_ms()) {
             self.view(key).scroll_to_bottom = true;
             let cmd = match file {
                 Some(path) => UiCommand::SendFile {
                     thread: key,
                     path,
                     otid,
+                    reply_to,
                 },
                 None => UiCommand::SendText {
                     thread: key,
                     text,
                     otid,
+                    reply_to,
                 },
             };
             self.send(cmd);
@@ -447,11 +939,34 @@ impl App {
         }
 
         let now = text::now_ms();
+        let (typists, typing_next) = self.store.typists(key);
         let store = &self.store;
         let media = &mut self.media;
         let voice = &mut self.voice;
         let view = self.views.entry(key).or_default();
         let msgs = store.messages(key);
+        let me = store.me.as_ref().map_or(0, |m| m.0);
+        if let Some(s) = &mut view.search
+            && s.refresh(msgs)
+        {
+            view.scroll_to = s.selected().map(str::to_owned);
+        }
+        let query: Vec<char> = view.search.as_ref().map(Search::folded).unwrap_or_default();
+        let current_match = view
+            .search
+            .as_ref()
+            .and_then(|s| s.selected())
+            .map(str::to_owned);
+        if view.flash.as_ref().is_some_and(|(_, t)| t.elapsed() > FLASH) {
+            view.flash = None;
+        }
+        let flash = view.flash.as_ref().map(|(id, t)| (id.clone(), t.elapsed()));
+        let my_reaction = |m: &ChatMessage| {
+            m.reactions
+                .iter()
+                .find(|r| r.actor_id == me)
+                .map(|r| r.emoji.clone())
+        };
 
         if msgs.is_empty() {
             let rect = ui.available_rect_before_wrap();
@@ -552,11 +1067,33 @@ impl App {
                     now,
                     error: m.otid.as_deref().and_then(|o| store.send_error(o)),
                     progress: m.otid.as_deref().and_then(|o| store.upload_progress(o)),
+                    me,
+                    query: &query,
+                    current_match: current_match.as_deref() == Some(m.id.as_str()),
+                    flash: flash
+                        .as_ref()
+                        .filter(|(id, _)| *id == m.id)
+                        .map(|(_, age)| 1.0 - age.as_secs_f32() / FLASH.as_secs_f32()),
+                    editing: view.editing.as_ref().is_some_and(|(id, _)| *id == m.id),
+                    my_reaction: my_reaction(m),
                 };
+                let top = ui.cursor().top();
                 if let Some(action) = row.show(ui, &p, media, voice) {
                     actions.push(action);
                 }
+                if view.scroll_to.as_deref() == Some(m.id.as_str()) {
+                    let rect = Rect::from_x_y_ranges(0.0..=width, top..=ui.cursor().top());
+                    ui.scroll_to_rect(rect, Some(Align::Center));
+                    view.scroll_to = None;
+                    view.flash = Some((m.id.clone(), Instant::now()));
+                }
                 ui.add_space(if last_in_group { 10.0 } else { 2.0 });
+            }
+            if let Some(last) = msgs.last() {
+                seen_line(ui, &p, last, store.receipts(key), thread.is_group);
+            }
+            if !typists.is_empty() {
+                typing_bubble(ui, &p, &typists, thread.is_group);
             }
             ui.add_space(4.0);
             if scroll_to_bottom || !revealed.is_empty() {
@@ -574,6 +1111,17 @@ impl App {
                 }
             }
         });
+
+        if !typists.is_empty() {
+            ui.ctx().request_repaint_after(Duration::from_millis(50));
+        } else if let Some(next) = typing_next {
+            ui.ctx().request_repaint_after(next);
+        }
+        if view.flash.is_some() {
+            ui.ctx().request_repaint_after(Duration::from_millis(30));
+        }
+        // A message to show that is not loaded (an old quote): say so.
+        let missing = view.scroll_to.take();
 
         let offset = output.state.clamped_offset().y;
         let max_offset = (output.content_size.y - output.inner_rect.height()).max(0.0);
@@ -626,6 +1174,12 @@ impl App {
             }
         }
 
+        if missing.is_some() {
+            self.notice = Some((
+                "That message isn't loaded. Scroll up to load older messages.".into(),
+                Instant::now(),
+            ));
+        }
         for action in actions {
             match action {
                 Action::LoadOlder => {
@@ -633,6 +1187,34 @@ impl App {
                     self.send(UiCommand::LoadOlder { thread: key });
                 }
                 Action::Retry(otid) => self.retry_send(key, &otid),
+                Action::React { id, emoji } => self.send(UiCommand::React {
+                    thread: key,
+                    message_id: id,
+                    emoji,
+                }),
+                Action::Reply(quote) => self.view(key).reply_to(quote),
+                Action::Edit(id) => {
+                    if let Some(m) = self.store.message(key, &id).cloned() {
+                        self.view(key).start_editing(&m);
+                    }
+                }
+                Action::AskUnsend(id) => self.view(key).confirm_unsend = Some(id),
+                Action::Copy(text) => {
+                    ui.ctx().copy_text(text);
+                    self.notice = Some(("Copied.".into(), Instant::now()));
+                }
+                Action::JumpTo(id) => {
+                    if self.store.message(key, &id).is_some() {
+                        self.view(key).scroll_to = Some(id);
+                        ui.ctx().request_repaint();
+                    } else {
+                        self.notice = Some((
+                            "That message isn't loaded. Scroll up to load older messages."
+                                .into(),
+                            Instant::now(),
+                        ));
+                    }
+                }
                 Action::View(a) => self.viewer = Some(a),
                 Action::Media {
                     url,
@@ -655,8 +1237,10 @@ impl App {
     }
 }
 
-fn header_ui(ui: &mut egui::Ui, thread: &ThreadSummary) {
+/// The chat's name and kind; returns true when the search button was clicked.
+fn header_ui(ui: &mut egui::Ui, thread: &ThreadSummary) -> bool {
     let p = theme::palette(ui.ctx());
+    let mut search = false;
     ui.horizontal(|ui| {
         let (rect, _) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::hover());
         widgets::avatar(ui.painter(), rect.center(), 20.0, &thread.name, thread.key);
@@ -687,8 +1271,30 @@ fn header_ui(ui: &mut egui::Ui, thread: &ThreadSummary) {
                 ui.label(RichText::new(subtitle).color(p.text_weak).small());
             });
         });
+        if !thread.encrypted {
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                let (rect, resp) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::click());
+                if resp.hovered() {
+                    ui.painter().circle_filled(rect.center(), 18.0, p.row_hover);
+                }
+                widgets::search_icon(ui.painter(), rect.center(), 16.0, p.accent);
+                let tip = if cfg!(target_os = "macos") {
+                    "Search in this chat (\u{2318}F)"
+                } else {
+                    "Search in this chat (Ctrl+F)"
+                };
+                search = resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(tip)
+                    .clicked();
+            });
+        }
     });
+    search
 }
+
+/// A painted icon: painter, centre, size, colour.
+type Icon = fn(&egui::Painter, egui::Pos2, f32, Color32);
 
 struct MessageRow<'a> {
     msg: &'a ChatMessage,
@@ -698,6 +1304,17 @@ struct MessageRow<'a> {
     now: i64,
     error: Option<&'a str>,
     progress: Option<f32>,
+    /// Our user id.
+    me: i64,
+    /// The chat search, folded (empty: no search).
+    query: &'a [char],
+    /// This is the selected search hit.
+    current_match: bool,
+    /// Outline strength (1 → 0) after jumping here.
+    flash: Option<f32>,
+    /// Being edited in the composer.
+    editing: bool,
+    my_reaction: Option<String>,
 }
 
 impl MessageRow<'_> {
@@ -780,6 +1397,210 @@ impl MessageRow<'_> {
         action
     }
 
+
+    /// The line above a message: who replied to whom, the group sender's name,
+    /// "Edited".
+    fn header_text(&self) -> Option<String> {
+        let m = self.msg;
+        let name_line = self.is_group && !m.outgoing && self.first_in_group;
+        let reply = m.reply_to.as_ref().map(|r| {
+            let me = self.me != 0;
+            let who = if m.outgoing {
+                "You".to_string()
+            } else {
+                m.sender_name.clone()
+            };
+            let target = if r.sender_id != 0 && r.sender_id == m.sender_id {
+                if m.outgoing { "yourself" } else { "themself" }.to_string()
+            } else if me && r.sender_id == self.me {
+                "you".to_string()
+            } else if r.sender_name.is_empty() {
+                "a message".to_string()
+            } else {
+                r.sender_name.clone()
+            };
+            format!("{who} replied to {target}")
+        });
+        let base = reply.or_else(|| name_line.then(|| m.sender_name.clone()));
+        match (base, m.edited) {
+            (Some(b), true) => Some(format!("{b} \u{b7} Edited")),
+            (Some(b), false) => Some(b),
+            (None, true) => Some("Edited".to_string()),
+            (None, false) => None,
+        }
+    }
+
+    /// "You unsent a message": an outlined, empty bubble.
+    fn show_unsent(&self, ui: &mut egui::Ui, p: &theme::Palette, max_w: f32) {
+        let m = self.msg;
+        let full_w = ui.available_width();
+        let label = if m.outgoing {
+            "You unsent a message".to_string()
+        } else if m.sender_name.is_empty() {
+            "A message was unsent".to_string()
+        } else {
+            format!("{} unsent a message", m.sender_name)
+        };
+        let g = widgets::one_line(
+            ui,
+            &label,
+            FontId::proportional(13.5),
+            p.text_weak,
+            max_w - BUBBLE_PAD.x * 2.0,
+        );
+        let size = g.size() + BUBBLE_PAD * 2.0;
+        let (row, _) = ui.allocate_exact_size(vec2(full_w, size.y), Sense::hover());
+        let x = if m.outgoing {
+            row.right() - SIDE_PAD - size.x
+        } else {
+            row.left() + SIDE_PAD + GUTTER
+        };
+        let bubble = Rect::from_min_size(pos2(x, row.top()), size);
+        if ui.is_rect_visible(row) {
+            ui.painter().rect_stroke(
+                bubble,
+                CornerRadius::same(18),
+                Stroke::new(1.0, p.separator),
+                egui::StrokeKind::Inside,
+            );
+            ui.painter().galley(bubble.min + BUBBLE_PAD, g, p.text_weak);
+            if !m.outgoing && self.last_in_group {
+                widgets::avatar(
+                    ui.painter(),
+                    pos2(row.left() + SIDE_PAD + 14.0, bubble.bottom() - 14.0),
+                    14.0,
+                    &m.sender_name,
+                    m.sender_id,
+                );
+            }
+        }
+    }
+
+    /// Items of the message menu (right click, or the "more" button).
+    fn menu_items(&self, ui: &mut egui::Ui, with_reactions: bool) -> Option<Action> {
+        let m = self.msg;
+        let mut action = None;
+        if with_reactions {
+            if let Some(emoji) = reactions::picker(ui, self.my_reaction.as_deref()) {
+                action = Some(Action::React {
+                    id: m.id.clone(),
+                    emoji,
+                });
+                ui.close();
+            }
+            ui.separator();
+        }
+        if ui.button("Reply").clicked() {
+            action = Some(Action::Reply(quote_of(m)));
+            ui.close();
+        }
+        if !m.text.is_empty() && ui.button("Copy text").clicked() {
+            action = Some(Action::Copy(m.text.clone()));
+            ui.close();
+        }
+        if m.outgoing {
+            if !m.text.is_empty() {
+                let edit = ui
+                    .add_enabled(can_edit(m, self.now), egui::Button::new("Edit"))
+                    .on_disabled_hover_text("Messages can be edited for 15 minutes after sending.");
+                if edit.clicked() {
+                    action = Some(Action::Edit(m.id.clone()));
+                    ui.close();
+                }
+            }
+            let unsend = egui::Button::new(
+                RichText::new("Unsend").color(theme::palette(ui.ctx()).error),
+            );
+            if ui.add(unsend).clicked() {
+                action = Some(Action::AskUnsend(m.id.clone()));
+                ui.close();
+            }
+        }
+        action
+    }
+
+    /// React / reply / more, next to the message, while it is hovered (or one of its
+    /// menus is open). Returns the right edge of the buttons, away from the message.
+    fn action_buttons(
+        &self,
+        ui: &mut egui::Ui,
+        p: &theme::Palette,
+        content: Rect,
+        hovered: bool,
+        action: &mut Option<Action>,
+    ) -> Option<f32> {
+        let m = self.msg;
+        let ids = [
+            Id::unique(("react", &m.id)),
+            Id::unique(("reply", &m.id)),
+            Id::unique(("more", &m.id)),
+        ];
+        let open = |i: usize| {
+            egui::Popup::is_id_open(ui.ctx(), ids[i].with("popup"))
+        };
+        if !hovered && !open(0) && !open(2) {
+            return None;
+        }
+        let step = ACTION_SIZE + ACTION_GAP;
+        let cy = content.center().y.min(content.top() + 40.0);
+        let mut outer = 0.0;
+        for (i, id) in ids.iter().enumerate() {
+            let cx = if m.outgoing {
+                content.left() - 8.0 - ACTION_SIZE / 2.0 - i as f32 * step
+            } else {
+                content.right() + 8.0 + ACTION_SIZE / 2.0 + i as f32 * step
+            };
+            outer = if m.outgoing {
+                cx - ACTION_SIZE / 2.0
+            } else {
+                cx + ACTION_SIZE / 2.0
+            };
+            let rect = Rect::from_center_size(pos2(cx, cy), vec2(ACTION_SIZE, ACTION_SIZE));
+            let resp = ui.interact(rect, *id, Sense::click());
+            if resp.hovered() || open(i) {
+                ui.painter().circle_filled(rect.center(), ACTION_SIZE / 2.0, p.row_hover);
+            }
+            let color = if resp.hovered() { p.text } else { p.text_weak };
+            let (tip, icon): (&str, Icon) = match i {
+                0 => ("React", widgets::smiley_icon),
+                1 => ("Reply", widgets::reply_icon),
+                _ => ("More", widgets::dots_icon),
+            };
+            icon(ui.painter(), rect.center(), 15.0, color);
+            let resp = resp
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(tip);
+            match i {
+                0 => {
+                    let current = self.my_reaction.as_deref();
+                    egui::Popup::menu(&resp).show(|ui| {
+                        if let Some(emoji) = reactions::picker(ui, current) {
+                            *action = Some(Action::React {
+                                id: m.id.clone(),
+                                emoji,
+                            });
+                            ui.close();
+                        }
+                    });
+                }
+                1 => {
+                    if resp.clicked() {
+                        *action = Some(Action::Reply(quote_of(m)));
+                    }
+                }
+                _ => {
+                    egui::Popup::menu(&resp).show(|ui| {
+                        ui.set_min_width(140.0);
+                        if let Some(a) = self.menu_items(ui, false) {
+                            *action = Some(a);
+                        }
+                    });
+                }
+            }
+        }
+        Some(outer)
+    }
+
     fn show(
         &self,
         ui: &mut egui::Ui,
@@ -793,21 +1614,83 @@ impl MessageRow<'_> {
         let max_bubble_w = ((full_w - GUTTER - SIDE_PAD * 2.0) * 0.72).clamp(140.0, 560.0);
         let inner_max = max_bubble_w - BUBBLE_PAD.x * 2.0;
 
-        // Sender name above the first incoming message of a group chat run.
-        if self.is_group && !m.outgoing && self.first_in_group {
+        if m.unsent {
+            self.show_unsent(ui, p, max_bubble_w);
+            return None;
+        }
+
+        // "Ann replied to you · Edited", or the sender's name in a group.
+        if let Some(header) = self.header_text() {
             let g = widgets::one_line(
                 ui,
-                &m.sender_name,
+                &header,
                 FontId::proportional(12.0),
                 p.text_weak,
                 max_bubble_w,
             );
             let (r, _) = ui.allocate_exact_size(vec2(full_w, g.size().y + 3.0), Sense::hover());
-            ui.painter().galley(
-                pos2(r.left() + SIDE_PAD + GUTTER + 12.0, r.top()),
-                g,
+            let x = if m.outgoing {
+                r.right() - SIDE_PAD - 4.0 - g.size().x
+            } else {
+                r.left() + SIDE_PAD + GUTTER + 4.0
+            };
+            if m.reply_to.is_some() {
+                let icon = if m.outgoing {
+                    x - 10.0
+                } else {
+                    x + 1.0
+                };
+                widgets::reply_icon(
+                    ui.painter(),
+                    pos2(icon, r.top() + g.size().y / 2.0),
+                    10.0,
+                    p.text_weak,
+                );
+            }
+            let x = if m.reply_to.is_some() && !m.outgoing {
+                x + 14.0
+            } else {
+                x
+            };
+            ui.painter().galley(pos2(x, r.top()), g, p.text_weak);
+        }
+
+        // The quoted message, above the bubble, clickable.
+        if let Some(quote) = &m.reply_to {
+            const OVERLAP: f32 = 8.0;
+            let g = widgets::wrapped_rows(
+                ui,
+                &quote.text,
+                FontId::proportional(13.5),
                 p.text_weak,
+                inner_max,
+                2,
             );
+            let size = g.size() + vec2(BUBBLE_PAD.x * 2.0, BUBBLE_PAD.y * 2.0 + OVERLAP);
+            let (r, _) = ui.allocate_exact_size(vec2(full_w, size.y - OVERLAP), Sense::hover());
+            let x = if m.outgoing {
+                r.right() - SIDE_PAD - size.x
+            } else {
+                r.left() + SIDE_PAD + GUTTER
+            };
+            let rect = Rect::from_min_size(pos2(x, r.top()), size);
+            let click_rect = Rect::from_min_max(rect.min, pos2(rect.right(), r.bottom()));
+            let resp = ui.interact(click_rect, Id::unique(("quote", &m.id)), Sense::click());
+            let fill = if resp.hovered() {
+                p.field_bg.gamma_multiply(0.8)
+            } else {
+                p.field_bg
+            };
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(16), fill);
+            ui.painter().galley(rect.min + BUBBLE_PAD, g, p.text_weak);
+            if resp
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Show the original message")
+                .clicked()
+            {
+                action = Some(Action::JumpTo(quote.message_id.clone()));
+            }
         }
 
         let (fill, text_color, chip_fill) = if m.outgoing {
@@ -822,14 +1705,27 @@ impl MessageRow<'_> {
         };
 
         // Lay out the content.
+        let hits = text::find_folded(&m.text, self.query);
         let text_galley: Option<Arc<Galley>> = (!m.text.is_empty()).then(|| {
-            widgets::wrapped(
-                ui,
-                &m.text,
-                FontId::proportional(14.5),
-                text_color,
-                inner_max,
-            )
+            if hits.is_empty() {
+                widgets::wrapped(
+                    ui,
+                    &m.text,
+                    FontId::proportional(14.5),
+                    text_color,
+                    inner_max,
+                )
+            } else {
+                widgets::wrapped_highlighted(
+                    ui,
+                    &m.text,
+                    FontId::proportional(14.5),
+                    text_color,
+                    inner_max,
+                    &hits,
+                    self.current_match,
+                )
+            }
         });
         let chips: Vec<Chip> = m
             .attachments
@@ -906,8 +1802,12 @@ impl MessageRow<'_> {
             }
             total_h += t.y;
         }
+        // Reactions hang below the content, half outside it.
+        let groups = reactions::groups(&m.reactions);
+        let pill = (!groups.is_empty()).then(|| reactions::pill_size(ui, &groups));
+        let pill_drop = if pill.is_some() { 14.0 } else { 0.0 };
 
-        let (row, _) = ui.allocate_exact_size(vec2(full_w, total_h), Sense::hover());
+        let (row, _) = ui.allocate_exact_size(vec2(full_w, total_h + pill_drop), Sense::hover());
         let left_of = |w: f32| {
             if m.outgoing {
                 row.right() - SIDE_PAD - w
@@ -935,7 +1835,11 @@ impl MessageRow<'_> {
         if ui.is_rect_visible(row) {
             let big = 18;
             let small = 5;
-            let joined_above = if self.first_in_group { big } else { small };
+            let joined_above = if self.first_in_group || m.reply_to.is_some() {
+                big
+            } else {
+                small
+            };
             let joined_below = if self.last_in_group { big } else { small };
             let corners = if m.outgoing {
                 CornerRadius {
@@ -952,6 +1856,16 @@ impl MessageRow<'_> {
                     sw: joined_below,
                 }
             };
+            // Right click anywhere on the message: its menu (tiles keep their own).
+            let can_act = actionable(m);
+            if can_act {
+                let resp = ui.interact(content_rect, Id::unique(("content", &m.id)), Sense::click());
+                resp.context_menu(|ui| {
+                    if let Some(a) = self.menu_items(ui, true) {
+                        action = Some(a);
+                    }
+                });
+            }
             if has_bubble {
                 ui.painter().rect_filled(bubble, corners, fill);
             }
@@ -982,7 +1896,14 @@ impl MessageRow<'_> {
             let mut y = bubble.top() + BUBBLE_PAD.y;
             if let Some(g) = &text_galley {
                 let r = Rect::from_min_size(pos2(bubble.left() + BUBBLE_PAD.x, y), g.size());
-                ui.put(r, egui::Label::new(g.clone()).selectable(true));
+                let label = ui.put(r, egui::Label::new(g.clone()).selectable(true));
+                if can_act {
+                    label.context_menu(|ui| {
+                        if let Some(a) = self.menu_items(ui, true) {
+                            action = Some(a);
+                        }
+                    });
+                }
                 y += g.size().y;
             }
             for (i, (chip, g)) in chips.iter().zip(&chip_galleys).enumerate() {
@@ -1027,22 +1948,56 @@ impl MessageRow<'_> {
                 }
             }
 
-            // Time next to the hovered message.
-            if ui.rect_contains_pointer(row) {
+            // Outline: the selected search hit, a message we jumped to, or the one
+            // being edited.
+            let outline = if self.editing || self.current_match {
+                Some(1.0)
+            } else {
+                self.flash
+            };
+            if let Some(strength) = outline.filter(|s| *s > 0.0) {
+                ui.painter().rect_stroke(
+                    content_rect.expand(2.0),
+                    CornerRadius::same(big + 2),
+                    Stroke::new(2.0, p.accent.gamma_multiply(strength)),
+                    egui::StrokeKind::Outside,
+                );
+            }
+
+            // Reactions pill, over the bottom edge of the content.
+            if let Some(size) = pill {
+                let x = if m.outgoing {
+                    content_rect.left() + 6.0
+                } else {
+                    content_rect.right() - size.x - 6.0
+                };
+                let x = x.max(row.left() + SIDE_PAD + GUTTER - 4.0);
+                let rect = Rect::from_min_size(pos2(x, content_rect.bottom() - 6.0), size);
+                let mine = self.my_reaction.is_some();
+                reactions::pill(ui, rect, Id::unique(("pill", &m.id)), &groups, mine);
+            }
+
+            // React / reply / more, and the time, next to the hovered message.
+            let hovered = ui.rect_contains_pointer(row);
+            let edge = if can_act {
+                self.action_buttons(ui, p, content_rect, hovered, &mut action)
+            } else {
+                None
+            };
+            if hovered {
                 let label = text::separator_label(self.now, m.timestamp_ms);
                 let g =
                     widgets::one_line(ui, &label, FontId::proportional(11.5), p.text_weak, 200.0);
-                let x = if m.outgoing {
-                    content_rect.left() - 10.0 - g.size().x
-                } else {
-                    content_rect.right() + 10.0
+                let x = match (m.outgoing, edge) {
+                    (true, Some(e)) => e - 8.0 - g.size().x,
+                    (true, None) => content_rect.left() - 10.0 - g.size().x,
+                    (false, Some(e)) => e + 8.0,
+                    (false, None) => content_rect.right() + 10.0,
                 };
+                let cy = content_rect.center().y.min(content_rect.top() + 40.0);
                 if x > row.left() && x + g.size().x < row.right() {
-                    ui.painter().galley(
-                        pos2(x, content_rect.center().y - g.size().y / 2.0),
-                        g,
-                        p.text_weak,
-                    );
+                    ui.painter()
+                        .galley(pos2(x, cy - g.size().y / 2.0), g, p.text_weak);
                 }
             }
 
@@ -1097,5 +2052,169 @@ impl MessageRow<'_> {
             }
         }
         action
+    }
+}
+
+/// "Seen" / "Seen by Ann, Bob" / "Sent" under our message when it is the last one.
+fn seen_line(
+    ui: &mut egui::Ui,
+    p: &theme::Palette,
+    last: &ChatMessage,
+    receipts: &[ReadReceipt],
+    is_group: bool,
+) {
+    if !last.outgoing || last.pending || last.failed || last.unsent {
+        return;
+    }
+    let seers: Vec<&ReadReceipt> = receipts
+        .iter()
+        .filter(|r| r.watermark_ms >= last.timestamp_ms)
+        .collect();
+    let first_name = |r: &ReadReceipt| {
+        r.name
+            .split_whitespace()
+            .last()
+            .unwrap_or("Someone")
+            .to_string()
+    };
+    let label = match seers.len() {
+        0 => "Sent".to_string(),
+        _ if !is_group => "Seen".to_string(),
+        n if n == receipts.len() && n > 3 => "Seen by everyone".to_string(),
+        1..=3 => {
+            let names: Vec<String> = seers.iter().map(|r| first_name(r)).collect();
+            format!("Seen by {}", join_names(&names))
+        }
+        n => {
+            let names: Vec<String> = seers.iter().take(2).map(|r| first_name(r)).collect();
+            format!("Seen by {}, {} and {} others", names[0], names[1], n - 2)
+        }
+    };
+    let width = ui.available_width();
+    let g = widgets::one_line(ui, &label, FontId::proportional(11.5), p.text_weak, width / 2.0);
+    let avatars = seers.len().min(4);
+    let (r, resp) = ui.allocate_exact_size(vec2(width, 16.0), Sense::hover());
+    let mut x = r.right() - SIDE_PAD;
+    for s in seers.iter().take(avatars) {
+        widgets::avatar(ui.painter(), pos2(x - 7.0, r.center().y), 7.0, &s.name, s.user_id);
+        x -= 16.0;
+    }
+    let text_x = x - if avatars > 0 { 4.0 } else { 0.0 } - g.size().x;
+    ui.painter()
+        .galley(pos2(text_x, r.center().y - g.size().y / 2.0), g, p.text_weak);
+    if !seers.is_empty() && is_group {
+        let all: Vec<String> = seers.iter().map(|r| r.name.clone()).collect();
+        resp.on_hover_text(format!("Seen by {}", all.join(", ")));
+    }
+    ui.add_space(4.0);
+}
+
+/// "Ann", "Ann and Bob", "Ann, Bob and Chi".
+fn join_names(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// Three bouncing dots in an incoming bubble while someone types.
+fn typing_bubble(ui: &mut egui::Ui, p: &theme::Palette, typists: &[Typist], is_group: bool) {
+    let width = ui.available_width();
+    ui.add_space(4.0);
+    if is_group {
+        let names: Vec<String> = typists
+            .iter()
+            .map(|t| {
+                t.name
+                    .split_whitespace()
+                    .last()
+                    .unwrap_or("Someone")
+                    .to_string()
+            })
+            .collect();
+        let label = match names.len() {
+            1 => format!("{} is typing", names[0]),
+            2 | 3 => format!("{} are typing", join_names(&names)),
+            n => format!("{n} people are typing"),
+        };
+        let g = widgets::one_line(ui, &label, FontId::proportional(12.0), p.text_weak, width);
+        let (r, _) = ui.allocate_exact_size(vec2(width, g.size().y + 3.0), Sense::hover());
+        ui.painter().galley(
+            pos2(r.left() + SIDE_PAD + GUTTER + 4.0, r.top()),
+            g,
+            p.text_weak,
+        );
+    }
+    let (row, _) = ui.allocate_exact_size(vec2(width, 34.0), Sense::hover());
+    let bubble = Rect::from_min_size(
+        pos2(row.left() + SIDE_PAD + GUTTER, row.top()),
+        vec2(60.0, 34.0),
+    );
+    ui.painter()
+        .rect_filled(bubble, CornerRadius::same(17), p.bubble_in);
+    let t = ui.input(|i| i.time) as f32;
+    for i in 0..3 {
+        let phase = t * std::f32::consts::TAU * 1.1 - i as f32 * 0.7;
+        let up = phase.sin().max(0.0);
+        let c = pos2(
+            bubble.left() + 18.0 + i as f32 * 12.0,
+            bubble.center().y - up * 3.0,
+        );
+        ui.painter()
+            .circle_filled(c, 3.5, p.text_weak.gamma_multiply(0.45 + 0.55 * up));
+    }
+    if let Some(first) = typists.first() {
+        widgets::avatar(
+            ui.painter(),
+            pos2(row.left() + SIDE_PAD + 14.0, bubble.center().y),
+            14.0,
+            &first.name,
+            first.user_id,
+        );
+    }
+    ui.add_space(6.0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pasted_text_counts_as_files_only_when_every_line_is_one() {
+        let dir = std::env::temp_dir().join(format!("mn-paste-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let photo = dir.join("a b.png");
+        std::fs::write(&photo, b"x").unwrap();
+        let uri = url::Url::from_file_path(&photo).unwrap().to_string();
+        assert_eq!(pasted_files(&uri), Some(vec![photo.clone()]));
+        let plain = photo.to_string_lossy().to_string();
+        assert_eq!(pasted_files(&plain), Some(vec![photo.clone()]));
+        assert_eq!(pasted_files(&format!("{uri}\nhello")), None);
+        assert_eq!(pasted_files("hello there"), None);
+        // A path that is not a photo/video stays text.
+        let txt = dir.join("notes.txt");
+        std::fs::write(&txt, b"x").unwrap();
+        assert_eq!(pasted_files(&txt.to_string_lossy()), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edit_window_and_names() {
+        let now = 100 * 60_000;
+        let m = ChatMessage {
+            outgoing: true,
+            text: "hi".into(),
+            timestamp_ms: now - 60_000,
+            ..Default::default()
+        };
+        assert!(can_edit(&m, now));
+        assert!(!can_edit(&m, now + EDIT_WINDOW_MS));
+        assert!(!can_edit(&ChatMessage { outgoing: false, ..m.clone() }, now));
+        assert!(!can_edit(&ChatMessage { unsent: true, ..m.clone() }, now));
+        let names = |v: &[&str]| join_names(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(names(&["Ann"]), "Ann");
+        assert_eq!(names(&["Ann", "Bob"]), "Ann and Bob");
+        assert_eq!(names(&["Ann", "Bob", "Chi"]), "Ann, Bob and Chi");
     }
 }

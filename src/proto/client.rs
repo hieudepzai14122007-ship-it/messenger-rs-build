@@ -17,9 +17,10 @@ use tokio::sync::{mpsc, oneshot};
 use super::dgw::{PersistentStream, Socket, StreamInit};
 use super::lightspeed::parse_publish_payload;
 use super::socket::{
-    Counters, CreateThreadTask, FetchMessagesTask, FetchThreadsTask, LS_TYPE_TASKS,
-    PublishResponse, SendMessageTask, TOP_OF_INBOX_TS, Task, TaskBatch, ThreadMarkReadTask,
-    encode_ls_request, now_ms,
+    Counters, CreateThreadTask, DeleteMessageTask, EditMessageTask, FetchMessagesTask,
+    FetchThreadsTask, LS_TYPE_STATELESS, LS_TYPE_TASKS, PublishResponse, SendMessageTask,
+    SendReactionTask, TOP_OF_INBOX_TS, Task, TaskBatch, ThreadMarkReadTask, UpdatePresenceTask,
+    encode_ls_request, now_ms, stateless_task,
 };
 use super::sync::{
     KeyStore, MINIMAL_FB_SYNC, SYNC_STATUS_RESYNC, SyncBlock, SyncState, ThreadRange,
@@ -113,6 +114,22 @@ pub fn parent_thread_keys(page: &LsTable) -> Vec<i64> {
         .iter()
         .map(|r| r.parent_thread_key)
         .collect()
+}
+
+/// A task that answers with no row of its own: fail only on an explicit error.
+fn task_outcome(resp: &LsTable) -> Result<()> {
+    if let Some(f) = resp.ls_handle_failed_task.first() {
+        bail!("not done: {}", f.message);
+    }
+    if let Some(e) = resp.ls_issue_new_error.first() {
+        let why = if e.error_message.is_empty() {
+            &e.error_title
+        } else {
+            &e.error_message
+        };
+        bail!("refused by Messenger: {why}");
+    }
+    Ok(())
 }
 
 /// Outcome of a send: the server's message id, or why it failed.
@@ -472,23 +489,100 @@ impl Client {
         Ok(table)
     }
 
-    /// Send a text message; returns the server message id.
-    pub async fn send_text(&self, thread: ThreadKey, otid: &str, text: &str) -> Result<String> {
+    /// Send a text message, maybe as a reply; returns the server message id.
+    pub async fn send_text(
+        &self,
+        thread: ThreadKey,
+        otid: &str,
+        text: &str,
+        reply_to: Option<&str>,
+    ) -> Result<String> {
         let otid_num: i64 = otid.parse().context("bad otid")?;
-        self.send_message(SendMessageTask::text(thread, otid_num, text), otid)
-            .await
+        let task = SendMessageTask::text(thread, otid_num, text).replying_to(reply_to);
+        self.send_message(task, otid).await
     }
 
-    /// Send uploaded media (ids from `HttpClient::upload_media`); returns the message id.
+    /// Send uploaded media (ids from `HttpClient::upload_media`), maybe as a reply;
+    /// returns the message id.
     pub async fn send_media(
         &self,
         thread: ThreadKey,
         otid: &str,
         fbids: Vec<i64>,
+        reply_to: Option<&str>,
     ) -> Result<String> {
         let otid_num: i64 = otid.parse().context("bad otid")?;
-        self.send_message(SendMessageTask::media(thread, otid_num, fbids), otid)
+        let task = SendMessageTask::media(thread, otid_num, fbids).replying_to(reply_to);
+        self.send_message(task, otid).await
+    }
+
+    /// React to a message as `me`; an empty `emoji` removes our reaction.
+    pub async fn react(
+        &self,
+        thread: ThreadKey,
+        message_id: &str,
+        me: i64,
+        emoji: &str,
+    ) -> Result<()> {
+        let resp = self
+            .execute(&[&SendReactionTask::new(thread, message_id, me, emoji)])
+            .await?;
+        task_outcome(&resp)
+    }
+
+    /// Unsend one of our messages for everyone.
+    pub async fn unsend(&self, message_id: &str) -> Result<()> {
+        let resp = self
+            .execute(&[&DeleteMessageTask {
+                message_id: message_id.to_string(),
+            }])
+            .await?;
+        task_outcome(&resp)
+    }
+
+    /// Change the text of one of our messages. The answer carries the edit as the
+    /// server stored it (also applied from the forwarded table). Messenger sometimes
+    /// answers with the old text and sends the real result a moment later (see MX
+    /// `HandleMatrixEdit`), so only an explicit error counts as a failure here.
+    pub async fn edit(&self, message_id: &str, text: &str) -> Result<()> {
+        let resp = self
+            .execute(&[&EditMessageTask {
+                message_id: message_id.to_string(),
+                text: text.to_string(),
+            }])
+            .await?;
+        task_outcome(&resp)
+    }
+
+    /// Tell the chat we are typing (or stopped). Stateless: no answer to wait for.
+    pub async fn set_typing(
+        &self,
+        thread: ThreadKey,
+        thread_type: i64,
+        is_group: bool,
+        typing: bool,
+    ) -> Result<()> {
+        let task = UpdatePresenceTask {
+            thread_key: thread,
+            is_group_thread: i64::from(is_group),
+            is_typing: i64::from(typing),
+            attribution: 0,
+            sync_group: 1,
+            thread_type,
+        };
+        let payload = stateless_task(&task, self.inner.cfg.version_id);
+        let (req, _) = encode_ls_request(
+            &self.inner.counters,
+            &self.inner.cfg.app_id,
+            &payload,
+            LS_TYPE_STATELESS,
+        );
+        self.inner
+            .socket
+            .one_off(req, true)
             .await
+            .map_err(|e| anyhow!(e))?;
+        Ok(())
     }
 
     /// MX ToMeta: the message task plus a read receipt for the thread.
@@ -975,7 +1069,7 @@ mod tests {
         }
 
         // Send: the server confirms with the message id.
-        let mid = timeout(WAIT, client.send_text(THREAD, "7000000000000000001", "hi"))
+        let mid = timeout(WAIT, client.send_text(THREAD, "7000000000000000001", "hi", None))
             .await
             .expect("send timed out")
             .expect("send failed");
@@ -988,7 +1082,7 @@ mod tests {
         // Media: the uploaded ids go in attachment_fbids with send_type 3.
         let mid = timeout(
             WAIT,
-            client.send_media(THREAD, "7000000000000000002", vec![9007199254740993]),
+            client.send_media(THREAD, "7000000000000000002", vec![9007199254740993], None),
         )
         .await
         .expect("media send timed out")

@@ -4,7 +4,8 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::model::{
-    AttachmentKind, AttachmentSummary, ChatMessage, ThreadKey, ThreadSummary, UiEvent,
+    AttachmentKind, AttachmentSummary, ChatMessage, ReadReceipt, ReplyTo, ThreadKey,
+    ThreadSummary, UiEvent,
 };
 use crate::proto::table::LsTable;
 
@@ -58,9 +59,11 @@ struct ThreadRow {
     /// Name given by the server (empty for 1:1 chats).
     own_name: String,
     read_watermark_ms: i64,
+    /// Messenger thread type (needed by the typing indicator).
+    thread_type: i64,
 }
 
-/// The message columns the UI needs, from either kind of message row.
+/// The message columns the UI needs, from any kind of message row.
 struct MessageRow<'a> {
     thread_key: i64,
     message_id: &'a str,
@@ -69,6 +72,12 @@ struct MessageRow<'a> {
     text: &'a str,
     timestamp_ms: i64,
     is_unsent: bool,
+    edit_count: i64,
+    reply_source_id: &'a str,
+    reply_message_text: &'a str,
+    reply_snippet: &'a str,
+    reply_to_user_id: i64,
+    reply_attachment_type: i64,
 }
 
 macro_rules! message_row_from {
@@ -82,6 +91,12 @@ macro_rules! message_row_from {
                 text: &m.text,
                 timestamp_ms: m.timestamp_ms,
                 is_unsent: m.is_unsent,
+                edit_count: m.edit_count,
+                reply_source_id: &m.reply_source_id,
+                reply_message_text: &m.reply_message_text,
+                reply_snippet: &m.reply_snippet,
+                reply_to_user_id: m.reply_to_user_id,
+                reply_attachment_type: i64::from(m.reply_attachment_type),
             }
         }
     };
@@ -90,6 +105,15 @@ macro_rules! message_row_from {
 impl<'a> MessageRow<'a> {
     message_row_from!(from_upsert, crate::proto::table::LsUpsertMessage);
     message_row_from!(from_insert, crate::proto::table::LsInsertMessage);
+    message_row_from!(
+        from_delete_then_insert,
+        crate::proto::table::LsDeleteThenInsertMessage
+    );
+}
+
+/// What a quoted message without text shows.
+fn reply_kind_label(attachment_type: i64) -> Option<&'static str> {
+    (attachment_type > 0).then(|| kind_label(attachment_kind(attachment_type)))
 }
 
 #[derive(Default)]
@@ -101,6 +125,8 @@ pub struct Mapper {
     /// Threads waiting for an older-history page, with messages received since.
     older_pending: HashMap<ThreadKey, usize>,
     has_more_before: HashMap<ThreadKey, bool>,
+    /// Read positions of the other people in each chat: contact id -> watermark.
+    receipts: HashMap<ThreadKey, HashMap<i64, i64>>,
 }
 
 /// A pixel size from the server (0 when missing or nonsense).
@@ -120,6 +146,19 @@ impl Mapper {
         }
     }
 
+    pub fn me(&self) -> i64 {
+        self.me
+    }
+
+    /// Put back a message as it was before an optimistic change.
+    pub fn restore(&mut self, msg: ChatMessage) -> ChatMessage {
+        self.messages
+            .entry(msg.thread)
+            .or_default()
+            .insert(msg.id.clone(), msg.clone());
+        msg
+    }
+
     pub fn contact_name(&self, id: i64) -> Option<&str> {
         self.contacts
             .get(&id)
@@ -129,6 +168,71 @@ impl Mapper {
 
     pub fn thread(&self, key: ThreadKey) -> Option<&ThreadSummary> {
         self.threads.get(&key).map(|t| &t.summary)
+    }
+
+    /// Messenger's thread type and whether it is a group (for the typing indicator).
+    pub fn thread_kind(&self, key: ThreadKey) -> Option<(i64, bool)> {
+        self.threads
+            .get(&key)
+            .map(|t| (t.thread_type, t.summary.is_group))
+    }
+
+    pub fn message(&self, thread: ThreadKey, id: &str) -> Option<&ChatMessage> {
+        self.messages.get(&thread)?.get(id)
+    }
+
+    /// Name shown for a person: "You" for us.
+    fn person_name(&self, id: i64) -> String {
+        if id == self.me {
+            "You".to_string()
+        } else {
+            self.contact_name(id).unwrap_or_default().to_string()
+        }
+    }
+
+    /// The quote shown above a reply to `id`, from the message we have.
+    pub fn reply_preview(&self, thread: ThreadKey, id: &str) -> Option<ReplyTo> {
+        let m = self.message(thread, id)?;
+        Some(ReplyTo {
+            message_id: id.to_string(),
+            sender_id: m.sender_id,
+            sender_name: self.person_name(m.sender_id),
+            text: quote_text(m),
+        })
+    }
+
+    /// Change a message we have and return (before, after), for an optimistic update.
+    pub fn update_message(
+        &mut self,
+        thread: ThreadKey,
+        id: &str,
+        f: impl FnOnce(&mut ChatMessage),
+    ) -> Option<(ChatMessage, ChatMessage)> {
+        let m = self.messages.get_mut(&thread)?.get_mut(id)?;
+        let before = m.clone();
+        f(m);
+        Some((before, m.clone()))
+    }
+
+    /// Our own reaction to a message, if any.
+    pub fn my_reaction(&self, thread: ThreadKey, id: &str) -> Option<String> {
+        self.message(thread, id)?
+            .reactions
+            .iter()
+            .find(|r| r.actor_id == self.me)
+            .map(|r| r.emoji.clone())
+    }
+
+    /// Set (or with an empty emoji, remove) our reaction; returns the updated message.
+    pub fn set_my_reaction(
+        &mut self,
+        thread: ThreadKey,
+        id: &str,
+        emoji: &str,
+    ) -> Option<ChatMessage> {
+        let (me, name) = (self.me, self.person_name(self.me));
+        self.update_message(thread, id, |m| set_reaction(m, me, name, emoji))
+            .map(|(_, after)| after)
     }
 
     /// Oldest known message of a thread: (timestamp, id), the reference for paging back.
@@ -200,6 +304,7 @@ impl Mapper {
                 summary,
                 own_name: t.own_name.to_string(),
                 read_watermark_ms: t.read_watermark_ms,
+                thread_type: t.thread_type,
             },
         );
     }
@@ -295,58 +400,108 @@ impl Mapper {
                 changed_threads.insert(r.thread_key);
             }
         }
+        let mut changed_receipts: HashSet<ThreadKey> = HashSet::new();
         for r in &t.ls_update_read_receipt {
-            // Our own read receipt from another device.
-            if r.contact_id == self.me
-                && let Some(row) = self.threads.get_mut(&r.thread_key)
-            {
+            if r.contact_id != self.me {
+                let seen = self.receipts.entry(r.thread_key).or_default();
+                let w = seen.entry(r.contact_id).or_default();
+                if r.read_watermark_timestamp_ms > *w {
+                    *w = r.read_watermark_timestamp_ms;
+                    changed_receipts.insert(r.thread_key);
+                }
+            } else if let Some(row) = self.threads.get_mut(&r.thread_key) {
+                // Our own read receipt from another device.
                 row.read_watermark_ms = row.read_watermark_ms.max(r.read_watermark_timestamp_ms);
                 row.summary.unread = row.summary.last_activity_ms > row.read_watermark_ms;
                 changed_threads.insert(r.thread_key);
             }
         }
+        for p in &t.ls_add_participant_id_to_group_thread {
+            if p.contact_id == self.me {
+                continue;
+            }
+            let seen = self.receipts.entry(p.thread_key).or_default();
+            let before = seen.get(&p.contact_id).copied();
+            let after = before.unwrap_or(0).max(p.read_watermark_timestamp_ms);
+            if before != Some(after) {
+                seen.insert(p.contact_id, after);
+                changed_receipts.insert(p.thread_key);
+            }
+        }
+        for p in &t.ls_remove_participant_from_thread {
+            if let Some(seen) = self.receipts.get_mut(&p.thread_key)
+                && seen.remove(&p.participant_id).is_some()
+            {
+                changed_receipts.insert(p.thread_key);
+            }
+        }
 
         // 3. Messages (upsertMessage and insertMessage rows have the same columns).
+        // (deleteThenInsertMessage is how an unsend arrives.)
         let rows = t
             .ls_upsert_message
             .iter()
             .map(MessageRow::from_upsert)
             .chain(t.ls_insert_message.iter().map(MessageRow::from_insert))
+            .chain(
+                t.ls_delete_then_insert_message
+                    .iter()
+                    .map(MessageRow::from_delete_then_insert),
+            )
             .collect::<Vec<_>>();
         for m in &rows {
             let outgoing = m.sender_id == self.me;
-            let text = if m.is_unsent {
-                "(message unsent)".to_string()
-            } else {
-                m.text.to_string()
-            };
+            let reply_to = (!m.reply_source_id.is_empty()).then(|| {
+                let cached = self.reply_preview(m.thread_key, m.reply_source_id);
+                let text = [m.reply_message_text, m.reply_snippet]
+                    .into_iter()
+                    .find(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| cached.as_ref().map(|c| c.text.clone()))
+                    .or_else(|| reply_kind_label(m.reply_attachment_type).map(Into::into))
+                    .unwrap_or_else(|| "Message".to_string());
+                let sender_id = match m.reply_to_user_id {
+                    0 => cached.as_ref().map_or(0, |c| c.sender_id),
+                    id => id,
+                };
+                ReplyTo {
+                    message_id: m.reply_source_id.to_string(),
+                    sender_id,
+                    sender_name: if sender_id == 0 {
+                        String::new()
+                    } else {
+                        self.person_name(sender_id)
+                    },
+                    text,
+                }
+            });
             let msg = ChatMessage {
                 id: m.message_id.to_string(),
                 otid: non_empty(m.offline_threading_id),
                 thread: m.thread_key,
                 sender_id: m.sender_id,
-                sender_name: if outgoing {
-                    "You".to_string()
+                sender_name: self.person_name(m.sender_id),
+                text: if m.is_unsent {
+                    String::new()
                 } else {
-                    self.contact_name(m.sender_id)
-                        .unwrap_or_default()
-                        .to_string()
+                    m.text.to_string()
                 },
-                text,
                 timestamp_ms: m.timestamp_ms,
                 outgoing,
-                pending: false,
-                failed: false,
-                attachments: Vec::new(),
+                reply_to: reply_to.filter(|_| !m.is_unsent),
+                edited: m.edit_count > 0 && !m.is_unsent,
+                unsent: m.is_unsent,
+                ..Default::default()
             };
             let thread_msgs = self.messages.entry(m.thread_key).or_default();
-            // Keep attachments that arrived earlier for the same message.
-            let attachments = thread_msgs
-                .get(&msg.id)
-                .map(|old| old.attachments.clone())
-                .unwrap_or_default();
+            // Keep attachments and reactions that arrived earlier for the same message.
             let mut msg = msg;
-            msg.attachments = attachments;
+            if let Some(old) = thread_msgs.get(&msg.id) {
+                if !msg.unsent {
+                    msg.attachments = old.attachments.clone();
+                }
+                msg.reactions = old.reactions.clone();
+            }
             thread_msgs.insert(msg.id.clone(), msg);
             touched
                 .entry(m.thread_key)
@@ -360,7 +515,12 @@ impl Mapper {
                 && m.timestamp_ms >= row.summary.last_activity_ms
             {
                 row.summary.last_activity_ms = m.timestamp_ms;
-                if !m.text.is_empty() {
+                if m.is_unsent {
+                    row.summary.snippet = format!(
+                        "{} unsent a message",
+                        if outgoing { "You" } else { "Someone" }
+                    );
+                } else if !m.text.is_empty() {
                     row.summary.snippet = m.text.to_string();
                 }
                 if outgoing {
@@ -376,19 +536,10 @@ impl Mapper {
             let thread_msgs = self.messages.entry(thread).or_default();
             let msg = thread_msgs
                 .entry(message_id.to_string())
-                .or_insert_with(|| ChatMessage {
-                    id: message_id.to_string(),
-                    otid: None,
-                    thread,
-                    sender_id: 0,
-                    sender_name: String::new(),
-                    text: String::new(),
-                    timestamp_ms: 0,
-                    outgoing: false,
-                    pending: false,
-                    failed: false,
-                    attachments: Vec::new(),
-                });
+                .or_insert_with(|| placeholder(thread, message_id));
+            if msg.unsent {
+                return;
+            }
             if !msg.attachments.contains(&a) {
                 msg.attachments.push(a);
             }
@@ -465,7 +616,63 @@ impl Mapper {
             );
         }
 
-        // 5. Deletions.
+        // 5. Reactions and edits.
+        for r in &t.ls_upsert_reaction {
+            let name = self.person_name(r.actor_id);
+            let msg = self
+                .messages
+                .entry(r.thread_key)
+                .or_default()
+                .entry(r.message_id.clone())
+                .or_insert_with(|| placeholder(r.thread_key, &r.message_id));
+            set_reaction(msg, r.actor_id, name, &r.reaction);
+            touched
+                .entry(r.thread_key)
+                .or_default()
+                .insert(r.message_id.clone());
+        }
+        for r in &t.ls_delete_reaction {
+            if let Some(msg) = self
+                .messages
+                .get_mut(&r.thread_key)
+                .and_then(|m| m.get_mut(&r.message_id))
+            {
+                set_reaction(msg, r.actor_id, String::new(), "");
+                touched
+                    .entry(r.thread_key)
+                    .or_default()
+                    .insert(r.message_id.clone());
+            }
+        }
+        for e in &t.ls_edit_message {
+            // The row names no thread: find the message.
+            let found = self
+                .messages
+                .iter_mut()
+                .find_map(|(k, msgs)| msgs.get_mut(&e.message_id).map(|m| (*k, m)));
+            if let Some((thread, msg)) = found
+                && !msg.unsent
+            {
+                msg.text = e.text.clone();
+                msg.edited = e.edit_count > 0;
+                touched
+                    .entry(thread)
+                    .or_default()
+                    .insert(e.message_id.clone());
+            }
+        }
+        for ty in &t.ls_update_typing_indicator {
+            if ty.sender_id != self.me {
+                events.push(UiEvent::Typing {
+                    thread: ty.thread_key,
+                    user_id: ty.sender_id,
+                    name: self.person_name(ty.sender_id),
+                    typing: ty.is_typing,
+                });
+            }
+        }
+
+        // 6. Deletions.
         for d in &t.ls_delete_message {
             if let Some(msgs) = self.messages.get_mut(&d.thread_key) {
                 msgs.remove(&d.message_id);
@@ -486,7 +693,7 @@ impl Mapper {
             events.push(UiEvent::ThreadRemoved(d.thread_key));
         }
 
-        // 6. History paging.
+        // 7. History paging.
         for r in &t.ls_insert_new_message_range {
             self.has_more_before.insert(r.thread_key, r.has_more_before);
         }
@@ -531,12 +738,42 @@ impl Mapper {
         for (thread, has_more) in older_done {
             events.push(UiEvent::OlderLoaded { thread, has_more });
         }
+        for thread in changed_receipts {
+            events.push(UiEvent::ReadReceipts {
+                thread,
+                receipts: self.receipts_of(thread),
+            });
+        }
         self.trim();
         events
     }
 
+    /// The other people's read positions in a chat, with their names.
+    pub fn receipts_of(&self, thread: ThreadKey) -> Vec<ReadReceipt> {
+        let mut out: Vec<ReadReceipt> = self
+            .receipts
+            .get(&thread)
+            .into_iter()
+            .flatten()
+            .filter(|&(&id, &w)| id != self.me && w > 0)
+            .map(|(&id, &w)| ReadReceipt {
+                user_id: id,
+                name: self.person_name(id),
+                watermark_ms: w,
+            })
+            .collect();
+        out.sort_by_key(|r| (std::cmp::Reverse(r.watermark_ms), r.user_id));
+        out
+    }
+
     /// A message we are sending, shown before the server confirms it.
-    pub fn pending_message(&mut self, thread: ThreadKey, otid: &str, text: &str) -> ChatMessage {
+    pub fn pending_message(
+        &mut self,
+        thread: ThreadKey,
+        otid: &str,
+        text: &str,
+        reply_to: Option<&str>,
+    ) -> ChatMessage {
         let msg = ChatMessage {
             id: otid.to_string(),
             otid: Some(otid.to_string()),
@@ -547,8 +784,8 @@ impl Mapper {
             timestamp_ms: crate::proto::socket::now_ms(),
             outgoing: true,
             pending: true,
-            failed: false,
-            attachments: Vec::new(),
+            reply_to: reply_to.and_then(|id| self.reply_preview(thread, id)),
+            ..Default::default()
         };
         self.messages
             .entry(thread)
@@ -563,8 +800,9 @@ impl Mapper {
         thread: ThreadKey,
         otid: &str,
         attachment: AttachmentSummary,
+        reply_to: Option<&str>,
     ) -> ChatMessage {
-        let mut msg = self.pending_message(thread, otid, "");
+        let mut msg = self.pending_message(thread, otid, "", reply_to);
         msg.attachments.push(attachment);
         self.messages
             .entry(thread)
@@ -608,6 +846,42 @@ impl Mapper {
             msgs.retain(|_, m| m.timestamp_ms >= cutoff || m.pending);
         }
     }
+}
+
+/// An empty message that attachments or reactions can hang on until its row arrives
+/// (timestamp 0: never shown).
+fn placeholder(thread: ThreadKey, id: &str) -> ChatMessage {
+    ChatMessage {
+        id: id.to_string(),
+        thread,
+        ..Default::default()
+    }
+}
+
+/// Set, replace or (with an empty emoji) remove one person's reaction.
+fn set_reaction(m: &mut ChatMessage, actor_id: i64, actor_name: String, emoji: &str) {
+    m.reactions.retain(|r| r.actor_id != actor_id);
+    if !emoji.is_empty() {
+        m.reactions.push(crate::model::Reaction {
+            actor_id,
+            actor_name,
+            emoji: emoji.to_string(),
+        });
+    }
+}
+
+/// What a quote of `m` shows: its text, or what kind of attachment it is.
+fn quote_text(m: &ChatMessage) -> String {
+    if m.unsent {
+        return "Unsent message".to_string();
+    }
+    if !m.text.is_empty() {
+        return m.text.clone();
+    }
+    m.attachments
+        .first()
+        .map(|a| kind_label(a.kind).to_string())
+        .unwrap_or_else(|| "Message".to_string())
 }
 
 fn kind_label(kind: AttachmentKind) -> &'static str {
@@ -785,7 +1059,7 @@ mod tests {
     #[test]
     fn pending_message_is_replaced_or_marked_failed() {
         let mut m = Mapper::new(ME);
-        let p = m.pending_message(GROUP, "7000", "hi");
+        let p = m.pending_message(GROUP, "7000", "hi", None);
         assert!(p.pending && p.outgoing && p.id == "7000");
         assert!(m.has_messages(GROUP));
         // Not a paging reference while pending.
@@ -802,7 +1076,7 @@ mod tests {
         assert_eq!(m.oldest_message(GROUP), Some((50, "mid.$real".into())));
         assert_eq!(m.messages[&GROUP].len(), 1);
 
-        m.pending_message(GROUP, "7001", "lost");
+        m.pending_message(GROUP, "7001", "lost", None);
         m.resolve_pending(GROUP, "7001", &Err("no network".into()));
         let failed = &m.messages[&GROUP]["7001"];
         assert!(failed.failed && !failed.pending);
@@ -887,6 +1161,188 @@ mod tests {
     }
 
     #[test]
+    fn replies_reactions_edits_and_unsends() {
+        let mut m = Mapper::new(ME);
+        m.apply(&thread(GROUP, ThreadType::GROUP_THREAD, "Team", 10, 10));
+        let mut t = LsTable::default();
+        t.ls_verify_contact_row_exists.push(contact(BOB, "Bob"));
+        t.ls_insert_message
+            .push(message(GROUP, "mid.1", BOB, "lunch?", 20));
+        // Our reply, quoting Bob, arriving before its quoted text is known.
+        let mut reply = message(GROUP, "mid.2", ME, "yes!", 30);
+        reply.reply_source_id = "mid.1".into();
+        reply.reply_to_user_id = BOB;
+        t.ls_insert_message.push(reply);
+        // A reaction to a message we don't have yet waits for it.
+        t.ls_upsert_reaction.push(LsUpsertReaction {
+            thread_key: GROUP,
+            message_id: "mid.3".into(),
+            actor_id: BOB,
+            reaction: "\u{2764}".into(),
+            ..Default::default()
+        });
+        let ev = m.apply(&t);
+        let msgs = messages_of(&ev);
+        assert_eq!(msgs.len(), 2, "the reaction placeholder is not shown");
+        let r = msgs[1].reply_to.as_ref().unwrap();
+        assert_eq!(
+            (r.message_id.as_str(), r.sender_name.as_str(), r.text.as_str()),
+            ("mid.1", "Bob", "lunch?")
+        );
+        assert_eq!(
+            m.reply_preview(GROUP, "mid.2").unwrap().sender_name,
+            "You"
+        );
+
+        let mut t = LsTable::default();
+        t.ls_insert_message
+            .push(message(GROUP, "mid.3", ME, "see you", 40));
+        let ev = m.apply(&t);
+        let msgs = messages_of(&ev);
+        assert_eq!(msgs[0].reactions.len(), 1);
+        assert_eq!(msgs[0].reactions[0].actor_name, "Bob");
+
+        // Bob changes his reaction, then we react, then Bob removes his.
+        let mut t = LsTable::default();
+        t.ls_upsert_reaction.push(LsUpsertReaction {
+            thread_key: GROUP,
+            message_id: "mid.3".into(),
+            actor_id: BOB,
+            reaction: "\u{1f606}".into(),
+            ..Default::default()
+        });
+        m.apply(&t);
+        let after = m.set_my_reaction(GROUP, "mid.3", "\u{1f44d}").unwrap();
+        assert_eq!(after.reactions.len(), 2);
+        assert_eq!(m.my_reaction(GROUP, "mid.3").as_deref(), Some("\u{1f44d}"));
+        let mut t = LsTable::default();
+        t.ls_delete_reaction.push(LsDeleteReaction {
+            thread_key: GROUP,
+            message_id: "mid.3".into(),
+            actor_id: BOB,
+            ..Default::default()
+        });
+        let ev = m.apply(&t);
+        let r = &messages_of(&ev)[0].reactions;
+        assert_eq!((r.len(), r[0].actor_id), (1, ME));
+
+        // An edit names only the message.
+        let mut t = LsTable::default();
+        t.ls_edit_message.push(LsEditMessage {
+            message_id: "mid.3".into(),
+            text: "see you at 12".into(),
+            edit_count: 1,
+            ..Default::default()
+        });
+        let ev = m.apply(&t);
+        let e = &messages_of(&ev)[0];
+        assert_eq!((e.text.as_str(), e.edited), ("see you at 12", true));
+
+        // An unsend: the message stays as an empty placeholder.
+        let mut t = LsTable::default();
+        t.ls_delete_then_insert_message.push(LsDeleteThenInsertMessage {
+            thread_key: GROUP,
+            message_id: "mid.3".into(),
+            sender_id: ME,
+            timestamp_ms: 40,
+            is_unsent: true,
+            ..Default::default()
+        });
+        let ev = m.apply(&t);
+        let u = &messages_of(&ev)[0];
+        assert!(u.unsent && u.text.is_empty() && !u.edited);
+        assert_eq!(
+            m.reply_preview(GROUP, "mid.3").unwrap().text,
+            "Unsent message"
+        );
+        assert_eq!(threads_of(&ev)[0].snippet, "You unsent a message");
+
+        // Optimistic changes can be undone.
+        let (before, after) = m
+            .update_message(GROUP, "mid.2", |x| x.text = "changed".into())
+            .unwrap();
+        assert_eq!((before.text.as_str(), after.text.as_str()), ("yes!", "changed"));
+        assert_eq!(m.restore(before).text, "yes!");
+        assert_eq!(m.message(GROUP, "mid.2").unwrap().text, "yes!");
+    }
+
+    #[test]
+    fn read_receipts_and_typing() {
+        let mut m = Mapper::new(ME);
+        m.apply(&thread(GROUP, ThreadType::GROUP_THREAD, "Team", 10, 10));
+        let mut t = LsTable::default();
+        t.ls_verify_contact_row_exists.push(contact(BOB, "Bob"));
+        for (who, w) in [(ME, 50), (BOB, 30), (300, 0)] {
+            t.ls_add_participant_id_to_group_thread
+                .push(LsAddParticipantIdToGroupThread {
+                    thread_key: GROUP,
+                    contact_id: who,
+                    read_watermark_timestamp_ms: w,
+                    ..Default::default()
+                });
+        }
+        let ev = m.apply(&t);
+        let receipts = ev
+            .iter()
+            .find_map(|e| match e {
+                UiEvent::ReadReceipts { thread, receipts } if *thread == GROUP => {
+                    Some(receipts.clone())
+                }
+                _ => None,
+            })
+            .expect("receipts");
+        // Not us, and not people who have read nothing.
+        assert_eq!(receipts.len(), 1);
+        assert_eq!((receipts[0].name.as_str(), receipts[0].watermark_ms), ("Bob", 30));
+
+        let mut t = LsTable::default();
+        t.ls_update_read_receipt.push(LsUpdateReadReceipt {
+            thread_key: GROUP,
+            contact_id: BOB,
+            read_watermark_timestamp_ms: 60,
+            ..Default::default()
+        });
+        // An older receipt changes nothing.
+        t.ls_update_read_receipt.push(LsUpdateReadReceipt {
+            thread_key: GROUP,
+            contact_id: BOB,
+            read_watermark_timestamp_ms: 20,
+            ..Default::default()
+        });
+        t.ls_update_typing_indicator.push(LsUpdateTypingIndicator {
+            thread_key: GROUP,
+            sender_id: BOB,
+            is_typing: true,
+            ..Default::default()
+        });
+        t.ls_update_typing_indicator.push(LsUpdateTypingIndicator {
+            thread_key: GROUP,
+            sender_id: ME,
+            is_typing: true,
+            ..Default::default()
+        });
+        let ev = m.apply(&t);
+        assert!(ev.iter().any(|e| matches!(
+            e,
+            UiEvent::ReadReceipts { receipts, .. } if receipts[0].watermark_ms == 60
+        )));
+        let typing: Vec<_> = ev
+            .iter()
+            .filter_map(|e| match e {
+                UiEvent::Typing {
+                    user_id,
+                    name,
+                    typing,
+                    ..
+                } => Some((*user_id, name.clone(), *typing)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(typing, [(BOB, "Bob".to_string(), true)]);
+        assert_eq!(m.thread_kind(GROUP), Some((i64::from(ThreadType::GROUP_THREAD), true)));
+    }
+
+    #[test]
     fn deletes_remove_messages_and_threads() {
         let mut m = Mapper::new(ME);
         let mut t = thread(GROUP, ThreadType::GROUP_THREAD, "Team", 10, 10);
@@ -964,7 +1420,7 @@ mod tests {
     #[test]
     fn long_threads_are_trimmed_but_pending_messages_stay() {
         let mut m = Mapper::new(ME);
-        m.pending_message(GROUP, "keep", "pending");
+        m.pending_message(GROUP, "keep", "pending", None);
         // Pending messages are timestamped "now"; make it the oldest on purpose.
         m.messages
             .get_mut(&GROUP)

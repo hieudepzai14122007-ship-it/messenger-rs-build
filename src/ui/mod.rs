@@ -5,6 +5,8 @@ mod conversation;
 mod fonts;
 mod login;
 mod media;
+mod reactions;
+mod search;
 mod status_bar;
 mod store;
 mod text;
@@ -91,6 +93,9 @@ impl App {
         if self.selected == Some(key) {
             return;
         }
+        if let Some(old) = self.selected {
+            self.stop_typing(old);
+        }
         if self.voice.recording.is_some() {
             self.voice.cancel_recording();
             self.notice = Some(("Voice message discarded.".into(), Instant::now()));
@@ -175,6 +180,15 @@ impl App {
                     tracing::debug!(error = %e, "audio not loaded");
                 }
                 self.voice.loaded(source, result);
+            }
+            UiEvent::Typing {
+                thread,
+                user_id,
+                name,
+                typing,
+            } => self.store.set_typing(thread, user_id, name, typing),
+            UiEvent::ReadReceipts { thread, receipts } => {
+                self.store.set_receipts(thread, receipts);
             }
             UiEvent::Notice(text) => {
                 tracing::info!(notice = %text);
@@ -301,7 +315,17 @@ impl App {
                     bytes = clip.ogg.len(),
                     "sending a voice message"
                 );
-                self.send(UiCommand::SendVoice { thread, clip, otid });
+                let reply_to = self
+                    .view(thread)
+                    .replying_to
+                    .take()
+                    .map(|r| r.message_id);
+                self.send(UiCommand::SendVoice {
+                    thread,
+                    clip,
+                    otid,
+                    reply_to,
+                });
             }
             voice::RecEnd::Problem(text) => self.notice = Some((text, Instant::now())),
         }

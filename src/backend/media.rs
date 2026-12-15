@@ -172,6 +172,44 @@ pub fn save_voice(otid: &str, ogg: &[u8]) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// A pasted photo as a PNG file (fast compression: screenshots can be large).
+pub fn encode_png(img: &crate::model::PastedImage) -> Result<Vec<u8>> {
+    use image::ImageEncoder;
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    let expected = img.width as usize * img.height as usize * 4;
+    anyhow::ensure!(
+        img.width > 0 && img.height > 0 && img.rgba.len() == expected,
+        "the pasted image is empty or damaged"
+    );
+    let opaque = img.rgba.chunks_exact(4).all(|px| px[3] == 255);
+    let mut out = Vec::new();
+    let encoder = PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::Adaptive);
+    if opaque {
+        // No alpha channel: a quarter smaller.
+        let rgb: Vec<u8> = img
+            .rgba
+            .chunks_exact(4)
+            .flat_map(|px| [px[0], px[1], px[2]])
+            .collect();
+        encoder.write_image(&rgb, img.width, img.height, image::ExtendedColorType::Rgb8)
+    } else {
+        encoder.write_image(&img.rgba, img.width, img.height, image::ExtendedColorType::Rgba8)
+    }
+    .context("encoding the pasted image")?;
+    Ok(out)
+}
+
+/// Save a pasted photo as PNG (kept for a retry, cleared on log out); returns its path.
+pub fn save_pasted(otid: &str, img: &crate::model::PastedImage) -> Result<PathBuf> {
+    let png = encode_png(img)?;
+    let dir = cache_dir()?.join("pasted");
+    std::fs::create_dir_all(&dir).context("creating the pasted images folder")?;
+    let name: String = otid.chars().filter(char::is_ascii_alphanumeric).collect();
+    let path = dir.join(format!("pasted-{name}.png"));
+    std::fs::write(&path, png).context("saving the pasted image")?;
+    Ok(path)
+}
+
 /// A voice message recorded here, as opposed to an audio file the user picked.
 pub fn is_voice_file(path: &Path) -> bool {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");

@@ -13,7 +13,9 @@ use anyhow::{Context, Result};
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 
-use crate::model::{AttachmentKind, AttachmentSummary, ConnState, ThreadKey, UiCommand, UiEvent};
+use crate::model::{
+    AttachmentKind, AttachmentSummary, ChatMessage, ConnState, ThreadKey, UiCommand, UiEvent,
+};
 use crate::proto::client::{
     Client, ClientConfig, ClientEvent, apply_page_sync, parent_thread_keys,
 };
@@ -112,6 +114,25 @@ enum Internal {
     },
     OlderDone {
         thread: ThreadKey,
+    },
+    /// A pasted photo was saved as a file: send it.
+    PastedSaved {
+        thread: ThreadKey,
+        path: std::path::PathBuf,
+        otid: String,
+        reply_to: Option<String>,
+    },
+    /// An unsend or edit failed: put the message back as it was.
+    Undo {
+        message: Box<ChatMessage>,
+        error: String,
+    },
+    /// A reaction failed: put our previous one back.
+    UndoReaction {
+        thread: ThreadKey,
+        message_id: String,
+        previous: String,
+        error: String,
     },
     Expired,
 }
@@ -265,7 +286,12 @@ impl Backend {
                 self.mapper = Mapper::new(0);
                 self.emit(UiEvent::State(ConnState::LoggedOut));
             }
-            UiCommand::SendFile { thread, path, otid } => {
+            UiCommand::SendFile {
+                thread,
+                path,
+                otid,
+                reply_to,
+            } => {
                 // A voice message being sent again after a failure.
                 let voice = media::is_voice_file(&path).then(|| Voice {
                     duration_ms: std::fs::read(&path)
@@ -274,16 +300,48 @@ impl Backend {
                         .unwrap_or(0),
                     levels: Vec::new(),
                 });
-                self.send_file(thread, path, otid, voice)
+                self.send_file(thread, path, otid, voice, reply_to)
             }
-            UiCommand::SendVoice { thread, clip, otid } => {
+            UiCommand::SendPastedImage {
+                thread,
+                image,
+                otid,
+                reply_to,
+            } => {
+                let tx = self.internal_tx.clone();
+                let ui = self.ui.clone();
+                let ctx = self.ctx.clone();
+                tokio::task::spawn_blocking(move || match media::save_pasted(&otid, &image) {
+                    Ok(path) => {
+                        let _ = tx.send(Internal::PastedSaved {
+                            thread,
+                            path,
+                            otid,
+                            reply_to,
+                        });
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = format!("{e:#}"), "could not save a pasted image");
+                        let _ = ui.send(UiEvent::Notice(format!(
+                            "Could not use the pasted image: {e:#}"
+                        )));
+                        ctx.request_repaint();
+                    }
+                });
+            }
+            UiCommand::SendVoice {
+                thread,
+                clip,
+                otid,
+                reply_to,
+            } => {
                 match media::save_voice(&otid, &clip.ogg) {
                     Ok(path) => {
                         let voice = Voice {
                             duration_ms: clip.duration_ms,
                             levels: clip.levels,
                         };
-                        self.send_file(thread, path, otid, Some(voice));
+                        self.send_file(thread, path, otid, Some(voice), reply_to);
                     }
                     Err(e) => {
                         tracing::warn!(error = format!("{e:#}"), "could not save a voice message");
@@ -359,8 +417,100 @@ impl Backend {
                     let _ = tx.send(Internal::OlderDone { thread });
                 });
             }
-            UiCommand::SendText { thread, text, otid } => {
-                let pending = self.mapper.pending_message(thread, &otid, &text);
+            UiCommand::React {
+                thread,
+                message_id,
+                emoji,
+            } => self.react(thread, message_id, emoji),
+            UiCommand::Unsend { thread, message_id } => {
+                let Some(client) = self.connected_client() else {
+                    return;
+                };
+                let Some((before, after)) =
+                    self.mapper.update_message(thread, &message_id, |m| {
+                        m.unsent = true;
+                        m.text.clear();
+                        m.attachments.clear();
+                        m.reactions.clear();
+                        m.reply_to = None;
+                        m.edited = false;
+                    })
+                else {
+                    return;
+                };
+                self.emit(UiEvent::MessagesUpserted {
+                    thread,
+                    messages: vec![after],
+                });
+                let tx = self.internal_tx.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = client.unsend(&message_id).await {
+                        tracing::warn!(thread, error = format!("{e:#}"), "unsend failed");
+                        let _ = tx.send(Internal::Undo {
+                            message: Box::new(before),
+                            error: format!("Could not unsend the message: {e:#}"),
+                        });
+                    }
+                });
+            }
+            UiCommand::Edit {
+                thread,
+                message_id,
+                text,
+            } => {
+                let Some(client) = self.connected_client() else {
+                    return;
+                };
+                let Some((before, after)) =
+                    self.mapper.update_message(thread, &message_id, |m| {
+                        m.text = text.clone();
+                        m.edited = true;
+                    })
+                else {
+                    return;
+                };
+                self.emit(UiEvent::MessagesUpserted {
+                    thread,
+                    messages: vec![after],
+                });
+                let tx = self.internal_tx.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = client.edit(&message_id, &text).await {
+                        tracing::warn!(thread, error = format!("{e:#}"), "edit failed");
+                        let _ = tx.send(Internal::Undo {
+                            message: Box::new(before),
+                            error: format!("Could not edit the message: {e:#}"),
+                        });
+                    }
+                });
+            }
+            UiCommand::Typing { thread, typing } => {
+                let (Some(client), Some((thread_type, is_group))) =
+                    (self.client().cloned(), self.mapper.thread_kind(thread))
+                else {
+                    return;
+                };
+                if self.mapper.thread(thread).is_some_and(|t| t.encrypted) {
+                    return;
+                }
+                tokio::spawn(async move {
+                    if let Err(e) = client
+                        .set_typing(thread, thread_type, is_group, typing)
+                        .await
+                    {
+                        tracing::debug!(thread, error = %e, "typing indicator not sent");
+                    }
+                });
+            }
+            UiCommand::SendText {
+                thread,
+                text,
+                otid,
+                reply_to,
+            } => {
+                let pending =
+                    self.mapper
+                        .pending_message(thread, &otid, &text, reply_to.as_deref());
                 self.emit(UiEvent::MessagesUpserted {
                     thread,
                     messages: vec![pending],
@@ -387,7 +537,7 @@ impl Backend {
                 let tx = self.internal_tx.clone();
                 tokio::spawn(async move {
                     let result = client
-                        .send_text(thread, &otid, &text)
+                        .send_text(thread, &otid, &text, reply_to.as_deref())
                         .await
                         .map_err(|e| format!("{e:#}"));
                     if let Err(e) = &result {
@@ -403,6 +553,47 @@ impl Backend {
         }
     }
 
+    /// The client, or `None` after telling the user we are offline.
+    fn connected_client(&self) -> Option<Client> {
+        let client = self.client().cloned();
+        if client.is_none() {
+            self.emit(UiEvent::Notice("Not connected.".into()));
+        }
+        client
+    }
+
+    /// Show our reaction at once, then send it; undone if Messenger refuses it.
+    fn react(&mut self, thread: ThreadKey, message_id: String, emoji: String) {
+        let Some(client) = self.connected_client() else {
+            return;
+        };
+        let emoji = crate::proto::socket::strip_variation_selectors(&emoji);
+        let previous = self
+            .mapper
+            .my_reaction(thread, &message_id)
+            .unwrap_or_default();
+        let Some(updated) = self.mapper.set_my_reaction(thread, &message_id, &emoji) else {
+            return;
+        };
+        self.emit(UiEvent::MessagesUpserted {
+            thread,
+            messages: vec![updated],
+        });
+        let me = self.mapper.me();
+        let tx = self.internal_tx.clone();
+        tokio::spawn(async move {
+            if let Err(e) = client.react(thread, &message_id, me, &emoji).await {
+                tracing::warn!(thread, error = format!("{e:#}"), "reaction failed");
+                let _ = tx.send(Internal::UndoReaction {
+                    thread,
+                    message_id,
+                    previous,
+                    error: format!("Could not react: {e:#}"),
+                });
+            }
+        });
+    }
+
     /// Upload a file and send it as its own message (pending until confirmed), or as
     /// a voice message.
     fn send_file(
@@ -411,6 +602,7 @@ impl Backend {
         path: std::path::PathBuf,
         otid: String,
         voice: Option<Voice>,
+        reply_to: Option<String>,
     ) {
         let filename = path
             .file_name()
@@ -439,7 +631,9 @@ impl Backend {
             local_path: Some(path.clone()),
             ..AttachmentSummary::new(ftype.kind, title, None)
         };
-        let pending = self.mapper.pending_media(thread, &otid, attachment);
+        let pending = self
+            .mapper
+            .pending_media(thread, &otid, attachment, reply_to.as_deref());
         self.emit(UiEvent::MessagesUpserted {
             thread,
             messages: vec![pending],
@@ -496,7 +690,7 @@ impl Backend {
                     .await?;
                 tracing::info!(thread, kind = ?ftype.kind, size = data.len(), "file uploaded");
                 client
-                    .send_media(thread, &otid, vec![uploaded.fbid()])
+                    .send_media(thread, &otid, vec![uploaded.fbid()], reply_to.as_deref())
                     .await
             }
             .await;
@@ -554,6 +748,34 @@ impl Backend {
                 if let Some(ev) = self.mapper.older_done(thread) {
                     self.emit(ev);
                 }
+            }
+            Internal::PastedSaved {
+                thread,
+                path,
+                otid,
+                reply_to,
+            } => self.send_file(thread, path, otid, None, reply_to),
+            Internal::Undo { message, error } => {
+                let restored = self.mapper.restore(*message);
+                self.emit(UiEvent::MessagesUpserted {
+                    thread: restored.thread,
+                    messages: vec![restored],
+                });
+                self.emit(UiEvent::Notice(error));
+            }
+            Internal::UndoReaction {
+                thread,
+                message_id,
+                previous,
+                error,
+            } => {
+                if let Some(m) = self.mapper.set_my_reaction(thread, &message_id, &previous) {
+                    self.emit(UiEvent::MessagesUpserted {
+                        thread,
+                        messages: vec![m],
+                    });
+                }
+                self.emit(UiEvent::Notice(error));
             }
             Internal::Expired => {
                 if let Some(s) = self.session.take() {

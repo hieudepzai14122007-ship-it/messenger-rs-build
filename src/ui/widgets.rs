@@ -78,3 +78,114 @@ pub fn labelled_rule(ui: &mut Ui, label: &str, color: Color32, line: Color32) {
     ui.painter()
         .galley(mid - galley.size() / 2.0, galley, color);
 }
+
+/// Lay out `s` wrapped at `max_width`, with the byte `ranges` marked like search hits
+/// (dark text on yellow; orange for the current hit).
+pub fn wrapped_highlighted(
+    ui: &Ui,
+    s: &str,
+    font: FontId,
+    color: Color32,
+    max_width: f32,
+    ranges: &[std::ops::Range<usize>],
+    current: bool,
+) -> Arc<Galley> {
+    use egui::text::TextFormat;
+    let normal = TextFormat::simple(font.clone(), color);
+    let hit = TextFormat {
+        background: if current {
+            Color32::from_rgb(0xFF, 0x9F, 0x2E)
+        } else {
+            Color32::from_rgb(0xFF, 0xE0, 0x66)
+        },
+        color: Color32::from_rgb(0x1C, 0x1E, 0x21),
+        ..TextFormat::simple(font, color)
+    };
+    let mut job = LayoutJob::default();
+    job.wrap.max_width = max_width.max(1.0);
+    let mut at = 0;
+    for r in ranges {
+        if r.start < at || r.end > s.len() || !s.is_char_boundary(r.start) || !s.is_char_boundary(r.end) {
+            continue;
+        }
+        job.append(&s[at..r.start], 0.0, normal.clone());
+        job.append(&s[r.clone()], 0.0, hit.clone());
+        at = r.end;
+    }
+    job.append(&s[at..], 0.0, normal);
+    ui.painter().layout_job(job)
+}
+
+/// Lay out `s` wrapped at `max_width`, at most `rows` lines (cut with "…").
+pub fn wrapped_rows(
+    ui: &Ui,
+    s: &str,
+    font: FontId,
+    color: Color32,
+    max_width: f32,
+    rows: usize,
+) -> Arc<Galley> {
+    let mut job = LayoutJob::simple(s.to_owned(), font, color, max_width.max(1.0));
+    job.wrap.max_rows = rows;
+    ui.painter().layout_job(job)
+}
+
+/// A magnifying glass, `size` points across, centred on `center`.
+pub fn search_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    let r = size * 0.32;
+    let c = center - vec2(size * 0.1, size * 0.1);
+    let stroke = Stroke::new(size * 0.12, color);
+    painter.circle_stroke(c, r, stroke);
+    let d = std::f32::consts::FRAC_1_SQRT_2;
+    painter.line_segment(
+        [
+            c + vec2(r * d, r * d),
+            center + vec2(size * 0.42, size * 0.42),
+        ],
+        Stroke::new(size * 0.15, color),
+    );
+}
+
+/// A smiley face (the "react" button), `size` points across.
+pub fn smiley_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    let r = size / 2.0;
+    painter.circle_stroke(center, r, Stroke::new(size * 0.09, color));
+    let eye = size * 0.07;
+    painter.circle_filled(center + vec2(-r * 0.36, -r * 0.25), eye, color);
+    painter.circle_filled(center + vec2(r * 0.36, -r * 0.25), eye, color);
+    let points: Vec<Pos2> = (0..=8)
+        .map(|i| {
+            let a = std::f32::consts::PI * (0.2 + 0.6 * i as f32 / 8.0);
+            center + vec2(r * 0.55 * a.cos(), r * 0.15 + r * 0.38 * a.sin())
+        })
+        .collect();
+    painter.add(egui::Shape::line(points, Stroke::new(size * 0.09, color)));
+}
+
+/// A curved "reply" arrow, `size` points across.
+pub fn reply_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    let s = size / 2.0;
+    let stroke = Stroke::new(size * 0.1, color);
+    // Shaft: from the right, curving down at the end.
+    let points: Vec<Pos2> = (0..=8)
+        .map(|i| {
+            let t = i as f32 / 8.0;
+            let a = std::f32::consts::PI * (1.5 + 0.5 * t);
+            pos2(center.x + s * 0.2 + s * 0.55 * a.cos(), center.y + s * 0.15 + s * 0.55 * (a.sin() + 1.0))
+        })
+        .collect();
+    let start = pos2(center.x - s * 0.7, center.y - s * 0.4);
+    let mut shaft = vec![start, pos2(center.x + s * 0.2, start.y)];
+    shaft.extend(points.iter().skip(1));
+    painter.add(egui::Shape::line(shaft, stroke));
+    // Head.
+    painter.line_segment([start, start + vec2(s * 0.4, -s * 0.38)], stroke);
+    painter.line_segment([start, start + vec2(s * 0.4, s * 0.38)], stroke);
+}
+
+/// Three dots in a row (the "more" button), `size` points across.
+pub fn dots_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    for i in -1..=1 {
+        painter.circle_filled(center + vec2(i as f32 * size * 0.34, 0.0), size * 0.1, color);
+    }
+}

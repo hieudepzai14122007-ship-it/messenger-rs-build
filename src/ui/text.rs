@@ -11,6 +11,42 @@ pub fn fold(s: &str) -> String {
         .collect()
 }
 
+/// One character folded like [`fold`], keeping a one-to-one mapping with the original.
+pub fn fold_char(c: char) -> char {
+    base_letter(c.to_lowercase().next().unwrap_or(c))
+}
+
+/// Where `query` (already folded, see [`fold_char`]) occurs in `text`, as byte ranges
+/// of `text`, ignoring case and diacritics. Matches do not overlap.
+pub fn find_folded(text: &str, query: &[char]) -> Vec<std::ops::Range<usize>> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let chars: Vec<(usize, char)> = text
+        .char_indices()
+        .map(|(i, c)| (i, fold_char(c)))
+        .collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + query.len() <= chars.len() {
+        if chars[i..i + query.len()]
+            .iter()
+            .zip(query)
+            .all(|((_, c), q)| c == q)
+        {
+            let start = chars[i].0;
+            let end = chars
+                .get(i + query.len())
+                .map_or(text.len(), |(b, _)| *b);
+            out.push(start..end);
+            i += query.len();
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
 fn base_letter(c: char) -> char {
     const GROUPS: &[(char, &str)] = &[
         ('a', "àáạảãâầấậẩẫăằắặẳẵäå"),
@@ -122,6 +158,14 @@ mod tests {
     #[test]
     fn folding_strips_vietnamese_marks() {
         assert_eq!(fold("Nguyễn Thị Hằng"), "nguyen thi hang");
+        let q: Vec<char> = "hang".chars().collect();
+        let t = "Chị Hằng ơi, HANG xong chưa";
+        let found = find_folded(t, &q);
+        assert_eq!(found.len(), 2);
+        assert_eq!(&t[found[0].clone()], "Hằng");
+        assert_eq!(&t[found[1].clone()], "HANG");
+        assert!(find_folded(t, &[]).is_empty());
+        assert_eq!(find_folded("aaaa", &['a', 'a']), vec![0..2, 2..4]);
         assert_eq!(fold("Trần Văn Đức"), "tran van duc");
         assert_eq!(fold("Lớp 12A1"), "lop 12a1");
         assert!(fold("Gia đình 🏠").contains("dinh"));

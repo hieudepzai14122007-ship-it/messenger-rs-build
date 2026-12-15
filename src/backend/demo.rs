@@ -13,6 +13,11 @@
 //! - Voice messages from others play a voice-like sound made up here (`demo:voice`).
 //! - Photos, videos and stickers have pictures drawn here (`demo:` URLs); local files
 //!   being sent are decoded for real.
+//! - Replies, reactions, edits and unsends act on the demo chats; pasted images are
+//!   sent like files.
+//! - After you send a message in the open chat, the other side "sees" it, types and
+//!   answers (sometimes quoting you or reacting to your message).
+//! - Some messages start with reactions, quotes or an "edited" mark.
 //! - An incoming message in some chat every ~20 s.
 //! - Typing `/disconnect` in any chat simulates a dropped connection (Retry reconnects),
 //!   `/expire` simulates expired cookies (back to the login screen).
@@ -22,7 +27,8 @@ use std::time::{Duration, Instant};
 
 use crate::model::{
     AttachmentKind, AttachmentSummary, ChatMessage, ConnState, DecodedAudio, DecodedImage,
-    ImageKey, MediaSource, ThreadKey, ThreadSummary, UiCommand, UiEvent,
+    ImageKey, MediaSource, Reaction, ReadReceipt, ReplyTo, ThreadKey, ThreadSummary, UiCommand,
+    UiEvent,
 };
 
 /// The chat whose latest message follows a voice message.
@@ -70,6 +76,8 @@ struct DemoThread {
     messages: Vec<ChatMessage>,
     /// Older pages not served yet; the last one is the next to serve.
     older: Vec<Vec<ChatMessage>>,
+    /// Where the other people have read up to.
+    receipts: Vec<ReadReceipt>,
 }
 
 #[derive(Debug)]
@@ -83,6 +91,7 @@ enum Action {
         otid: String,
         text: String,
         attachments: Vec<AttachmentSummary>,
+        reply_to: Option<ReplyTo>,
         fail: bool,
     },
     /// One step of a fake upload (`step` of 10).
@@ -90,8 +99,19 @@ enum Action {
         thread: ThreadKey,
         otid: String,
         attachment: AttachmentSummary,
+        reply_to: Option<ReplyTo>,
         total: u64,
         step: u64,
+    },
+    /// The other side of a chat reads what we sent.
+    Seen(ThreadKey),
+    /// Someone starts typing an answer.
+    TypingStart(ThreadKey, i64),
+    /// ... and sends it, maybe quoting or reacting to our message `mine`.
+    Answer {
+        thread: ThreadKey,
+        who: i64,
+        mine: String,
     },
     Incoming,
     Reconnect(u32),
@@ -108,6 +128,8 @@ struct Demo {
     logged_in: bool,
     connected: bool,
     next_mid: u64,
+    /// Chats where a scripted answer is on its way.
+    answering: Vec<ThreadKey>,
 }
 
 impl Demo {
@@ -124,6 +146,7 @@ impl Demo {
             logged_in: false,
             connected: false,
             next_mid: 1,
+            answering: Vec::new(),
         };
         demo.threads = demo.make_threads();
         demo
@@ -219,9 +242,15 @@ impl Demo {
             UiCommand::LoadOlder { thread } => {
                 self.after(Duration::from_millis(900), Action::OlderDone(thread));
             }
-            UiCommand::SendText { thread, text, otid } => {
+            UiCommand::SendText {
+                thread,
+                text,
+                otid,
+                reply_to,
+            } => {
                 self.sends += 1;
                 let fail = self.sends.is_multiple_of(5) || !self.connected;
+                let reply_to = reply_to.and_then(|id| self.quote(thread, &id));
                 // Echo the pending copy, like the real backend may do.
                 let pending = ChatMessage {
                     id: otid.clone(),
@@ -235,6 +264,8 @@ impl Demo {
                     pending: true,
                     failed: false,
                     attachments: Vec::new(),
+                    reply_to: reply_to.clone(),
+                    ..Default::default()
                 };
                 self.emit(UiEvent::MessagesUpserted {
                     thread,
@@ -247,66 +278,84 @@ impl Demo {
                         otid,
                         text,
                         attachments: Vec::new(),
+                        reply_to,
                         fail,
                     },
                 );
             }
-            UiCommand::SendFile { thread, path, otid } => {
-                let head = std::fs::read(&path)
-                    .map(|b| b[..b.len().min(32)].to_vec())
-                    .unwrap_or_default();
-                let ftype = super::media::detect(&path, &head);
-                let (width, height) = super::media::image_dimensions(&path).unwrap_or((0, 0));
-                let total = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let voice = name.starts_with("voice-") && name.ends_with(".ogg");
-                let attachment = AttachmentSummary {
-                    width,
-                    height,
-                    duration_ms: if voice {
-                        std::fs::read(&path)
-                            .ok()
-                            .and_then(|b| crate::audio::decode::ogg_opus_duration_ms(&b))
-                            .unwrap_or(0)
-                    } else {
-                        0
-                    },
-                    local_path: Some(path.clone()),
-                    ..AttachmentSummary::new(
-                        ftype.kind,
-                        if voice { "Voice message".into() } else { name },
-                        None,
-                    )
-                };
-                let pending = ChatMessage {
-                    id: otid.clone(),
-                    otid: Some(otid.clone()),
-                    thread,
-                    sender_id: MY_ID,
-                    sender_name: MY_NAME.into(),
-                    text: String::new(),
-                    timestamp_ms: now_ms(),
-                    outgoing: true,
-                    pending: true,
-                    failed: false,
-                    attachments: vec![attachment.clone()],
-                };
-                self.emit(UiEvent::MessagesUpserted {
-                    thread,
-                    messages: vec![pending],
+            UiCommand::SendFile {
+                thread,
+                path,
+                otid,
+                reply_to,
+            } => self.send_demo_file(thread, path, otid, reply_to),
+            UiCommand::SendPastedImage {
+                thread,
+                image,
+                otid,
+                reply_to,
+            } => {
+                let dir = std::env::temp_dir().join("messenger-native-demo");
+                let path = dir.join(format!("pasted-{otid}.png"));
+                let saved = super::media::encode_png(&image).and_then(|png| {
+                    std::fs::create_dir_all(&dir)?;
+                    std::fs::write(&path, png)?;
+                    Ok(())
                 });
-                self.fire(Action::Upload {
-                    thread,
-                    otid,
-                    attachment,
-                    total,
-                    step: 0,
+                match saved {
+                    Ok(()) => self.send_demo_file(thread, path, otid, reply_to),
+                    Err(e) => self.emit(UiEvent::Notice(format!(
+                        "Could not use the pasted image: {e:#}"
+                    ))),
+                }
+            }
+            UiCommand::React {
+                thread,
+                message_id,
+                emoji,
+            } => {
+                let emoji = crate::proto::socket::strip_variation_selectors(&emoji);
+                self.change_message(thread, &message_id, |m| {
+                    m.reactions.retain(|r| r.actor_id != MY_ID);
+                    if !emoji.is_empty() {
+                        m.reactions.push(Reaction {
+                            actor_id: MY_ID,
+                            actor_name: "You".into(),
+                            emoji,
+                        });
+                    }
                 });
             }
-            UiCommand::SendVoice { thread, clip, otid } => {
+            UiCommand::Unsend { thread, message_id } => {
+                self.change_message(thread, &message_id, |m| {
+                    m.unsent = true;
+                    m.text.clear();
+                    m.attachments.clear();
+                    m.reactions.clear();
+                    m.reply_to = None;
+                    m.edited = false;
+                });
+            }
+            UiCommand::Edit {
+                thread,
+                message_id,
+                text,
+            } => {
+                self.change_message(thread, &message_id, |m| {
+                    m.text = text;
+                    m.edited = true;
+                });
+            }
+            UiCommand::Typing { thread, typing } => {
+                tracing::debug!(thread, typing, "demo: we are typing");
+            }
+            UiCommand::SendVoice {
+                thread,
+                clip,
+                otid,
+                reply_to,
+            } => {
+                let reply_to = reply_to.and_then(|id| self.quote(thread, &id));
                 let dir = std::env::temp_dir().join("messenger-native-demo");
                 let path = dir.join(format!("voice-{otid}.ogg"));
                 if let Err(e) =
@@ -332,6 +381,8 @@ impl Demo {
                     pending: true,
                     failed: false,
                     attachments: vec![attachment.clone()],
+                    reply_to: reply_to.clone(),
+                    ..Default::default()
                 };
                 self.emit(UiEvent::MessagesUpserted {
                     thread,
@@ -341,6 +392,7 @@ impl Demo {
                     thread,
                     otid,
                     attachment,
+                    reply_to,
                     total: clip.ogg.len() as u64,
                     step: 0,
                 });
@@ -378,6 +430,94 @@ impl Demo {
                 }
             }
         }
+    }
+
+    fn send_demo_file(
+&mut self,
+thread: ThreadKey,
+path: std::path::PathBuf,
+otid: String,
+reply_to: Option<String>,
+    ) {
+let reply_to = reply_to.and_then(|id| self.quote(thread, &id));
+        let head = std::fs::read(&path)
+            .map(|b| b[..b.len().min(32)].to_vec())
+            .unwrap_or_default();
+        let ftype = super::media::detect(&path, &head);
+        let (width, height) = super::media::image_dimensions(&path).unwrap_or((0, 0));
+        let total = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let voice = name.starts_with("voice-") && name.ends_with(".ogg");
+        let attachment = AttachmentSummary {
+            width,
+            height,
+            duration_ms: if voice {
+                std::fs::read(&path)
+                    .ok()
+                    .and_then(|b| crate::audio::decode::ogg_opus_duration_ms(&b))
+                    .unwrap_or(0)
+            } else {
+                0
+            },
+            local_path: Some(path.clone()),
+            ..AttachmentSummary::new(
+                ftype.kind,
+                if voice { "Voice message".into() } else { name },
+                None,
+            )
+        };
+        let pending = ChatMessage {
+            id: otid.clone(),
+            otid: Some(otid.clone()),
+            thread,
+            sender_id: MY_ID,
+            sender_name: MY_NAME.into(),
+            text: String::new(),
+            timestamp_ms: now_ms(),
+            outgoing: true,
+            pending: true,
+            failed: false,
+            attachments: vec![attachment.clone()],
+            reply_to: reply_to.clone(),
+            ..Default::default()
+        };
+        self.emit(UiEvent::MessagesUpserted {
+            thread,
+            messages: vec![pending],
+        });
+        self.fire(Action::Upload {
+            thread,
+            otid,
+            attachment,
+            reply_to,
+            total,
+            step: 0,
+        });
+    }
+
+    /// The quote shown above a reply to `id`.
+    fn quote(&self, thread: ThreadKey, id: &str) -> Option<ReplyTo> {
+        let t = self.threads.iter().find(|t| t.summary.key == thread)?;
+        t.messages.iter().find(|m| m.id == id).map(quote_of)
+    }
+
+    /// Change a message of a demo chat and send the new version to the UI.
+    fn change_message(&mut self, thread: ThreadKey, id: &str, f: impl FnOnce(&mut ChatMessage)) {
+        let Some(t) = self.thread_mut(thread) else {
+            return;
+        };
+        let Some(m) = t.messages.iter_mut().find(|m| m.id == id) else {
+            return;
+        };
+        f(m);
+        let m = m.clone();
+        self.emit(UiEvent::MessagesUpserted {
+            thread,
+            messages: vec![m],
+        });
     }
 
     fn begin_login(&mut self) {
@@ -424,10 +564,15 @@ impl Demo {
                 t.summary.unread = false;
                 let messages = t.messages.clone();
                 let summary = t.summary.clone();
+                let receipts = t.receipts.clone();
                 self.emit(UiEvent::ThreadsUpserted(vec![summary]));
                 self.emit(UiEvent::MessagesUpserted {
                     thread: key,
                     messages,
+                });
+                self.emit(UiEvent::ReadReceipts {
+                    thread: key,
+                    receipts,
                 });
             }
             Action::OlderDone(key) => {
@@ -455,17 +600,19 @@ impl Demo {
                 otid,
                 text,
                 attachments,
+                reply_to,
                 fail,
-            } => self.finish_send(thread, otid, text, attachments, fail),
+            } => self.finish_send(thread, otid, text, attachments, reply_to, fail),
             Action::Upload {
                 thread,
                 otid,
                 attachment,
+                reply_to,
                 total,
                 step,
             } => {
                 if !self.connected {
-                    self.finish_send(thread, otid, String::new(), Vec::new(), true);
+                    self.finish_send(thread, otid, String::new(), Vec::new(), None, true);
                     return;
                 }
                 self.emit(UiEvent::UploadProgress {
@@ -479,6 +626,7 @@ impl Demo {
                         thread,
                         otid,
                         attachment,
+                        reply_to,
                         total,
                         step: step + 1,
                     }
@@ -488,10 +636,49 @@ impl Demo {
                         otid,
                         text: String::new(),
                         attachments: vec![attachment],
+                        reply_to,
                         fail: false,
                     }
                 };
                 self.after(Duration::from_millis(150), next);
+            }
+            Action::Seen(key) => {
+                let ts = now_ms();
+                let Some(t) = self.thread_mut(key) else {
+                    return;
+                };
+                for r in &mut t.receipts {
+                    r.watermark_ms = r.watermark_ms.max(ts);
+                }
+                let receipts = t.receipts.clone();
+                self.emit(UiEvent::ReadReceipts {
+                    thread: key,
+                    receipts,
+                });
+            }
+            Action::TypingStart(key, who) => self.typing(key, who, true),
+            Action::Answer { thread, who, mine } => {
+                self.answering.retain(|k| *k != thread);
+                self.typing(thread, who, false);
+                if !self.connected {
+                    return;
+                }
+                // Sometimes a reaction to our message, sometimes a quote of it.
+                let roll = self.rng.below(3);
+                if roll == 0 {
+                    let emoji = ["\u{2764}", "\u{1f606}", "\u{1f44d}"][self.rng.below(3)];
+                    let name = self.person(thread, who);
+                    self.change_message(thread, &mine, |m| {
+                        m.reactions.retain(|r| r.actor_id != who);
+                        m.reactions.push(Reaction {
+                            actor_id: who,
+                            actor_name: name,
+                            emoji: emoji.into(),
+                        });
+                    });
+                }
+                let quote = (roll == 1).then(|| self.quote(thread, &mine)).flatten();
+                self.incoming_in(thread, Some(who), quote);
             }
             Action::Incoming => {
                 if self.connected {
@@ -529,6 +716,7 @@ impl Demo {
         otid: String,
         text: String,
         attachments: Vec<AttachmentSummary>,
+        reply_to: Option<ReplyTo>,
         fail: bool,
     ) {
         if fail {
@@ -561,6 +749,8 @@ impl Demo {
             pending: false,
             failed: false,
             attachments,
+            reply_to,
+            ..Default::default()
         };
         t.messages.push(msg.clone());
         t.summary.snippet = snippet_for(t.lang, false, &msg);
@@ -574,7 +764,7 @@ impl Demo {
         self.emit(UiEvent::SendResult {
             thread,
             otid,
-            result: Ok(mid),
+            result: Ok(mid.clone()),
         });
         self.emit(UiEvent::ThreadsUpserted(vec![summary]));
 
@@ -591,32 +781,84 @@ impl Demo {
                     "Session expired: Facebook logged this session out. Log in again.".into(),
                 )));
             }
+            _ if self.open == Some(thread) && !self.answering.contains(&thread) => {
+                // The other side reads it, types for a while and answers.
+                let Some(t) = self.thread_mut(thread) else {
+                    return;
+                };
+                let who = t.people[0].0;
+                self.answering.push(thread);
+                self.after(Duration::from_millis(1_200), Action::Seen(thread));
+                self.after(Duration::from_millis(2_400), Action::TypingStart(thread, who));
+                self.after(
+                    Duration::from_millis(6_500),
+                    Action::Answer {
+                        thread,
+                        who,
+                        mine: mid,
+                    },
+                );
+            }
             _ => {}
         }
+    }
+
+    fn person(&self, thread: ThreadKey, id: i64) -> String {
+        self.threads
+            .iter()
+            .find(|t| t.summary.key == thread)
+            .and_then(|t| t.people.iter().find(|p| p.0 == id))
+            .map(|p| p.1.clone())
+            .unwrap_or_default()
+    }
+
+    fn typing(&mut self, thread: ThreadKey, who: i64, typing: bool) {
+        let name = self.person(thread, who);
+        self.emit(UiEvent::Typing {
+            thread,
+            user_id: who,
+            name,
+            typing,
+        });
     }
 
     fn incoming(&mut self) {
         let candidates: Vec<usize> = (0..self.threads.len())
             .filter(|&i| !self.threads[i].summary.encrypted)
+            .filter(|&i| !self.answering.contains(&self.threads[i].summary.key))
             .collect();
+        if candidates.is_empty() {
+            return;
+        }
         let idx = candidates[self.rng.below(candidates.len())];
+        let key = self.threads[idx].summary.key;
+        self.incoming_in(key, None, None);
+    }
+
+    /// A new message from someone in a chat (`who`, or anyone), maybe quoting a message.
+    fn incoming_in(&mut self, key: ThreadKey, who: Option<i64>, quote: Option<ReplyTo>) {
+        let Some(idx) = self.threads.iter().position(|t| t.summary.key == key) else {
+            return;
+        };
         let mid = self.mid();
         let open = self.open;
         let ts = now_ms();
         let (who, text, attachment) = {
             let t = &self.threads[idx];
-            let who = t.people[self.rng.below(t.people.len())].clone();
+            let who = who
+                .and_then(|id| t.people.iter().find(|p| p.0 == id).cloned())
+                .unwrap_or_else(|| t.people[self.rng.below(t.people.len())].clone());
             let pool = if t.lang == Lang::Vi {
                 VI_LINES
             } else {
                 EN_LINES
             };
             let text = pool[self.rng.below(pool.len())].to_string();
-            let attachment = (self.rng.below(6) == 0).then(|| photo(t.lang, &mut self.rng));
+            let attachment = (quote.is_none() && self.rng.below(6) == 0)
+                .then(|| photo(t.lang, &mut self.rng));
             (who, text, attachment)
         };
         let t = &mut self.threads[idx];
-        let key = t.summary.key;
         let (text, attachments) = match attachment {
             Some(a) => (String::new(), vec![a]),
             None => (text, Vec::new()),
@@ -633,18 +875,29 @@ impl Demo {
             pending: false,
             failed: false,
             attachments,
+            reply_to: quote,
+            ..Default::default()
         };
         t.messages.push(msg.clone());
         t.summary.snippet = snippet_for(t.lang, t.summary.is_group, &msg);
         t.summary.last_activity_ms = ts;
         t.summary.unread = open != Some(key);
+        // Writing a message means having read the chat.
+        if let Some(r) = t.receipts.iter_mut().find(|r| r.user_id == who.0) {
+            r.watermark_ms = ts;
+        }
         let summary = t.summary.clone();
+        let receipts = t.receipts.clone();
         tracing::debug!(thread = key, "demo incoming message");
         self.emit(UiEvent::MessagesUpserted {
             thread: key,
             messages: vec![msg],
         });
         self.emit(UiEvent::ThreadsUpserted(vec![summary]));
+        self.emit(UiEvent::ReadReceipts {
+            thread: key,
+            receipts,
+        });
     }
 
     fn incoming_delay(&mut self) -> Duration {
@@ -691,6 +944,7 @@ impl Demo {
                 people,
                 messages: Vec::new(),
                 older: Vec::new(),
+                receipts: Vec::new(),
             };
             if spec.encrypted {
                 t.summary.snippet = match spec.lang {
@@ -718,17 +972,33 @@ impl Demo {
                     pending: false,
                     failed: false,
                     attachments: vec![voice_message(t.lang, 9, 7)],
+                    ..Default::default()
                 };
                 page.push(voice);
             }
             page.push(last);
+            self.decorate(&t, &mut page);
             let mut oldest = page.first().map_or(last_ts, |m| m.timestamp_ms);
             t.messages = page;
             for _ in 0..OLDER_PAGES {
-                let older = self.random_page(&t, oldest, PAGE_SIZE);
+                let mut older = self.random_page(&t, oldest, PAGE_SIZE);
+                self.decorate(&t, &mut older);
                 oldest = older.first().map_or(oldest, |m| m.timestamp_ms);
                 t.older.insert(0, older);
             }
+            // Everyone has read the chat up to the end, except in chats with news
+            // for us... and in every third one, where our last message waits.
+            let latest = t.messages.last().map_or(last_ts, |m| m.timestamp_ms);
+            let read_up_to = if i % 3 == 1 { latest - 1 } else { latest };
+            t.receipts = t
+                .people
+                .iter()
+                .map(|(id, name)| ReadReceipt {
+                    user_id: *id,
+                    name: name.clone(),
+                    watermark_ms: read_up_to,
+                })
+                .collect();
             out.push(t);
         }
         out
@@ -765,6 +1035,7 @@ impl Demo {
             pending: false,
             failed: false,
             attachments,
+            ..Default::default()
         }
     }
 
@@ -818,10 +1089,86 @@ impl Demo {
                 pending: false,
                 failed: false,
                 attachments,
+                ..Default::default()
             });
         }
         out.reverse();
         out
+    }
+}
+
+impl Demo {
+    /// Sprinkle reactions, quotes and edits over a page of made-up messages.
+    fn decorate(&mut self, t: &DemoThread, page: &mut [ChatMessage]) {
+        const EMOJI: [&str; 6] = [
+            "\u{2764}",
+            "\u{1f606}",
+            "\u{1f62e}",
+            "\u{1f622}",
+            "\u{1f620}",
+            "\u{1f44d}",
+        ];
+        for i in 0..page.len() {
+            if page[i].text.is_empty() && page[i].attachments.is_empty() {
+                continue;
+            }
+            if self.rng.below(5) == 0 {
+                let n = 1 + self.rng.below(t.people.len().min(3));
+                for k in 0..n {
+                    let (actor_id, actor_name) = if k == 0 && !page[i].outgoing {
+                        (MY_ID, "You".to_string())
+                    } else {
+                        t.people[self.rng.below(t.people.len())].clone()
+                    };
+                    if page[i].reactions.iter().any(|r| r.actor_id == actor_id) {
+                        continue;
+                    }
+                    let emoji = EMOJI[self.rng.below(EMOJI.len())].to_string();
+                    page[i].reactions.push(Reaction {
+                        actor_id,
+                        actor_name,
+                        emoji,
+                    });
+                }
+            }
+            if i >= 2 && self.rng.below(9) == 0 {
+                let j = i - 1 - self.rng.below(i.min(4));
+                let q = quote_of(&page[j]);
+                page[i].reply_to = Some(q);
+            }
+            if page[i].outgoing && !page[i].text.is_empty() && self.rng.below(12) == 0 {
+                page[i].edited = true;
+            }
+        }
+    }
+}
+
+/// What a reply shows of the message it quotes.
+fn quote_of(m: &ChatMessage) -> ReplyTo {
+    let text = if m.unsent {
+        "Unsent message".to_string()
+    } else if !m.text.is_empty() {
+        m.text.clone()
+    } else {
+        match m.attachments.first().map(|a| a.kind) {
+            Some(AttachmentKind::Image) => "Photo",
+            Some(AttachmentKind::Video) => "Video",
+            Some(AttachmentKind::Audio) => "Voice message",
+            Some(AttachmentKind::Sticker) => "Sticker",
+            Some(_) => "Attachment",
+            None => "Message",
+        }
+        .to_string()
+    };
+    ReplyTo {
+        message_id: m.id.clone(),
+        sender_id: m.sender_id,
+        sender_name: if m.outgoing {
+            "You".to_string()
+        } else {
+            m.sender_name.clone()
+        },
+        text,
     }
 }
 
