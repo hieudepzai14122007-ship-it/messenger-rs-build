@@ -49,6 +49,11 @@ prost = "0.14"
 base64 = "0.23"
 flate2 = "1.1"
 
+[dev-dependencies]
+# Independent Ed25519 verifier for the XEdDSA cross-check in the Signal tests
+# (already in Cargo.lock: nothing new to download).
+ring = "0.17"
+
 [profile.release]
 lto = true
 codegen-units = 1
