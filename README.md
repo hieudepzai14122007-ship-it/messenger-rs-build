@@ -26,9 +26,10 @@ Most 1:1 chats on Messenger have been end-to-end encrypted since late 2023. See
 
 ## Download
 
-Every push is built by GitHub Actions. Open the repository's *Actions* tab, pick
-the latest *build-native* run, and download the artifact for your system from the
-bottom of the page:
+Builds are made by GitHub Actions when asked (not on every push, to save Actions
+minutes): open the repository's *Actions* tab, pick *build-native*, then *Run
+workflow*. Pushing a `native-v*` tag builds too. When the run is done, download the
+artifact for your system from the bottom of its page:
 
 - `messenger-native-x86_64-pc-windows-msvc`: Windows 10/11 (`messenger-native.exe`)
 - `messenger-native-aarch64-apple-darwin`: Apple silicon Macs

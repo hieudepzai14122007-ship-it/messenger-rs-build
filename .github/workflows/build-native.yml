@@ -1,10 +1,11 @@
 name: build-native
 
+# Not on every push: the repository is private, so runs use the account's Actions
+# minutes (macOS and Windows minutes count several times over). Start a build from
+# the Actions tab (Run workflow), or push a native-v* tag.
 on:
   push:
-    branches: ["**"]
     tags: ["native-v*"]
-  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -51,8 +52,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-0 libgl1-mesa-dev libwayland-dev libasound2-dev
 
-      # Every target matches its runner's host, so the tests can run.
+      # Tests once, on the cheapest runner: the code under test is the same on all three.
       - name: Test
+        if: runner.os == 'Linux'
         run: cargo test --release --target ${{ matrix.target }}
 
       - name: Build
