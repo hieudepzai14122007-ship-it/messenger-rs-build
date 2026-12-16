@@ -1,11 +1,11 @@
 name: build-native
 
-# Not on every push: the repository is private, so runs use the account's Actions
-# minutes (macOS and Windows minutes count several times over). Start a build from
-# the Actions tab (Run workflow), or push a native-v* tag.
+# The repository is public, so GitHub-hosted runs cost no Actions minutes.
 on:
   push:
+    branches: ["**"]
     tags: ["native-v*"]
+  pull_request:
   workflow_dispatch:
 
 permissions:
