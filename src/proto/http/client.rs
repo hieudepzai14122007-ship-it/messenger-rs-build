@@ -462,7 +462,13 @@ impl HttpClient {
                 }
                 // Go shouldCopyHeaderOnRedirect: drop credentials when leaving the initial host.
                 let same_site = match (next.host_str(), initial.host_str()) {
-                    (Some(d), Some(i)) => is_domain_or_subdomain(d, i),
+                    // ponytail: www.facebook.com redirects to web.facebook.com (a sibling, not a
+                    // subdomain), so treat every facebook.com host as the same site.
+                    (Some(d), Some(i)) => {
+                        is_domain_or_subdomain(d, i)
+                            || (is_domain_or_subdomain(d, "facebook.com")
+                                && is_domain_or_subdomain(i, "facebook.com"))
+                    }
                     _ => false,
                 };
                 if !same_site {
