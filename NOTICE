@@ -12,5 +12,17 @@ Copyright (C) Tulir Asokan and the mautrix-meta contributors and licensed under
 the GNU Affero General Public License v3.0. The port follows its protocol
 behaviour; any bugs in the port are ours.
 
+The encrypted-chat code in src/e2ee/ is a Rust port of parts of:
+
+- whatsmeow (https://github.com/tulir/whatsmeow), Copyright (C) Tulir Asokan,
+  licensed under the Mozilla Public License 2.0: the binary stanza encoding,
+  the Noise handshake and socket, the protobuf schemas and the client logic.
+  The files ported from it remain available under the MPL-2.0 as well
+  (https://mozilla.org/MPL/2.0/); the MPL-2.0 allows distributing them as part
+  of this AGPL-3.0 work.
+- libsignal-protocol-go (https://github.com/tulir/libsignal-protocol-go),
+  Copyright (C) the libsignal-protocol-go authors, licensed under the GNU
+  General Public License v3.0: the Signal protocol in src/e2ee/signal/.
+
 This project is not affiliated with, endorsed by or connected to Meta Platforms,
 Inc. "Facebook" and "Messenger" are trademarks of Meta Platforms, Inc.

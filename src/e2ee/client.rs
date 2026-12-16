@@ -1,0 +1,1023 @@
+//! The encrypted-chat client: one connection to the chat server, the stanzas
+//! that keep it alive and acknowledged, decryption of incoming messages and
+//! encryption of outgoing ones for every device of every participant.
+//!
+//! Ported from whatsmeow (`client.go`, `message.go`, `receipt.go`,
+//! `prekeys.go`, `sendfb.go`, `keepalive.go`, `connectionevents.go`,
+//! `notification.go`; MPL-2.0). Reconnecting is the caller's job: when the
+//! connection ends, [`Event::Disconnected`] says why and the client is spent.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use prost::Message as _;
+use tokio::sync::{Mutex, mpsc, oneshot};
+use tracing::{debug, info, warn};
+
+use super::binary::{self, GROUP_SERVER, Jid, MESSENGER_SERVER, Node};
+use super::convert::{self, Draft, FB_MESSAGE_VERSION, Incoming};
+use super::device::Sessionless;
+use super::pb::wa6;
+use super::signal::{self, Ciphertext, PreKeyBundle, ProtocolAddress, SenderKeyName};
+use super::socket::{ConnectOptions, NoiseSocket, SocketError, SocketEvent};
+use super::stanza::{self, MessageInfo};
+use super::store::DeviceStore;
+use crate::proto::http::useragent::{BROWSER_NAME, OS_NAME, USER_AGENT};
+
+/// How long the server gets to answer an info query or a sent message.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(75);
+const KEEPALIVE_MIN_MS: u64 = 20_000;
+const KEEPALIVE_MAX_MS: u64 = 30_000;
+const KEEPALIVE_DEADLINE: Duration = Duration::from_secs(10);
+/// Prekeys topped up after connecting when the server has fewer than this.
+const MIN_PRE_KEYS: u64 = 5;
+const WANTED_PRE_KEYS: usize = 50;
+/// The first upload of a new device fills the server's stock.
+const INITIAL_PRE_KEYS: usize = 812;
+/// Nack codes (whatsmeow `receipt.go`).
+const NACK_PARSING_ERROR: u32 = 487;
+const NACK_UNRECOGNIZED_STANZA: u32 = 488;
+const NACK_INVALID_PROTOBUF: u32 = 491;
+
+pub type SharedStore = Arc<StdMutex<DeviceStore>>;
+
+/// Who logs in and where.
+#[derive(Clone)]
+pub struct LoginInfo {
+    pub fbid: String,
+    /// The crypto auth token from the Messenger page (or a refresh).
+    pub cat: String,
+    /// The page's client revision, sent as the app version.
+    pub client_revision: u32,
+    pub url: String,
+    /// Messenger's web origin.
+    pub origin: String,
+}
+
+impl std::fmt::Debug for LoginInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoginInfo")
+            .field("fbid", &self.fbid)
+            .field("url", &self.url)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ClientError {
+    #[error("this device is not registered for encrypted chats yet")]
+    NotRegistered,
+    #[error(transparent)]
+    Socket(#[from] SocketError),
+    #[error("the encrypted chat connection is closed")]
+    Closed,
+    #[error("the encrypted chat server did not answer in time")]
+    Timeout,
+    #[error("{0}")]
+    Server(String),
+    #[error("{0}")]
+    Stanza(#[from] stanza::StanzaError),
+    #[error("encryption failed: {0}")]
+    Signal(#[from] signal::Error),
+    #[error("{0}")]
+    Unsupported(&'static str),
+}
+
+/// Why the connection ended.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DisconnectReason {
+    /// The network dropped or the server closed the socket: reconnect.
+    Connection(String),
+    /// The server refused the login with this code. 413/414 mean the crypto
+    /// auth token expired or is invalid (refresh it); 401/403/406 mean this
+    /// device was logged out (register again).
+    Failure { code: u32, message: String },
+    /// A `<stream:error>` (code 515 asks for a plain reconnect).
+    StreamError(String),
+    /// The keepalive went unanswered.
+    KeepaliveTimeout,
+    /// [`Client::close`] was called.
+    Closed,
+}
+
+impl DisconnectReason {
+    pub fn cat_invalid(&self) -> bool {
+        matches!(
+            self,
+            Self::Failure {
+                code: 413 | 414,
+                ..
+            }
+        )
+    }
+
+    pub fn logged_out(&self) -> bool {
+        matches!(
+            self,
+            Self::Failure {
+                code: 401 | 403 | 406,
+                ..
+            }
+        )
+    }
+}
+
+/// What the client reports.
+#[derive(Debug)]
+pub enum Event {
+    /// Logged in; messages flow.
+    Connected,
+    Disconnected(DisconnectReason),
+    Message {
+        info: MessageInfo,
+        message: Incoming,
+    },
+    /// A message we could not decrypt (sent before this device existed, or a
+    /// broken session; the sender's device is asked to try again).
+    Undecryptable {
+        info: MessageInfo,
+        error: String,
+    },
+    /// Delivery (`read: false`) or read receipts from `sender` in `chat`.
+    Receipt {
+        chat: Jid,
+        sender: Jid,
+        ids: Vec<String>,
+        read: bool,
+        timestamp: i64,
+    },
+    /// The device store changed and should be saved.
+    StoreChanged,
+}
+
+/// A message the server accepted.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sent {
+    pub id: String,
+    /// Server time, Unix seconds (ours when the server gives none).
+    pub timestamp: i64,
+}
+
+struct Inner {
+    socket: NoiseSocket,
+    store: SharedStore,
+    own: Jid,
+    events: mpsc::UnboundedSender<Event>,
+    waiters: StdMutex<HashMap<String, oneshot::Sender<Node>>>,
+    id_prefix: String,
+    counter: AtomicU64,
+    closed: AtomicBool,
+    /// One send at a time: sessions and sender keys advance per message.
+    send_lock: Mutex<()>,
+    /// Devices per user, until a device notification says otherwise.
+    devices: StdMutex<HashMap<String, Vec<Jid>>>,
+    /// Retry receipts sent per message id (give up after a few).
+    retries: StdMutex<HashMap<String, u32>>,
+}
+
+/// Cheap to clone; all clones share the connection.
+#[derive(Clone)]
+pub struct Client {
+    inner: Arc<Inner>,
+}
+
+fn now_secs() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+/// The login payload Messenger's web client sends (mautrix-meta `getClientPayload`).
+pub fn client_payload(login: &LoginInfo, device: u16) -> wa6::ClientPayload {
+    wa6::ClientPayload {
+        username: login.fbid.parse().ok(),
+        passive: Some(false),
+        user_agent: Some(wa6::UserAgent {
+            platform: Some(wa6::Platform::BlueWeb as i32),
+            app_version: Some(wa6::AppVersion {
+                primary: Some(302),
+                secondary: Some(0),
+                tertiary: Some(login.client_revision),
+            }),
+            mcc: Some("000".into()),
+            mnc: Some("000".into()),
+            os_version: Some(String::new()),
+            manufacturer: Some(OS_NAME.into()),
+            device: Some(BROWSER_NAME.into()),
+            os_build_number: Some(String::new()),
+            release_channel: Some(wa6::ReleaseChannel::Release as i32),
+            locale_language_iso_639_1: Some("en".into()),
+            locale_country_iso_3166_1_alpha_2: Some("en".into()),
+        }),
+        connect_type: Some(wa6::ConnectType::WifiUnknown as i32),
+        connect_reason: Some(wa6::ConnectReason::UserActivated as i32),
+        device: Some(u32::from(device)),
+        product: Some(wa6::Product::Messenger as i32),
+        fb_cat: Some(login.cat.clone().into_bytes()),
+        fb_user_agent: Some(USER_AGENT.as_bytes().to_vec()),
+        pull: Some(true),
+    }
+}
+
+/// The Signal address of a device.
+pub fn address_of(jid: &Jid) -> ProtocolAddress {
+    ProtocolAddress::new(jid.signal_address_user(), u32::from(jid.device))
+}
+
+fn bundle_of(b: &stanza::Bundle) -> PreKeyBundle {
+    PreKeyBundle {
+        registration_id: b.registration_id,
+        device_id: u32::from(b.jid.device),
+        pre_key: b.pre_key,
+        signed_pre_key_id: b.signed_pre_key.0,
+        signed_pre_key: b.signed_pre_key.1,
+        signed_pre_key_signature: b.signed_pre_key.2,
+        identity_key: b.identity,
+    }
+}
+
+impl Client {
+    /// Connect and log in. Events, starting with [`Event::Connected`] once the
+    /// server accepts us, arrive on `events`.
+    pub async fn connect(
+        login: &LoginInfo,
+        store: SharedStore,
+        events: mpsc::UnboundedSender<Event>,
+    ) -> Result<Self, ClientError> {
+        let (device, noise_key) = {
+            let s = store.lock().expect("device store lock");
+            (
+                s.wa_device_id.ok_or(ClientError::NotRegistered)?,
+                s.keys.noise_private,
+            )
+        };
+        let payload = client_payload(login, device).encode_to_vec();
+        let verify =
+            |key: &[u8; 32], msg: &[u8], sig: &[u8; 64]| signal::verify_signature(key, msg, sig);
+        let (socket, frames) = NoiseSocket::connect(
+            ConnectOptions {
+                url: &login.url,
+                origin: &login.origin,
+                user_agent: USER_AGENT,
+                noise_key,
+                client_payload: payload,
+            },
+            &verify,
+        )
+        .await?;
+        let mut prefix = [0u8; 2];
+        rand::fill(&mut prefix);
+        let mut own = Jid::new(login.fbid.clone(), MESSENGER_SERVER);
+        own.device = device;
+        let client = Client {
+            inner: Arc::new(Inner {
+                socket,
+                store,
+                own,
+                events,
+                waiters: StdMutex::new(HashMap::new()),
+                id_prefix: format!("{}.{}-", prefix[0], prefix[1]),
+                counter: AtomicU64::new(0),
+                closed: AtomicBool::new(false),
+                send_lock: Mutex::new(()),
+                devices: StdMutex::new(HashMap::new()),
+                retries: StdMutex::new(HashMap::new()),
+            }),
+        };
+        tokio::spawn(client.clone().read_loop(frames));
+        Ok(client)
+    }
+
+    /// Our own device JID, `fbid.N@msgr`.
+    pub fn own_jid(&self) -> &Jid {
+        &self.inner.own
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.inner.closed.load(Ordering::Relaxed)
+    }
+
+    pub async fn close(&self) {
+        self.inner.closed.store(true, Ordering::Relaxed);
+        self.inner.socket.close().await;
+    }
+
+    fn emit(&self, event: Event) {
+        let _ = self.inner.events.send(event);
+    }
+
+    fn next_id(&self) -> String {
+        let n = self.inner.counter.fetch_add(1, Ordering::Relaxed) + 1;
+        format!("{}{n}", self.inner.id_prefix)
+    }
+
+    async fn send_node(&self, node: &Node) -> Result<(), ClientError> {
+        debug!(stanza = %node, "Sending encrypted chat stanza");
+        self.inner.socket.send(&binary::marshal(node)).await?;
+        Ok(())
+    }
+
+    /// Send a stanza and wait for the response with the same id.
+    async fn request(&self, id: &str, node: &Node, timeout: Duration) -> Result<Node, ClientError> {
+        let (tx, rx) = oneshot::channel();
+        self.inner
+            .waiters
+            .lock()
+            .expect("waiters lock")
+            .insert(id.to_owned(), tx);
+        if let Err(e) = self.send_node(node).await {
+            self.inner.waiters.lock().expect("waiters lock").remove(id);
+            return Err(e);
+        }
+        let resp = tokio::time::timeout(timeout, rx).await;
+        self.inner.waiters.lock().expect("waiters lock").remove(id);
+        match resp {
+            Ok(Ok(node)) => match stanza::iq_error(&node) {
+                Some(e) => Err(ClientError::Server(e)),
+                None => Ok(node),
+            },
+            Ok(Err(_)) => Err(ClientError::Closed),
+            Err(_) => Err(ClientError::Timeout),
+        }
+    }
+
+    async fn iq(&self, build: impl FnOnce(&str) -> Node) -> Result<Node, ClientError> {
+        let id = self.next_id();
+        let node = build(&id);
+        self.request(&id, &node, REQUEST_TIMEOUT).await
+    }
+
+    async fn read_loop(self, mut frames: mpsc::Receiver<SocketEvent>) {
+        let keepalive = tokio::spawn(self.clone().keepalive_loop());
+        let reason = loop {
+            match frames.recv().await {
+                Some(SocketEvent::Frame(frame)) => match binary::unmarshal(&frame) {
+                    Ok(node) => {
+                        if let Some(reason) = self.handle(node).await {
+                            break reason;
+                        }
+                    }
+                    Err(e) => warn!(error = %e, "Undecodable encrypted chat stanza"),
+                },
+                Some(SocketEvent::Closed(reason)) => break DisconnectReason::Connection(reason),
+                None => break DisconnectReason::Connection("connection ended".into()),
+            }
+        };
+        keepalive.abort();
+        let reason = if self.inner.closed.swap(true, Ordering::Relaxed)
+            && matches!(reason, DisconnectReason::Connection(_))
+        {
+            DisconnectReason::Closed
+        } else {
+            reason
+        };
+        self.inner.socket.close().await;
+        // Fail every pending request.
+        self.inner.waiters.lock().expect("waiters lock").clear();
+        info!(?reason, "Encrypted chat connection ended");
+        self.emit(Event::Disconnected(reason));
+    }
+
+    async fn keepalive_loop(self) {
+        loop {
+            let jitter = {
+                let mut b = [0u8; 8];
+                rand::fill(&mut b);
+                u64::from_le_bytes(b) % (KEEPALIVE_MAX_MS - KEEPALIVE_MIN_MS)
+            };
+            tokio::time::sleep(Duration::from_millis(KEEPALIVE_MIN_MS + jitter)).await;
+            let id = self.next_id();
+            match self
+                .request(&id, &stanza::ping(&id), KEEPALIVE_DEADLINE)
+                .await
+            {
+                Ok(_) => {}
+                Err(ClientError::Timeout) => {
+                    warn!("Encrypted chat keepalive timed out");
+                    // Closing the socket ends the read loop, which reports it.
+                    self.inner.socket.close().await;
+                    return;
+                }
+                Err(_) => return,
+            }
+        }
+    }
+
+    /// Handle one stanza; `Some` ends the connection.
+    async fn handle(&self, node: Node) -> Option<DisconnectReason> {
+        if let Some(id) = stanza::response_id(&node) {
+            let waiter = self.inner.waiters.lock().expect("waiters lock").remove(id);
+            if let Some(tx) = waiter {
+                let _ = tx.send(node);
+                return None;
+            }
+        }
+        match node.tag.as_str() {
+            "success" => {
+                info!("Encrypted chats connected");
+                let client = self.clone();
+                tokio::spawn(async move { client.after_login().await });
+            }
+            "failure" => {
+                let code = node.attr_u64("reason").unwrap_or(0) as u32;
+                let message = node.attr_str("message").unwrap_or_default().to_owned();
+                return Some(DisconnectReason::Failure { code, message });
+            }
+            "stream:error" => {
+                let code = node.attr_str("code").unwrap_or_default();
+                let conflict = node.child("conflict").and_then(|c| c.attr_str("type"));
+                return Some(DisconnectReason::StreamError(match conflict {
+                    Some(t) => format!("{code} conflict {t}"),
+                    None => code.to_owned(),
+                }));
+            }
+            "iq" => {
+                // The server pings us too.
+                if matches!(node.attr_str("type"), Some("get" | "set"))
+                    && node.attr_str("xmlns") == Some("urn:xmpp:ping")
+                {
+                    let _ = self.send_node(&stanza::iq_result(&node)).await;
+                }
+            }
+            "message" => self.handle_message(&node).await,
+            "receipt" => self.handle_receipt(&node).await,
+            "notification" => self.handle_notification(&node).await,
+            "call" => {
+                let _ = self.send_node(&stanza::ack(&node, None)).await;
+            }
+            "ib" | "ack" | "presence" | "chatstate" => {}
+            other => debug!(tag = other, "Ignoring encrypted chat stanza"),
+        }
+        None
+    }
+
+    /// whatsmeow `handleConnectSuccess`: top up prekeys, go active.
+    async fn after_login(&self) {
+        if let Err(e) = self.ensure_pre_keys().await {
+            warn!(error = %e, "Could not upload encrypted chat prekeys");
+        }
+        let active = self
+            .iq(|id| stanza::iq(id, "passive", "set", vec![Node::new("active")]))
+            .await;
+        if let Err(e) = active {
+            warn!(error = %e, "Could not mark the encrypted chat connection active");
+        }
+        self.emit(Event::Connected);
+    }
+
+    async fn ensure_pre_keys(&self) -> Result<(), ClientError> {
+        let resp = self.iq(stanza::prekey_count).await?;
+        let server_count = stanza::parse_prekey_count(&resp).unwrap_or(0);
+        let local = self
+            .inner
+            .store
+            .lock()
+            .expect("store lock")
+            .uploaded_pre_key_count();
+        debug!(server_count, local, "Encrypted chat prekeys");
+        if server_count < MIN_PRE_KEYS || local < MIN_PRE_KEYS as usize {
+            let initial = server_count == 0 && local == 0;
+            self.upload_pre_keys(if initial {
+                INITIAL_PRE_KEYS
+            } else {
+                WANTED_PRE_KEYS
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn upload_pre_keys(&self, count: usize) -> Result<(), ClientError> {
+        let (keys, registration, identity, signed) = {
+            let mut s = self.inner.store.lock().expect("store lock");
+            let keys = s.pre_keys_to_upload(count);
+            let k = &s.keys;
+            (
+                keys,
+                k.registration_id,
+                k.identity_public,
+                (
+                    k.signed_pre_key_id,
+                    k.signed_pre_key_public,
+                    k.signed_pre_key_signature,
+                ),
+            )
+        };
+        self.emit(Event::StoreChanged);
+        info!(count = keys.len(), "Uploading encrypted chat prekeys");
+        self.iq(|id| {
+            stanza::prekey_upload(
+                id,
+                registration,
+                &identity,
+                &keys,
+                (signed.0, &signed.1, &signed.2),
+            )
+        })
+        .await?;
+        self.inner
+            .store
+            .lock()
+            .expect("store lock")
+            .mark_uploaded(&keys);
+        self.emit(Event::StoreChanged);
+        Ok(())
+    }
+
+    async fn handle_notification(&self, node: &Node) {
+        let _ = self.send_node(&stanza::ack(node, None)).await;
+        match node.attr_str("type") {
+            Some("encrypt") => {
+                if let Some(count) = node.child("count").and_then(|c| c.attr_u64("value")) {
+                    if count < MIN_PRE_KEYS {
+                        let client = self.clone();
+                        tokio::spawn(async move {
+                            if let Err(e) = client.upload_pre_keys(WANTED_PRE_KEYS).await {
+                                warn!(error = %e, "Could not upload encrypted chat prekeys");
+                            }
+                        });
+                    }
+                } else if node.child("identity").is_some()
+                    && let Some(from) = node.attr_jid("from")
+                {
+                    // Their keys changed (new phone, reinstall): start over with them.
+                    info!(user = %from.user, "Encrypted chat identity changed");
+                    self.inner
+                        .store
+                        .lock()
+                        .expect("store lock")
+                        .forget_user(&from.user);
+                    self.emit(Event::StoreChanged);
+                }
+            }
+            Some("devices" | "fbid:devices") => {
+                if let Some(from) = node.attr_jid("from") {
+                    self.inner
+                        .devices
+                        .lock()
+                        .expect("devices lock")
+                        .remove(&from.user);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    async fn handle_receipt(&self, node: &Node) {
+        let _ = self.send_node(&stanza::ack(node, None)).await;
+        let kind = node.attr_str("type").unwrap_or_default();
+        let (Some(from), Some(id)) = (node.attr_jid("from"), node.attr_str("id")) else {
+            return;
+        };
+        let (chat, sender) = match from.server.as_str() {
+            GROUP_SERVER => (
+                from.clone(),
+                node.attr_jid("participant").unwrap_or_default(),
+            ),
+            _ => (from.to_non_ad(), from.clone()),
+        };
+        let mut ids = vec![id.to_owned()];
+        if let Some(list) = node.child("list") {
+            ids.extend(
+                list.children_by_tag("item")
+                    .filter_map(|i| i.attr_str("id"))
+                    .map(str::to_owned),
+            );
+        }
+        let read = match kind {
+            "" | "delivery" => false,
+            "read" | "read-self" => true,
+            "retry" => {
+                // The recipient could not decrypt something we sent; resending
+                // needs a copy of the message, which this client does not keep.
+                debug!(?ids, "Retry receipt for an encrypted message");
+                return;
+            }
+            _ => return,
+        };
+        self.emit(Event::Receipt {
+            chat,
+            sender,
+            ids,
+            read,
+            timestamp: node.attr_i64("t").unwrap_or_else(now_secs),
+        });
+    }
+
+    async fn handle_message(&self, node: &Node) {
+        let info = match stanza::parse_message_info(node, &self.inner.own.user) {
+            Ok(info) => info,
+            Err(e) => {
+                warn!(error = %e, "Unparseable encrypted message");
+                let _ = self
+                    .send_node(&stanza::ack(node, Some(NACK_PARSING_ERROR)))
+                    .await;
+                return;
+            }
+        };
+        let encs: Vec<&Node> = node.children_by_tag("enc").collect();
+        if encs.is_empty() {
+            if node.child("unavailable").is_some() {
+                self.emit(Event::Undecryptable {
+                    info,
+                    error: "the message is not available on this device".into(),
+                });
+                let _ = self.send_node(&stanza::ack(node, None)).await;
+            } else {
+                let _ = self
+                    .send_node(&stanza::ack(node, Some(NACK_UNRECOGNIZED_STANZA)))
+                    .await;
+            }
+            return;
+        }
+
+        let mut protobuf_failed = false;
+        for enc in encs {
+            let result = self.decrypt_one(&info, enc);
+            self.emit(Event::StoreChanged);
+            match result {
+                Ok(Some(message)) => {
+                    protobuf_failed = false;
+                    if message.content.is_some() {
+                        self.emit(Event::Message {
+                            info: info.clone(),
+                            message,
+                        });
+                    }
+                }
+                Ok(None) => {}
+                Err(DecryptError::Duplicate) => {
+                    debug!(id = %info.id, "Ignoring an already decrypted message");
+                }
+                Err(DecryptError::Protobuf(e)) => {
+                    warn!(id = %info.id, error = %e, "Undecodable encrypted message");
+                    protobuf_failed = true;
+                }
+                Err(DecryptError::Signal(e)) => {
+                    warn!(id = %info.id, sender = %info.sender, error = %e, "Could not decrypt a message");
+                    self.emit(Event::Undecryptable {
+                        info: info.clone(),
+                        error: e.to_string(),
+                    });
+                    self.send_retry_receipt(node, &info).await;
+                    let _ = self.send_node(&stanza::ack(node, None)).await;
+                    return;
+                }
+            }
+        }
+        let reply = if protobuf_failed {
+            stanza::ack(node, Some(NACK_INVALID_PROTOBUF))
+        } else {
+            stanza::delivery_receipt(node, info.from_me)
+        };
+        let _ = self.send_node(&reply).await;
+    }
+
+    /// Decrypt one `<enc>` child. `Ok(None)`: nothing to show (unknown type).
+    fn decrypt_one(
+        &self,
+        info: &MessageInfo,
+        enc: &Node,
+    ) -> Result<Option<Incoming>, DecryptError> {
+        let Some(ciphertext) = enc.content_bytes() else {
+            return Ok(None);
+        };
+        let version = enc.attr_u64("v").unwrap_or(2);
+        let address = address_of(&info.sender);
+        let mut store = self.inner.store.lock().expect("store lock");
+        let plaintext = match enc.attr_str("type") {
+            Some("pkmsg") if enc.attr_str("state") == Some("false") => {
+                signal::decrypt_prekey(&mut Sessionless(&mut store), &address, ciphertext)
+            }
+            Some("pkmsg") => signal::decrypt_prekey(&mut *store, &address, ciphertext),
+            Some("msg") => signal::decrypt_whisper(&mut *store, &address, ciphertext),
+            Some("skmsg") if info.is_group => {
+                let name = SenderKeyName::new(info.chat.to_string(), address.clone());
+                signal::group::decrypt(&mut *store, &name, ciphertext)
+            }
+            other => {
+                warn!(enc_type = ?other, "Unhandled encrypted message type");
+                return Ok(None);
+            }
+        }
+        .map_err(|e| match e {
+            signal::Error::DuplicateMessage => DecryptError::Duplicate,
+            e => DecryptError::Signal(e),
+        })?;
+        if version != u64::from(FB_MESSAGE_VERSION) {
+            // Version 2 is WhatsApp's own message format, which Messenger chats do not use.
+            return Err(DecryptError::Protobuf(format!(
+                "unsupported message version {version}"
+            )));
+        }
+        let message =
+            convert::decode(&plaintext).map_err(|e| DecryptError::Protobuf(e.to_string()))?;
+        if let Some((group, skdm)) = &message.sender_key
+            && info.is_group
+        {
+            let name = SenderKeyName::new(info.chat.to_string(), address);
+            if let Err(e) = signal::group::process_distribution_message(&mut *store, &name, skdm) {
+                warn!(%group, error = %e, "Bad sender key from a group member");
+            }
+        }
+        Ok(Some(message))
+    }
+
+    /// Ask the sender's device to encrypt the message again (whatsmeow
+    /// `sendRetryReceipt`); from the second try on, include our keys so it
+    /// can start a fresh session.
+    async fn send_retry_receipt(&self, node: &Node, info: &MessageInfo) {
+        let count = {
+            let mut retries = self.inner.retries.lock().expect("retries lock");
+            let n = retries.entry(info.id.clone()).or_insert(0);
+            *n += 1;
+            *n
+        };
+        if count >= 5 {
+            return;
+        }
+        let keys = if count > 1 {
+            let mut s = self.inner.store.lock().expect("store lock");
+            let (id, public) = s.pre_keys_to_upload(1)[0];
+            let k = &s.keys;
+            Some(Node::new("keys").children(vec![
+                Node::new("type").bytes(vec![signal::DJB_TYPE]),
+                Node::new("identity").bytes(k.identity_public.to_vec()),
+                Node::new("key").children(vec![
+                    Node::new("id").bytes(id.to_be_bytes()[1..].to_vec()),
+                    Node::new("value").bytes(public.to_vec()),
+                ]),
+                Node::new("skey").children(vec![
+                    Node::new("id").bytes(k.signed_pre_key_id.to_be_bytes()[1..].to_vec()),
+                    Node::new("value").bytes(k.signed_pre_key_public.to_vec()),
+                    Node::new("signature").bytes(k.signed_pre_key_signature.to_vec()),
+                ]),
+                // Messenger devices have no account signature: an empty identity.
+                Node::new("device-identity").bytes(empty_device_identity()),
+            ]))
+        } else {
+            None
+        };
+        let registration = self
+            .inner
+            .store
+            .lock()
+            .expect("store lock")
+            .keys
+            .registration_id;
+        let mut receipt = stanza::delivery_receipt(node, false).attr("type", "retry");
+        let mut retry = Node::new("retry")
+            .attr("count", count.to_string())
+            .attr("id", info.id.as_str())
+            .attr("v", "1");
+        if let Some(t) = node.attrs.get("t") {
+            retry = retry.attr("t", t.clone());
+        }
+        let mut children = vec![
+            retry,
+            Node::new("registration").bytes(registration.to_be_bytes().to_vec()),
+        ];
+        children.extend(keys);
+        receipt = receipt.children(children);
+        if let Err(e) = self.send_node(&receipt).await {
+            warn!(error = %e, "Could not send a retry receipt");
+        }
+    }
+
+    /// Devices of these users (cached), minus this device.
+    async fn devices_of(&self, users: &[Jid]) -> Result<Vec<Jid>, ClientError> {
+        let mut out = Vec::new();
+        let mut missing = Vec::new();
+        {
+            let cache = self.inner.devices.lock().expect("devices lock");
+            for u in users {
+                match cache.get(&u.user) {
+                    Some(d) => out.extend(d.iter().cloned()),
+                    None => missing.push(u.to_non_ad()),
+                }
+            }
+        }
+        for chunk in missing.chunks(15) {
+            let resp = self.iq(|id| stanza::fb_devices_query(id, chunk)).await?;
+            let found = stanza::parse_fb_devices(&resp)?;
+            let mut cache = self.inner.devices.lock().expect("devices lock");
+            for u in chunk {
+                let theirs: Vec<Jid> = found.iter().filter(|d| d.user == u.user).cloned().collect();
+                cache.insert(u.user.clone(), theirs.clone());
+                out.extend(theirs);
+            }
+        }
+        out.retain(|d| *d != self.inner.own);
+        Ok(out)
+    }
+
+    /// Start sessions with devices we have none with.
+    async fn ensure_sessions(&self, devices: &[Jid]) -> Result<(), ClientError> {
+        let missing: Vec<Jid> = {
+            let s = self.inner.store.lock().expect("store lock");
+            devices
+                .iter()
+                .filter(|d| !s.has_session(&address_of(d)))
+                .cloned()
+                .collect()
+        };
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let resp = self.iq(|id| stanza::prekey_fetch(id, &missing)).await?;
+        let mut store = self.inner.store.lock().expect("store lock");
+        for bundle in stanza::parse_prekey_bundles(&resp)? {
+            match bundle {
+                Ok(b) => {
+                    let address = address_of(&b.jid);
+                    if let Err(e) =
+                        signal::process_prekey_bundle(&mut *store, &address, &bundle_of(&b))
+                    {
+                        warn!(device = %b.jid, error = %e, "Bad prekey bundle");
+                    }
+                }
+                Err(e) => warn!(error = %e, "No prekeys for a device"),
+            }
+        }
+        Ok(())
+    }
+
+    /// Encrypt and send `draft` to a one-to-one chat (`fbid@msgr`).
+    pub async fn send(&self, chat: &Jid, draft: &Draft<'_>) -> Result<Sent, ClientError> {
+        if chat.server != MESSENGER_SERVER {
+            return Err(ClientError::Unsupported(
+                "sending to encrypted group chats is not supported yet",
+            ));
+        }
+        let _guard = self.inner.send_lock.lock().await;
+        let id = stanza::new_message_id();
+        let mut franking_key = [0u8; 32];
+        rand::fill(&mut franking_key);
+        let chat_str = chat.to_string();
+        let out = convert::encode(
+            draft,
+            &chat_str,
+            franking_key,
+            chrono::Utc::now().timestamp_millis(),
+        );
+
+        let devices = self
+            .devices_of(&[chat.to_non_ad(), self.inner.own.to_non_ad()])
+            .await?;
+        self.ensure_sessions(&devices).await?;
+        let mut participants = Vec::with_capacity(devices.len());
+        {
+            let mut store = self.inner.store.lock().expect("store lock");
+            for device in &devices {
+                let address = address_of(device);
+                if !store.has_session(&address) {
+                    continue;
+                }
+                // Our other devices also learn which chat this went to.
+                let sent_to = (device.user == self.inner.own.user).then_some(chat_str.as_str());
+                let plaintext = convert::transport_for_device(&out.payload, sent_to, None);
+                match signal::encrypt(&mut *store, &address, &plaintext) {
+                    Ok(ct) => participants.push(stanza::encrypted_for(
+                        device,
+                        matches!(ct, Ciphertext::PreKey(_)),
+                        ct.into_bytes(),
+                        None,
+                        out.hide_on_failure,
+                    )),
+                    Err(e) => warn!(%device, error = %e, "Could not encrypt for a device"),
+                }
+            }
+        }
+        self.emit(Event::StoreChanged);
+        if participants.is_empty() {
+            return Err(ClientError::Server(
+                "none of the recipient's devices can receive encrypted messages".into(),
+            ));
+        }
+        let mut trace_id = [0u8; 16];
+        rand::fill(&mut trace_id);
+        let node = stanza::message(stanza::Envelope {
+            id: &id,
+            to: chat,
+            stanza_type: out.stanza_type,
+            edit: out.edit,
+            hide_on_failure: out.hide_on_failure,
+            participants,
+            franking_tag: &out.franking_tag,
+            trace_id,
+        });
+        let resp = self.request(&id, &node, REQUEST_TIMEOUT).await?;
+        if let Some(code) = resp.attr_u64("error") {
+            return Err(ClientError::Server(format!(
+                "the server refused the message ({code})"
+            )));
+        }
+        let expected = stanza::participant_hash(&{
+            let mut all = devices.clone();
+            all.push(self.inner.own.clone());
+            all
+        });
+        if resp.attr_str("phash").is_some_and(|p| p != expected) {
+            // Someone added or removed a device: look again next time.
+            self.inner
+                .devices
+                .lock()
+                .expect("devices lock")
+                .remove(&chat.user);
+        }
+        Ok(Sent {
+            id,
+            timestamp: resp.attr_i64("t").unwrap_or_else(now_secs),
+        })
+    }
+
+    /// Tell `sender` (in `chat`) that we read these messages.
+    pub async fn mark_read(
+        &self,
+        chat: &Jid,
+        sender: Option<&Jid>,
+        ids: &[String],
+    ) -> Result<(), ClientError> {
+        match stanza::read_receipt(chat, sender, ids, now_secs()) {
+            Some(node) => self.send_node(&node).await,
+            None => Ok(()),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum DecryptError {
+    Duplicate,
+    Signal(signal::Error),
+    Protobuf(String),
+}
+
+/// `ADVSignedDeviceIdentity` with an empty details field and zeroed
+/// signatures, which is what Messenger devices present (mautrix-meta).
+fn empty_device_identity() -> Vec<u8> {
+    let mut out = Vec::new();
+    // details (1): empty bytes.
+    out.extend_from_slice(&[0x0a, 0]);
+    // accountSignatureKey (2): 32 zero bytes; accountSignature (3) and deviceSignature (4): 64.
+    out.extend_from_slice(&[0x12, 32]);
+    out.extend_from_slice(&[0; 32]);
+    out.extend_from_slice(&[0x1a, 64]);
+    out.extend_from_slice(&[0; 64]);
+    out.extend_from_slice(&[0x22, 64]);
+    out.extend_from_slice(&[0; 64]);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn login() -> LoginInfo {
+        LoginInfo {
+            fbid: "100001".into(),
+            cat: "token".into(),
+            client_revision: 1_000_000_123,
+            url: String::new(),
+            origin: String::new(),
+        }
+    }
+
+    #[test]
+    fn login_payload_matches_the_web_client() {
+        let p = client_payload(&login(), 17);
+        assert_eq!(p.username, Some(100001));
+        assert_eq!(p.device, Some(17));
+        assert_eq!(p.product, Some(1));
+        assert_eq!(p.fb_cat.as_deref(), Some(&b"token"[..]));
+        assert_eq!(p.pull, Some(true));
+        assert_eq!(p.passive, Some(false));
+        let ua = p.user_agent.unwrap();
+        assert_eq!(ua.platform, Some(32));
+        assert_eq!(ua.app_version.unwrap().tertiary, Some(1_000_000_123));
+        assert_eq!(ua.device.as_deref(), Some(BROWSER_NAME));
+    }
+
+    #[test]
+    fn disconnect_reasons() {
+        let f = |code| DisconnectReason::Failure {
+            code,
+            message: String::new(),
+        };
+        assert!(f(413).cat_invalid() && f(414).cat_invalid() && !f(401).cat_invalid());
+        assert!(f(401).logged_out() && f(403).logged_out() && !f(503).logged_out());
+    }
+
+    #[test]
+    fn empty_device_identity_layout() {
+        let id = empty_device_identity();
+        assert_eq!(id.len(), 2 + 34 + 66 + 66);
+        assert_eq!(&id[..4], &[0x0a, 0, 0x12, 32]);
+    }
+
+    #[test]
+    fn addresses_use_the_device_number() {
+        let mut jid = Jid::new("100002", MESSENGER_SERVER);
+        jid.device = 9;
+        assert_eq!(address_of(&jid).to_string(), "100002:9");
+    }
+}

@@ -551,15 +551,13 @@ mod tests {
                 Node::new("keys").children(keys),
             ])
         };
-        let resp = Node::new("iq").children(vec![
-            Node::new("list").children(vec![
+        let resp = Node::new("iq").children(vec![Node::new("list").children(vec![
                 user(fb("100", 0), true),
                 user(fb("100", 4), false),
                 Node::new("user")
                     .attr("jid", fb("100", 5))
                     .children(vec![Node::new("error").attr("code", "404")]),
-            ]),
-        ]);
+            ])]);
         let resp = unmarshal(&marshal(&resp)).unwrap();
         let bundles = parse_prekey_bundles(&resp).unwrap();
         let first = bundles[0].as_ref().unwrap();
