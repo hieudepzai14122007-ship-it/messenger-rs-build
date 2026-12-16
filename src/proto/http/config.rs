@@ -125,15 +125,25 @@ pub struct PageConfig {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CurrentUserInitialData {
+    #[serde(deserialize_with = "crate::proto::null_default")]
     pub account_id: String,
+    #[serde(deserialize_with = "crate::proto::null_default")]
     pub user_id: String,
+    #[serde(deserialize_with = "crate::proto::null_default")]
     pub name: String,
+    #[serde(deserialize_with = "crate::proto::null_default")]
     pub short_name: String,
+    #[serde(deserialize_with = "crate::proto::null_default")]
     pub app_id: String,
+    #[serde(deserialize_with = "crate::proto::null_default")]
     pub non_facebook_user_id: String,
+    #[serde(deserialize_with = "crate::proto::null_default")]
     pub is_messenger_only_user: bool,
+    #[serde(deserialize_with = "crate::proto::null_default")]
     pub is_deactivated_allowed_on_messenger: bool,
+    #[serde(deserialize_with = "crate::proto::null_default")]
     pub is_business_person_account: bool,
+    #[serde(deserialize_with = "crate::proto::null_default")]
     pub is_facebook_work_account: bool,
 }
 
@@ -141,20 +151,35 @@ pub struct CurrentUserInitialData {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SiteData {
+    #[serde(deserialize_with = "crate::proto::null_default")]
     pub spin_r: i64,
+    #[serde(deserialize_with = "crate::proto::null_default")]
     pub spin_b: String,
+    #[serde(deserialize_with = "crate::proto::null_default")]
     pub spin_t: i64,
+    #[serde(deserialize_with = "crate::proto::null_default")]
     pub haste_session: String,
+    #[serde(deserialize_with = "crate::proto::null_default")]
     pub hsi: String,
+    #[serde(deserialize_with = "crate::proto::null_default")]
     pub pr: f64,
+    #[serde(deserialize_with = "crate::proto::null_default")]
     pub server_revision: i64,
+    #[serde(deserialize_with = "crate::proto::null_default")]
     pub client_revision: i64,
+    #[serde(deserialize_with = "crate::proto::null_default")]
     pub push_phase: String,
+    #[serde(deserialize_with = "crate::proto::null_default")]
     pub pkg_cohort: String,
+    #[serde(deserialize_with = "crate::proto::null_default")]
     pub comet_env: i64,
+    #[serde(deserialize_with = "crate::proto::null_default")]
     pub is_comet: bool,
+    #[serde(deserialize_with = "crate::proto::null_default")]
     pub spin: i64,
+    #[serde(deserialize_with = "crate::proto::null_default")]
     pub tier: String,
+    #[serde(deserialize_with = "crate::proto::null_default")]
     pub vip: String,
 }
 
@@ -162,14 +187,23 @@ pub struct SiteData {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MqttWebConfig {
+    #[serde(deserialize_with = "crate::proto::null_default")]
     pub app_id: i64,
+    #[serde(deserialize_with = "crate::proto::null_default")]
     pub capabilities: i64,
+    #[serde(deserialize_with = "crate::proto::null_default")]
     pub chat_visibility: bool,
+    #[serde(deserialize_with = "crate::proto::null_default")]
     pub client_capabilities: i64,
+    #[serde(deserialize_with = "crate::proto::null_default")]
     pub endpoint: String,
+    #[serde(deserialize_with = "crate::proto::null_default")]
     pub fbid: String,
+    #[serde(deserialize_with = "crate::proto::null_default")]
     pub host_name_override: String,
+    #[serde(deserialize_with = "crate::proto::null_default")]
     pub polling_endpoint: String,
+    #[serde(deserialize_with = "crate::proto::null_default")]
     pub subscribed_topics: Vec<String>,
 }
 
@@ -177,11 +211,17 @@ pub struct MqttWebConfig {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DgwWebConfig {
+    #[serde(deserialize_with = "crate::proto::null_default")]
     pub app_id: String,
+    #[serde(deserialize_with = "crate::proto::null_default")]
     pub app_version: String,
+    #[serde(deserialize_with = "crate::proto::null_default")]
     pub dgw_version: String,
+    #[serde(deserialize_with = "crate::proto::null_default")]
     pub endpoint: String,
+    #[serde(deserialize_with = "crate::proto::null_default")]
     pub fb_id: String,
+    #[serde(deserialize_with = "crate::proto::null_default")]
     pub auth_type: String,
 }
 
@@ -189,13 +229,21 @@ pub struct DgwWebConfig {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MessengerWebInitData {
+    #[serde(deserialize_with = "crate::proto::null_default")]
     pub account_key: String,
+    #[serde(deserialize_with = "crate::proto::null_default")]
     pub account_key_v2: String,
+    #[serde(deserialize_with = "crate::proto::null_default")]
     pub app_id: i64,
+    #[serde(deserialize_with = "crate::proto::null_default")]
     pub logout_token: String,
+    #[serde(deserialize_with = "crate::proto::null_default")]
     pub session_id: String,
+    #[serde(deserialize_with = "crate::proto::null_default")]
     pub user_id: String,
+    #[serde(deserialize_with = "crate::proto::null_default")]
     pub crypto_auth_token: String,
+    #[serde(deserialize_with = "crate::proto::null_default")]
     pub crypto_auth_token_expiration: i64,
 }
 
@@ -203,8 +251,11 @@ pub struct MessengerWebInitData {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SprinkleConfig {
+    #[serde(deserialize_with = "crate::proto::null_default")]
     pub param_name: String,
+    #[serde(deserialize_with = "crate::proto::null_default")]
     pub should_randomize: bool,
+    #[serde(deserialize_with = "crate::proto::null_default")]
     pub version: i64,
 }
 
@@ -212,8 +263,11 @@ pub struct SprinkleConfig {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SyncParams {
+    #[serde(deserialize_with = "crate::proto::null_default")]
     pub mailbox: String,
+    #[serde(deserialize_with = "crate::proto::null_default")]
     pub contact: String,
+    #[serde(deserialize_with = "crate::proto::null_default")]
     pub e2ee: String,
 }
 

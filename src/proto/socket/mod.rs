@@ -404,32 +404,26 @@ struct LsRequest<'a> {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct PublishResponse {
     // Server-pushed frames send `"request_id":null`; `default` alone only covers a missing key.
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "crate::proto::null_default")]
     pub request_id: i64,
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "crate::proto::null_default")]
     pub payload: String,
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "crate::proto::null_default")]
     pub sp: Vec<String>,
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "crate::proto::null_default")]
     #[allow(dead_code)] // part of the frame; not needed by the client
     pub target: i64,
-}
-
-fn null_default<'de, D, T>(d: D) -> Result<T, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de> + Default,
-{
-    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
 }
 
 #[cfg(test)]
 mod null_frame_test {
     use super::*;
     #[test]
-    fn null_request_id_parses() {
-        let r = PublishResponse::parse_frame(br#"{"request_id":null,"payload":"{}","sp":null}"#).unwrap();
-        assert_eq!((r.request_id, r.payload.as_str(), r.sp.len()), (0, "{}", 0));
+    fn null_fields_parse_as_defaults() {
+        let r = PublishResponse::parse_frame(br#"{"request_id":null,"payload":"{}","sp":null,"target":null}"#).unwrap();
+        assert_eq!((r.request_id, r.payload.as_str(), r.sp.len(), r.target), (0, "{}", 0, 0));
+        let r = PublishResponse::parse_frame(br#"{"request_id":7,"payload":null}"#).unwrap();
+        assert_eq!((r.request_id, r.payload.as_str()), (7, ""));
     }
 }
 

@@ -460,24 +460,15 @@ impl HttpClient {
                     headers.remove(header::CONTENT_TYPE);
                     headers.remove(header::CONTENT_LENGTH);
                 }
-                // Go shouldCopyHeaderOnRedirect: drop credentials when leaving the initial host.
-                let same_site = match (next.host_str(), initial.host_str()) {
-                    // ponytail: www.facebook.com redirects to web.facebook.com (a sibling, not a
-                    // subdomain), so treat every facebook.com host as the same site.
-                    (Some(d), Some(i)) => {
-                        is_domain_or_subdomain(d, i)
-                            || (is_domain_or_subdomain(d, "facebook.com")
-                                && is_domain_or_subdomain(i, "facebook.com"))
-                    }
-                    _ => false,
-                };
-                if !same_site {
-                    for h in [
-                        header::COOKIE,
-                        header::AUTHORIZATION,
-                        header::WWW_AUTHENTICATE,
-                    ] {
+                // Go shouldCopyHeaderOnRedirect, except that the Cookie header also follows
+                // www.<x> <-> web.<x> <-> m.<x> (Facebook sends www to web by region).
+                let (d, i) = (next.host_str().unwrap_or(""), initial.host_str().unwrap_or(""));
+                if !is_domain_or_subdomain(d, i) {
+                    for h in [header::AUTHORIZATION, header::WWW_AUTHENTICATE] {
                         headers.remove(h);
+                    }
+                    if !same_site_sibling(d, i) {
+                        headers.remove(header::COOKIE);
                     }
                 }
                 // Go refererForURL
@@ -632,6 +623,18 @@ fn is_domain_or_subdomain(sub: &str, parent: &str) -> bool {
             && sub.as_bytes()[sub.len() - parent.len() - 1] == b'.')
 }
 
+/// `www.x.com`, `web.x.com`, `m.x.com` and `x.com` count as one site.
+fn same_site_sibling(a: &str, b: &str) -> bool {
+    let base = |h: &str| {
+        ["www.", "web.", "m."]
+            .iter()
+            .find_map(|p| h.strip_prefix(p))
+            .unwrap_or(h)
+            .to_owned()
+    };
+    !a.is_empty() && base(a) == base(b)
+}
+
 fn redact_url(url: &str) -> String {
     url.split(['?', '#']).next().unwrap_or("").to_owned()
 }
@@ -775,6 +778,13 @@ mod tests {
         assert!(err.is_session_expired());
         assert!(is_domain_or_subdomain("www.facebook.com", "facebook.com"));
         assert!(!is_domain_or_subdomain("facebook.com", "www.facebook.com"));
+        // the www -> web redirect keeps cookies; other hosts do not
+        assert!(same_site_sibling("web.facebook.com", "www.facebook.com"));
+        assert!(same_site_sibling("m.facebook.com", "web.facebook.com"));
+        assert!(!same_site_sibling("evil-facebook.com", "www.facebook.com"));
+        assert!(!same_site_sibling("facebook.com.evil.com", "www.facebook.com"));
+        assert!(!same_site_sibling("l.facebook.com", "www.facebook.com"));
+        assert!(!same_site_sibling("", ""));
         assert!(!is_domain_or_subdomain("evilfacebook.com", "facebook.com"));
         assert_eq!(redact_url("https://a/b?x=1"), "https://a/b");
     }

@@ -167,16 +167,16 @@ pub type DependencyMap = HashMap<String, String>;
 /// `{"name": "insertMessage", "value": {"__dr": "<LSTable field name>"}}`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Dependency {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::proto::null_default")]
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::proto::null_default")]
     pub value: DependencyValue,
 }
 
 /// Go `DependencyValue` (lightspeed.go:143).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DependencyValue {
-    #[serde(rename = "__dr", default)]
+    #[serde(rename = "__dr", default, deserialize_with = "crate::proto::null_default")]
     pub reference_name: String,
 }
 
