@@ -9,6 +9,7 @@
 #![allow(dead_code)]
 
 pub mod binary;
+pub mod convert;
 pub mod noise;
 pub mod pb;
 pub mod register;
