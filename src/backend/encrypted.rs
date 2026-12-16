@@ -659,6 +659,22 @@ impl Backend {
         self.mapper.thread(thread).is_some_and(|t| t.is_group)
     }
 
+    /// The chat to send to, and for groups the members Messenger lists for it
+    /// (the encrypted-chat server's own list is preferred when it gives one).
+    fn send_target(&self, thread: ThreadKey) -> (Jid, Vec<Jid>) {
+        let is_group = self.is_group(thread);
+        let members = if is_group {
+            self.mapper
+                .others_in(thread)
+                .into_iter()
+                .map(|id| Jid::new(id.to_string(), MESSENGER_SERVER))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        (chat_jid(thread, is_group), members)
+    }
+
     /// Start encrypted chats for a session that just loaded its page.
     pub(super) fn start_encrypted(&mut self, seed: Seed, http: HttpClient) {
         self.kept = Kept::default();
@@ -962,7 +978,7 @@ impl Backend {
                 result,
             });
         };
-        let chat = chat_jid(thread, self.is_group(thread));
+        let (chat, members) = self.send_target(thread);
         let reply = reply_to.and_then(|id| self.mapper.message(thread, &id).map(target_of));
         let tx = self.internal_tx.clone();
         tokio::spawn(async move {
@@ -970,7 +986,7 @@ impl Backend {
                 text: &text,
                 reply_to: reply.as_ref(),
             };
-            let result = client.send(&chat, &draft).await.map_err(|e| {
+            let result = client.send(&chat, &draft, &members).await.map_err(|e| {
                 tracing::warn!(thread, error = %e, "sending an encrypted message failed");
                 e.to_string()
             });
@@ -1033,7 +1049,7 @@ impl Backend {
         let Some(target) = self.mapper.message(thread, change.target()).cloned() else {
             return;
         };
-        let chat = chat_jid(thread, self.is_group(thread));
+        let (chat, members) = self.send_target(thread);
         let target_ref = target_of(&target);
         let tx = self.internal_tx.clone();
         match change {
@@ -1053,7 +1069,7 @@ impl Backend {
                         target_from_me: from_me,
                         emoji: &emoji,
                     };
-                    if let Err(e) = client.send(&chat, &draft).await {
+                    if let Err(e) = client.send(&chat, &draft, &members).await {
                         tracing::warn!(thread, error = %e, "encrypted reaction failed");
                         let _ = tx.send(Internal::UndoReaction {
                             thread,
@@ -1077,7 +1093,7 @@ impl Backend {
                         target: &target_ref,
                         text: &text,
                     };
-                    if let Err(e) = client.send(&chat, &draft).await {
+                    if let Err(e) = client.send(&chat, &draft, &members).await {
                         tracing::warn!(thread, error = %e, "encrypted edit failed");
                         let _ = tx.send(Internal::Undo {
                             message: Box::new(before),
@@ -1097,7 +1113,7 @@ impl Backend {
                     let draft = Draft::Revoke {
                         target: &target_ref,
                     };
-                    if let Err(e) = client.send(&chat, &draft).await {
+                    if let Err(e) = client.send(&chat, &draft, &members).await {
                         tracing::warn!(thread, error = %e, "encrypted unsend failed");
                         let _ = tx.send(Internal::Undo {
                             message: Box::new(before),

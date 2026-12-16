@@ -748,6 +748,20 @@ impl Mapper {
         events
     }
 
+    /// The other people Messenger has listed in a chat (sorted ids, without us).
+    pub fn others_in(&self, thread: ThreadKey) -> Vec<i64> {
+        let mut out: Vec<i64> = self
+            .receipts
+            .get(&thread)
+            .into_iter()
+            .flat_map(HashMap::keys)
+            .copied()
+            .filter(|&id| id != self.me && id > 0)
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
     /// The other people's read positions in a chat, with their names.
     pub fn receipts_of(&self, thread: ThreadKey) -> Vec<ReadReceipt> {
         let mut out: Vec<ReadReceipt> = self

@@ -20,6 +20,7 @@ client uses.
 | 2b | Record, send and play voice messages | built, not yet tried with a real account |
 | 2c | Replies, reactions, paste images, seen and typing, unsend and edit, search in a chat | built, not yet tried with a real account |
 | 3 | End-to-end encrypted chats: read and send text, replies, reactions, edits, unsends, seen | built, not yet tried with a real account |
+| 3b | Send to end-to-end encrypted group chats | built, not yet tried with a real account |
 
 Most 1:1 chats on Messenger have been end-to-end encrypted since late 2023. See
 [Encrypted chats](#encrypted-chats) for what works in them and what does not yet.
@@ -191,7 +192,10 @@ Things to know:
   shown by name only (they can't be downloaded here yet), and none can be sent to an
   encrypted chat from this app yet (stickers too). Polls and other Messenger-only
   messages show a short notice.
-- Sending to encrypted *group* chats is not supported yet; reading them is.
+- Encrypted *group* chats work too. A group message is encrypted once with this
+  computer's own group key, and that key is sent to each member's devices with
+  it. When someone leaves the group, the app makes a new key, so they cannot read
+  what is sent after.
 - The typing indicator is not sent or shown in encrypted chats.
 - While the encrypted-chat connection is down, encrypted chats show a banner and the
   app retries in the background (*Retry now* in the status bar also retries it).

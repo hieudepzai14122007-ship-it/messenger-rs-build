@@ -426,9 +426,88 @@ pub fn transport_for_device(
     .encode_to_vec()
 }
 
+/// What each member device of a group gets in its pairwise message: no
+/// content, only our sender key for `group` (whatsmeow `sendGroupV3`). The
+/// content itself goes once to everyone, encrypted with that key.
+pub fn sender_key_transport(group: &str, skdm: &[u8]) -> Vec<u8> {
+    transport::MessageTransport {
+        payload: None,
+        protocol: Some(transport::Protocol {
+            integral: Some(transport::Integral {
+                padding: Some(random_padding()),
+                dsm: None,
+            }),
+            ancillary: Some(transport::Ancillary {
+                skdm: Some(transport::SenderKeyDistribution {
+                    group_id: Some(group.to_owned()),
+                    axolotl_sender_key_distribution_message: Some(skdm.to_vec()),
+                }),
+                device_list_metadata: None,
+            }),
+        }),
+    }
+    .encode_to_vec()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sender_key_transport_carries_only_the_key() {
+        let plain = sender_key_transport("55@g.us", &[1, 2, 3]);
+        let inc = decode(&plain).unwrap();
+        assert_eq!(inc.content, None);
+        assert_eq!(inc.sender_key, Some(("55@g.us".into(), vec![1, 2, 3])));
+    }
+
+    /// The two halves of a group send, as a member device sees them: our key
+    /// in its pairwise message, then the message encrypted once with that key.
+    #[test]
+    fn group_send_reads_back_with_the_distributed_key() {
+        use crate::e2ee::signal::{
+            self, IdentityKeyPair, InMemoryStore, ProtocolAddress, SenderKeyName,
+        };
+        let new_store = || InMemoryStore::new(IdentityKeyPair::generate(), 1);
+        let (mut sender, mut member) = (new_store(), new_store());
+        let name = SenderKeyName::new("55@g.us", ProtocolAddress::new("100001", 7));
+        let reply_to = MessageRef {
+            id: "3EB0OLD".into(),
+            sender: "100002@msgr".into(),
+        };
+
+        for (i, text) in ["first (^_^)", "second \\o/"].into_iter().enumerate() {
+            let out = encode(
+                &Draft::Text {
+                    text,
+                    reply_to: (i == 1).then_some(&reply_to),
+                },
+                "55@g.us",
+                [3; 32],
+                0,
+            );
+            let skdm = signal::group::create_distribution_message(&mut sender, &name).unwrap();
+            let skmsg = signal::group::encrypt(
+                &mut sender,
+                &name,
+                &transport_for_device(&out.payload, None, None),
+            )
+            .unwrap();
+
+            // Pairwise part: only the key, no content to show.
+            let pairwise = decode(&sender_key_transport("55@g.us", &skdm)).unwrap();
+            assert_eq!(pairwise.content, None);
+            let (group, key) = pairwise.sender_key.unwrap();
+            assert_eq!(group, "55@g.us");
+            signal::group::process_distribution_message(&mut member, &name, &key).unwrap();
+
+            // Group part: everyone decrypts the same bytes.
+            let plain = signal::group::decrypt(&mut member, &name, &skmsg).unwrap();
+            let inc = decode(&plain).unwrap();
+            assert_eq!(inc.content, Some(Content::Text(text.into())));
+            assert_eq!(inc.reply_to.is_some(), i == 1);
+        }
+    }
 
     fn round_trip(draft: Draft<'_>) -> (Outgoing, Incoming) {
         let out = encode(&draft, "100002@msgr", [7; 32], 1_700_000_000_000);

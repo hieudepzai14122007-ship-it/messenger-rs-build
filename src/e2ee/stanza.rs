@@ -309,6 +309,45 @@ pub fn encrypted_for(
         .children(vec![enc.bytes(ciphertext)])
 }
 
+/// Ask a group for its members (whatsmeow `getGroupInfo`): `<iq xmlns="w:g2"
+/// to="id@g.us"><query request="interactive"/></iq>`.
+pub fn group_info_query(id: &str, group: &Jid) -> Node {
+    Node::new("iq")
+        .attr("id", id)
+        .attr("xmlns", "w:g2")
+        .attr("type", "get")
+        .attr("to", group.to_non_ad())
+        .children(vec![Node::new("query").attr("request", "interactive")])
+}
+
+/// The members (`fbid@msgr`, no device) of a [`group_info_query`] answer.
+pub fn parse_group_members(resp: &Node) -> Result<Vec<Jid>, StanzaError> {
+    let Some(group) = resp.child("group") else {
+        return err("group info without a group");
+    };
+    let mut members: Vec<Jid> = group
+        .children_by_tag("participant")
+        .filter_map(|p| p.attr_jid("jid"))
+        .map(|j| j.to_non_ad())
+        .collect();
+    members.sort_by(|a, b| a.user.cmp(&b.user));
+    members.dedup();
+    if members.is_empty() {
+        return err("group info without members");
+    }
+    Ok(members)
+}
+
+/// The group-wide ciphertext of a group message, encrypted once with our
+/// sender key: `<enc v="3" type="skmsg">` (whatsmeow `sendGroupV3`).
+pub fn sender_key_enc(ciphertext: Vec<u8>, hide: bool) -> Node {
+    let mut enc = Node::new("enc").attr("v", "3").attr("type", "skmsg");
+    if hide {
+        enc = enc.attr("decrypt-fail", "hide");
+    }
+    enc.bytes(ciphertext)
+}
+
 /// The `<message>` envelope around per-device ciphertexts (whatsmeow `prepareMessageNodeV3`).
 pub struct Envelope<'a> {
     pub id: &'a str,
@@ -320,6 +359,9 @@ pub struct Envelope<'a> {
     pub franking_tag: &'a [u8],
     /// Random 16 bytes identifying the send for Meta's tracing.
     pub trace_id: [u8; 16],
+    /// Group messages: the devices it went to (`phash`) and the sender-key
+    /// ciphertext everyone decrypts; the per-device parts carry only our key.
+    pub group: Option<(String, Node)>,
 }
 
 pub fn message(e: Envelope<'_>) -> Node {
@@ -329,6 +371,13 @@ pub fn message(e: Envelope<'_>) -> Node {
         .attr("to", e.to);
     if let Some(edit) = e.edit {
         node = node.attr("edit", edit);
+    }
+    let (phash, skmsg) = match e.group {
+        Some((phash, skmsg)) => (Some(phash), Some(skmsg)),
+        None => (None, None),
+    };
+    if let Some(phash) = phash {
+        node = node.attr("phash", phash);
     }
     let mut content = vec![Node::new("participants").children(e.participants)];
     if e.hide_on_failure {
@@ -340,6 +389,7 @@ pub fn message(e: Envelope<'_>) -> Node {
     content.push(
         Node::new("trace").children(vec![Node::new("request_id").bytes(e.trace_id.to_vec())]),
     );
+    content.extend(skmsg);
     node.children(content)
 }
 
@@ -615,8 +665,11 @@ mod tests {
             participants: vec![encrypted_for(&fb("100", 2), true, vec![1, 2], None, true)],
             franking_tag: &[7; 32],
             trace_id: [1; 16],
+            group: None,
         });
         let node = unmarshal(&marshal(&node)).unwrap();
+        assert_eq!(node.attr_str("phash"), None);
+        assert!(node.children_by_tag("enc").next().is_none());
         let enc = node.child_path(&["participants", "to", "enc"]).unwrap();
         assert_eq!(enc.attr_str("type"), Some("pkmsg"));
         assert_eq!(enc.attr_str("v"), Some("3"));
@@ -631,6 +684,65 @@ mod tests {
                 .content_bytes(),
             Some(&[7u8; 32][..])
         );
+    }
+
+    #[test]
+    fn group_message_envelope() {
+        let group = Jid::new("555", GROUP_SERVER);
+        let node = message(Envelope {
+            id: "3EB0Y",
+            to: &group,
+            stanza_type: "text",
+            edit: None,
+            hide_on_failure: false,
+            participants: vec![encrypted_for(&fb("100", 2), false, vec![1], None, false)],
+            franking_tag: &[7; 32],
+            trace_id: [1; 16],
+            group: Some(("2:abcdefgh".into(), sender_key_enc(vec![9, 9], false))),
+        });
+        let node = unmarshal(&marshal(&node)).unwrap();
+        assert_eq!(node.attr_jid("to"), Some(group));
+        assert_eq!(node.attr_str("phash"), Some("2:abcdefgh"));
+        // The group-wide ciphertext sits beside the per-device ones, last.
+        let last = node.get_children().last().unwrap();
+        assert_eq!(last.tag, "enc");
+        assert_eq!(last.attr_str("type"), Some("skmsg"));
+        assert_eq!(last.attr_str("v"), Some("3"));
+        assert_eq!(last.attr_str("decrypt-fail"), None);
+        assert_eq!(last.content_bytes(), Some(&[9u8, 9][..]));
+        let enc = node.child_path(&["participants", "to", "enc"]).unwrap();
+        assert_eq!(enc.attr_str("type"), Some("msg"));
+    }
+
+    #[test]
+    fn group_info_query_and_members() {
+        let group = Jid::new("555", GROUP_SERVER);
+        let q = unmarshal(&marshal(&group_info_query("q1", &group))).unwrap();
+        assert_eq!(q.attr_str("xmlns"), Some("w:g2"));
+        assert_eq!(q.attr_str("type"), Some("get"));
+        assert_eq!(q.attr_jid("to"), Some(group.clone()));
+        assert_eq!(
+            q.child("query").unwrap().attr_str("request"),
+            Some("interactive")
+        );
+
+        let resp = Node::new("iq").attr("type", "result").children(vec![
+            Node::new("group").attr("id", "555").children(vec![
+                Node::new("participant").attr("jid", fb("300", 0)),
+                Node::new("participant")
+                    .attr("jid", fb("100", 4))
+                    .attr("type", "admin"),
+                Node::new("participant").attr("jid", fb("300", 0)),
+            ]),
+        ]);
+        let resp = unmarshal(&marshal(&resp)).unwrap();
+        assert_eq!(
+            parse_group_members(&resp).unwrap(),
+            [fb("100", 0), fb("300", 0)]
+        );
+        assert!(parse_group_members(&Node::new("iq")).is_err());
+        let empty = Node::new("iq").children(vec![Node::new("group")]);
+        assert!(parse_group_members(&empty).is_err());
     }
 
     #[test]

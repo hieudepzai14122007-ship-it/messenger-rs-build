@@ -191,6 +191,12 @@ impl DeviceStore {
         format!("{group}\n{sender}")
     }
 
+    /// Drop one sender's key for a group; for our own, the next group message
+    /// makes a new one (after someone left, so they cannot read on).
+    pub fn forget_sender_key(&mut self, group: &str, sender: &str) {
+        self.sender_keys.remove(&Self::sender_key_id(group, sender));
+    }
+
     /// Forget every session and identity of one user (all their devices),
     /// e.g. after the server says their identity changed.
     pub fn forget_user(&mut self, user: &str) {
