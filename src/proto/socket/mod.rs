@@ -403,15 +403,34 @@ struct LsRequest<'a> {
 /// A response frame: `payload` is a JSON string with the `steps`, `sp` its dependencies.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct PublishResponse {
-    #[serde(default)]
+    // Server-pushed frames send `"request_id":null`; `default` alone only covers a missing key.
+    #[serde(default, deserialize_with = "null_default")]
     pub request_id: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub payload: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub sp: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     #[allow(dead_code)] // part of the frame; not needed by the client
     pub target: i64,
+}
+
+fn null_default<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
+
+#[cfg(test)]
+mod null_frame_test {
+    use super::*;
+    #[test]
+    fn null_request_id_parses() {
+        let r = PublishResponse::parse_frame(br#"{"request_id":null,"payload":"{}","sp":null}"#).unwrap();
+        assert_eq!((r.request_id, r.payload.as_str(), r.sp.len()), (0, "{}", 0));
+    }
 }
 
 impl PublishResponse {
