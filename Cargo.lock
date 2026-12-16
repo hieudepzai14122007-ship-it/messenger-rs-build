@@ -2096,6 +2096,7 @@ dependencies = [
  "rand",
  "reqwest",
  "rfd",
+ "ring",
  "serde",
  "serde_json",
  "sha2",
