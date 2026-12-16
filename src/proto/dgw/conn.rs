@@ -26,7 +26,7 @@ use url::Url;
 use super::DgwError;
 use super::frames::{Frame, MAX_FRAME_LENGTH, encode_frames};
 
-pub(super) type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
+pub(crate) type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 /// MX `AckTimeout`.
 pub const ACK_TIMEOUT: Duration = Duration::from_secs(5);
@@ -515,7 +515,7 @@ async fn connect_tunnel(proxy: &str, host: &str, port: u16) -> Result<TcpStream,
 
 /// Dial the gateway: TCP (directly or through an HTTP CONNECT tunnel), TLS for `wss://`, then
 /// the WebSocket upgrade with `headers`.
-pub(super) async fn dial(
+pub(crate) async fn dial(
     url: &str,
     headers: &[(&'static str, String)],
     proxy: &ProxySetting,

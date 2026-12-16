@@ -9,4 +9,8 @@
 #![allow(dead_code)]
 
 pub mod binary;
+pub mod noise;
+pub mod pb;
+pub mod register;
 pub mod signal;
+pub mod socket;

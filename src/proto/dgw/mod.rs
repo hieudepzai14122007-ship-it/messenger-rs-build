@@ -30,6 +30,8 @@ pub use frames::{
     DrainReason, EndOfDataReason, Frame, FrameError, FrameType, MAX_ACK_ID, MAX_STREAM_ID,
     StreamId, decode_message, encode_frames,
 };
+// The encrypted-chat socket dials the same way (headers, HTTPS proxy).
+pub(crate) use conn::{ProxySetting, WsStream, dial};
 pub use socket::{Socket, SocketOptions, StreamInit};
 pub use streams::PersistentStream;
 
