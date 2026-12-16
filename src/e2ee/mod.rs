@@ -15,3 +15,4 @@ pub mod pb;
 pub mod register;
 pub mod signal;
 pub mod socket;
+pub mod store;
