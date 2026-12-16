@@ -36,6 +36,18 @@ rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
 opus-pure = "0.2.6"
 symphonia = { version = "0.6.1", default-features = false, features = ["aac", "isomp4", "mp3", "ogg", "vorbis", "wav", "pcm"] }
 cpal = "0.18.2"
+# end-to-end encrypted chats: Signal protocol, Noise handshake, binary stanzas
+curve25519-dalek = "5.1"
+aes = "0.9"
+cbc = { version = "0.2", features = ["alloc", "block-padding"] }
+aes-gcm = "0.11"
+ctr = "0.10"
+hmac = "0.13"
+sha2 = "0.11"
+hkdf = "0.13"
+prost = "0.14"
+base64 = "0.23"
+flate2 = "1.1"
 
 [profile.release]
 lto = true

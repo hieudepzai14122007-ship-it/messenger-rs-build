@@ -8,6 +8,7 @@
 
 mod audio;
 mod backend;
+mod e2ee;
 mod model;
 mod proto;
 mod ui;
