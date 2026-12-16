@@ -43,8 +43,7 @@ impl App {
                 // always finds a chat.
                 let chat_open = self
                     .selected
-                    .and_then(|k| self.store.thread(k))
-                    .is_some_and(|t| !t.encrypted);
+                    .is_some_and(|k| self.store.thread(k).is_some());
                 let focus_search = ui.input_mut(|i| {
                     (!chat_open
                         && i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::F)))

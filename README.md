@@ -19,11 +19,10 @@ client uses.
 | 2 | Send and view photos and videos | built, not yet tried with a real account |
 | 2b | Record, send and play voice messages | built, not yet tried with a real account |
 | 2c | Replies, reactions, paste images, seen and typing, unsend and edit, search in a chat | built, not yet tried with a real account |
-| 3 | End-to-end encrypted 1:1 chats | planned |
+| 3 | End-to-end encrypted chats: read and send text, replies, reactions, edits, unsends, seen | built, not yet tried with a real account |
 
-Most 1:1 chats on Messenger have been end-to-end encrypted since late 2023. Until
-stage 3, those chats show in the list with a lock and a notice, and cannot be read
-or answered here. Group chats (unless you turned encryption on for them) work.
+Most 1:1 chats on Messenger have been end-to-end encrypted since late 2023. See
+[Encrypted chats](#encrypted-chats) for what works in them and what does not yet.
 
 ## Download
 
@@ -77,7 +76,8 @@ Logging out of Facebook in the browser also ends the session.
   send shows a plain tile until Messenger returns its thumbnail.
 - Photos and videos you open are downloaded to a `media` folder next to
   `session.json`. *Log out* deletes that folder too.
-- Files cannot be sent in end-to-end encrypted chats yet (stage 3).
+- Photos, videos and files cannot be sent to end-to-end encrypted chats yet, and
+  the ones people send there are shown by name only (see [Encrypted chats](#encrypted-chats)).
 
 On Linux the file picker uses the desktop portal (`xdg-desktop-portal`), or
 `zenity` when there is no portal. Dropping files onto the window works on X11 but
@@ -101,7 +101,7 @@ not yet under Wayland (the windowing library does not support it there): use the
   app itself: everything is Rust, with no ffmpeg or system codecs.
 - The ones you record are kept in a `voice` folder inside the `media` folder until
   you log out, so a failed send can be retried.
-- Voice messages cannot be sent in end-to-end encrypted chats yet (stage 3).
+- Voice messages cannot be sent to end-to-end encrypted chats yet.
   Voice and video *calls* are not supported.
 
 The first time you record, your system may ask whether the app can use the microphone:
@@ -155,12 +155,46 @@ Hover over a message to see three buttons next to it: **react**, **reply** and
 
 ![Searching a chat (demo data)](docs/screenshots/search.png)
 
-None of this works in end-to-end encrypted chats yet (they come in stage 3).
+All of this works in end-to-end encrypted chats too, except the typing indicator.
 Search only looks through messages the app has loaded; Messenger's own search of a
 whole chat's history is not used.
 
 In the demo (`--demo`), send a message in an open chat and the other side will
 read it, type, and answer, sometimes quoting you or reacting.
+
+## Encrypted chats
+
+End-to-end encrypted chats (a lock next to the name) work like the others: read and
+send messages, reply, react, edit, unsend, see who read what, search.
+
+![An encrypted chat (demo data)](docs/screenshots/encrypted-chat.png)
+
+How it works: the first time you log in, the app makes its own encryption keys and
+registers this computer as one of your account's devices, the way messenger.com
+does in a browser (it may show up as a new device in your account's settings).
+It then keeps a second connection open to Messenger's encrypted-chat server. The
+encryption is the Signal protocol, written in Rust in this app; messages are
+encrypted on this computer for every device of the people in the chat (and for
+your other devices).
+
+Things to know:
+
+- **Only messages that arrive after this computer was set up can be read.** The
+  server keeps no readable history of encrypted chats: older messages were encrypted
+  for your other devices only. A message that can't be decrypted shows a notice
+  instead (the sender's device is asked to send it again, which sometimes works).
+- Encrypted messages are kept on this computer in the `e2ee` folder next to
+  `session.json` (readable only by you), along with this computer's keys. *Log out*
+  deletes that folder: the keys are gone and old encrypted messages can't be read
+  here again. Logging in with another account also starts over.
+- Photos, videos, voice messages and files that people send in encrypted chats are
+  shown by name only (they can't be downloaded here yet), and none can be sent to an
+  encrypted chat from this app yet (stickers too). Polls and other Messenger-only
+  messages show a short notice.
+- Sending to encrypted *group* chats is not supported yet; reading them is.
+- The typing indicator is not sent or shown in encrypted chats.
+- While the encrypted-chat connection is down, encrypted chats show a banner and the
+  app retries in the background (*Retry now* in the status bar also retries it).
 
 ## Logs
 

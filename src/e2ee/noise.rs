@@ -277,7 +277,7 @@ pub struct HandshakeResult {
 /// Signature check for the certificate chain: `(public key, message, signature)`.
 /// XEdDSA over Curve25519; passed in so this module does not depend on the
 /// Signal code and tests can substitute their own scheme.
-pub type VerifyFn<'a> = &'a dyn Fn(&[u8; 32], &[u8], &[u8; 64]) -> bool;
+pub type VerifyFn<'a> = &'a (dyn Fn(&[u8; 32], &[u8], &[u8; 64]) -> bool + Sync);
 
 impl ClientHandshake {
     /// Start the handshake; returns the state and the `ClientHello` message to send.

@@ -17,12 +17,13 @@ pub struct ThreadSummary {
     pub last_activity_ms: i64,
     pub unread: bool,
     pub is_group: bool,
-    /// End-to-end encrypted 1:1 chat. Not supported until stage 3: shown read-only with a notice.
+    /// End-to-end encrypted chat: its messages travel through the encrypted-chat
+    /// server and are kept on this computer (the server keeps no history of them).
     pub encrypted: bool,
     pub picture_url: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum AttachmentKind {
     Image,
     Video,
@@ -33,7 +34,7 @@ pub enum AttachmentKind {
     Other,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AttachmentSummary {
     pub kind: AttachmentKind,
     /// File name, link title or a short description.
@@ -120,7 +121,7 @@ pub struct VoiceClip {
 }
 
 /// The earlier message a reply quotes.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 pub struct ReplyTo {
     pub message_id: String,
     /// Who wrote the quoted message; 0 when unknown.
@@ -131,7 +132,7 @@ pub struct ReplyTo {
 }
 
 /// One person's reaction to a message (Messenger allows one per person).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Reaction {
     pub actor_id: i64,
     pub actor_name: String,
@@ -166,7 +167,9 @@ impl std::fmt::Debug for PastedImage {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Default)]
+/// Serializable because encrypted chats are kept on this computer.
+#[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct ChatMessage {
     /// Server message id ("mid.$..."), or the otid while still pending.
     pub id: String,
@@ -203,6 +206,19 @@ pub enum ConnState {
         error: String,
     },
     /// Unrecoverable (e.g. cookies expired): show the error and the login screen.
+    Failed(String),
+}
+
+/// How encrypted chats are doing on this computer.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum EncryptionState {
+    /// Not started (logged out, or the page is still loading).
+    #[default]
+    Off,
+    /// Setting this computer up as a device of the account, or connecting.
+    Starting,
+    Ready,
+    /// Not working right now (tried again in the background).
     Failed(String),
 }
 
@@ -347,6 +363,8 @@ pub enum UiEvent {
         thread: ThreadKey,
         receipts: Vec<ReadReceipt>,
     },
+    /// Encrypted chats started, stopped or failed.
+    Encryption(EncryptionState),
     /// Short message for the status bar.
     Notice(String),
 }

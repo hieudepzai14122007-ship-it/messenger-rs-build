@@ -5,7 +5,9 @@
 //!
 //! What it simulates:
 //! - LoadingPage -> Connecting -> Connected, `Me`, 12 chats (groups and 1:1s, some unread,
-//!   one end-to-end encrypted, Vietnamese and English).
+//!   Vietnamese and English). One is end-to-end encrypted: it works like the others, has
+//!   no older history (like on a newly set up computer) and starts with a message that
+//!   could not be decrypted.
 //! - A page of recent messages on `OpenThread`, two older pages on `LoadOlder`.
 //! - `SendText`: echoed as pending, confirmed after 600 ms; every 5th send fails.
 //! - `SendFile`: a pending photo/video with a fake upload progress, then confirmed.
@@ -27,8 +29,8 @@ use std::time::{Duration, Instant};
 
 use crate::model::{
     AttachmentKind, AttachmentSummary, ChatMessage, ConnState, DecodedAudio, DecodedImage,
-    ImageKey, MediaSource, Reaction, ReadReceipt, ReplyTo, ThreadKey, ThreadSummary, UiCommand,
-    UiEvent,
+    EncryptionState, ImageKey, MediaSource, Reaction, ReadReceipt, ReplyTo, ThreadKey,
+    ThreadSummary, UiCommand, UiEvent,
 };
 
 /// The chat whose latest message follows a voice message.
@@ -548,6 +550,7 @@ impl Demo {
                         .any(|(_, a)| matches!(a, Action::Incoming));
                 self.connected = true;
                 self.emit(UiEvent::State(ConnState::Connected));
+                self.emit(UiEvent::Encryption(EncryptionState::Ready));
                 if first {
                     self.emit(UiEvent::Notice(
                         "Demo mode: all chats and people here are made up.".into(),
@@ -560,9 +563,6 @@ impl Demo {
                 let Some(t) = self.thread_mut(key) else {
                     return;
                 };
-                if t.summary.encrypted {
-                    return; // E2EE history is not readable in stage 1.
-                }
                 t.summary.unread = false;
                 let messages = t.messages.clone();
                 let summary = t.summary.clone();
@@ -702,6 +702,7 @@ impl Demo {
                     attempt,
                     error: error.into(),
                 }));
+                self.emit(UiEvent::Encryption(EncryptionState::Failed(error.into())));
                 if attempt < 3 {
                     self.after(
                         Duration::from_secs(2 * u64::from(attempt)),
@@ -829,7 +830,6 @@ impl Demo {
 
     fn incoming(&mut self) {
         let candidates: Vec<usize> = (0..self.threads.len())
-            .filter(|&i| !self.threads[i].summary.encrypted)
             .filter(|&i| !self.answering.contains(&self.threads[i].summary.key))
             .collect();
         if candidates.is_empty() {
@@ -951,15 +951,6 @@ impl Demo {
                 older: Vec::new(),
                 receipts: Vec::new(),
             };
-            if spec.encrypted {
-                t.summary.snippet = match spec.lang {
-                    Lang::Vi => "Tin nhắn được mã hoá đầu cuối".into(),
-                    Lang::En => "Messages are end-to-end encrypted".into(),
-                };
-                out.push(t);
-                continue;
-            }
-
             // The latest message is scripted so it matches the snippet.
             let last = self.scripted_last(&t, spec, last_ts);
             t.summary.snippet = snippet_for(t.lang, t.summary.is_group, &last);
@@ -983,9 +974,27 @@ impl Demo {
             }
             page.push(last);
             self.decorate(&t, &mut page);
+            if spec.encrypted {
+                // Text only: the app does not download encrypted photos and files yet.
+                page.retain(|m| m.attachments.is_empty() && m.reply_to.is_none());
+                // Sent before this computer was set up: it can't be read here.
+                let first_ts = page.first().map_or(last_ts, |m| m.timestamp_ms);
+                let lost = ChatMessage {
+                    id: self.mid(),
+                    thread: t.summary.key,
+                    sender_id: t.people[0].0,
+                    sender_name: t.people[0].1.clone(),
+                    text: super::encrypted::UNDECRYPTABLE_TEXT.into(),
+                    timestamp_ms: first_ts - 3 * min,
+                    ..Default::default()
+                };
+                page.insert(0, lost);
+            }
             let mut oldest = page.first().map_or(last_ts, |m| m.timestamp_ms);
             t.messages = page;
-            for _ in 0..OLDER_PAGES {
+            // Encrypted chats have no history before this computer was set up.
+            let older_pages = if spec.encrypted { 0 } else { OLDER_PAGES };
+            for _ in 0..older_pages {
                 let mut older = self.random_page(&t, oldest, PAGE_SIZE);
                 self.decorate(&t, &mut older);
                 oldest = older.first().map_or(oldest, |m| m.timestamp_ms);
@@ -1374,7 +1383,7 @@ const SPECS: &[Spec] = &[
         unread: false,
         encrypted: true,
         last_from: Some(0),
-        last_text: "",
+        last_text: "Ok, tối nay mình gọi lại cho bạn nhé",
         last_attachment: None,
     },
     Spec {

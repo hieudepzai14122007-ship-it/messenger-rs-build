@@ -1,6 +1,8 @@
 //! Files the app keeps between runs, all in the per-user data folder:
-//! `session.json` (Facebook cookies, readable only by the user) and `device.txt`
-//! (random install id). The log file next to them is opened by `main.rs`.
+//! `session.json` (Facebook cookies, readable only by the user), `device.txt`
+//! (random install id) and `e2ee/` (the encrypted-chat device keys and the
+//! messages of encrypted chats, which the server does not keep). The log file
+//! next to them is opened by `main.rs`.
 
 use std::fs;
 use std::io::Write;
@@ -78,4 +80,95 @@ pub fn device_id(from_page: Option<&str>) -> String {
     let id = uuid::Uuid::new_v4().to_string();
     let _ = write_private(&path, id.as_bytes());
     id
+}
+
+/// Bumped each time the encrypted-chat files are deleted, under this lock:
+/// writes made for an earlier generation are dropped instead of bringing the
+/// files back after a logout.
+static E2EE_GENERATION: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
+
+fn e2ee_lock() -> std::sync::MutexGuard<'static, u64> {
+    E2EE_GENERATION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The current generation of the encrypted-chat files.
+pub fn e2ee_generation() -> u64 {
+    *e2ee_lock()
+}
+
+fn e2ee_dir() -> Result<PathBuf> {
+    let dir = data_dir()?.join("e2ee");
+    fs::create_dir_all(dir.join("history"))
+        .with_context(|| format!("creating {}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    }
+    Ok(dir)
+}
+
+fn read_optional(path: &PathBuf) -> Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(s) => Ok(Some(s)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(anyhow::Error::new(e).context(format!("reading {}", path.display()))),
+    }
+}
+
+/// This computer's encrypted-chat device (keys and sessions), as JSON.
+pub fn load_e2ee_device() -> Result<Option<String>> {
+    read_optional(&e2ee_dir()?.join("device.json"))
+}
+
+/// Write the device, unless the files were deleted since `generation`.
+pub fn save_e2ee_device(generation: u64, json: &str) -> Result<()> {
+    let current = e2ee_lock();
+    if *current != generation {
+        return Ok(());
+    }
+    write_private(&e2ee_dir()?.join("device.json"), json.as_bytes())
+}
+
+/// The kept messages of every encrypted chat, as JSON per chat.
+pub fn load_e2ee_history() -> Result<Vec<(i64, String)>> {
+    let dir = e2ee_dir()?.join("history");
+    let mut out = Vec::new();
+    for entry in fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()))? {
+        let path = entry?.path();
+        let Some(thread) = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_suffix(".json"))
+            .and_then(|n| n.parse::<i64>().ok())
+        else {
+            continue;
+        };
+        if let Some(json) = read_optional(&path)? {
+            out.push((thread, json));
+        }
+    }
+    Ok(out)
+}
+
+/// Write a chat's kept messages, unless the files were deleted since `generation`.
+pub fn save_e2ee_history(generation: u64, thread: i64, json: &str) -> Result<()> {
+    let current = e2ee_lock();
+    if *current != generation {
+        return Ok(());
+    }
+    let path = e2ee_dir()?.join("history").join(format!("{thread}.json"));
+    write_private(&path, json.as_bytes())
+}
+
+/// Forget the encrypted-chat device and every kept encrypted message.
+pub fn delete_e2ee() -> Result<()> {
+    let mut generation = e2ee_lock();
+    *generation += 1;
+    match fs::remove_dir_all(data_dir()?.join("e2ee")) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
 }

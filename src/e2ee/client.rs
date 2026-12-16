@@ -655,10 +655,13 @@ impl Client {
                 }
                 Err(DecryptError::Signal(e)) => {
                     warn!(id = %info.id, sender = %info.sender, error = %e, "Could not decrypt a message");
-                    self.emit(Event::Undecryptable {
-                        info: info.clone(),
-                        error: e.to_string(),
-                    });
+                    // Reactions, edits and unsends ask not to be shown when they fail.
+                    if !hidden_on_failure(node) {
+                        self.emit(Event::Undecryptable {
+                            info: info.clone(),
+                            error: e.to_string(),
+                        });
+                    }
                     self.send_retry_receipt(node, &info).await;
                     let _ = self.send_node(&stanza::ack(node, None)).await;
                     return;
@@ -950,6 +953,14 @@ enum DecryptError {
     Duplicate,
     Signal(signal::Error),
     Protobuf(String),
+}
+
+/// Whether the sender asked for no placeholder if the message cannot be decrypted.
+fn hidden_on_failure(message: &Node) -> bool {
+    message
+        .children_by_tag("enc")
+        .chain(message.children_by_tag("meta"))
+        .any(|n| n.attr_str("decrypt-fail") == Some("hide"))
 }
 
 /// `ADVSignedDeviceIdentity` with an empty details field and zeroed

@@ -835,6 +835,155 @@ impl Mapper {
         }
     }
 
+    /// Every message of a chat, oldest first (to keep encrypted chats on disk).
+    pub fn messages_of(&self, thread: ThreadKey) -> Vec<ChatMessage> {
+        let mut out: Vec<ChatMessage> = self
+            .messages
+            .get(&thread)
+            .into_iter()
+            .flat_map(|m| m.values())
+            .filter(|m| !m.pending && !m.failed && m.timestamp_ms > 0)
+            .cloned()
+            .collect();
+        out.sort_by_key(|m| m.timestamp_ms);
+        out
+    }
+
+    /// Add messages kept on disk, without replacing copies that arrived since.
+    /// Returns the ones added.
+    pub fn add_kept(&mut self, thread: ThreadKey, kept: Vec<ChatMessage>) -> Vec<ChatMessage> {
+        let msgs = self.messages.entry(thread).or_default();
+        let mut added = Vec::new();
+        for mut m in kept {
+            if msgs.contains_key(&m.id) {
+                continue;
+            }
+            m.thread = thread;
+            msgs.insert(m.id.clone(), m.clone());
+            added.push(m);
+        }
+        added.sort_by_key(|m| m.timestamp_ms);
+        added
+    }
+
+    /// A message of an encrypted chat (they do not come in Lightspeed tables):
+    /// store it, replacing the pending copy with the same otid, and bring its
+    /// chat up to date (creating it if the chat list does not have it yet).
+    pub fn put_encrypted(&mut self, mut msg: ChatMessage, is_group: bool) -> Vec<UiEvent> {
+        let thread = msg.thread;
+        msg.sender_name = self.person_name(msg.sender_id);
+        if let Some(r) = &mut msg.reply_to
+            && r.sender_id != 0
+        {
+            r.sender_name = self.person_name(r.sender_id);
+        }
+        let contact = (!is_group)
+            .then(|| self.contacts.get(&thread).cloned())
+            .flatten()
+            .unwrap_or_default();
+        let msgs = self.messages.entry(thread).or_default();
+        if let Some(otid) = &msg.otid
+            && *otid != msg.id
+        {
+            msgs.remove(otid);
+        }
+        if let Some(old) = msgs.get(&msg.id) {
+            msg.reactions = old.reactions.clone();
+        }
+        msgs.insert(msg.id.clone(), msg.clone());
+
+        let row = self.threads.entry(thread).or_insert_with(|| ThreadRow {
+            summary: ThreadSummary {
+                key: thread,
+                name: contact.name,
+                snippet: String::new(),
+                last_activity_ms: 0,
+                unread: false,
+                is_group,
+                encrypted: true,
+                picture_url: contact.picture,
+            },
+            own_name: String::new(),
+            read_watermark_ms: 0,
+            // Messenger's encrypted one-to-one and group thread types.
+            thread_type: if is_group { 16 } else { 15 },
+        });
+        let mut events = Vec::new();
+        if msg.timestamp_ms >= row.summary.last_activity_ms {
+            row.summary.last_activity_ms = msg.timestamp_ms;
+            row.summary.snippet = snippet_of(&msg);
+            if msg.outgoing {
+                row.read_watermark_ms = row.read_watermark_ms.max(msg.timestamp_ms);
+            }
+            row.summary.unread = row.summary.last_activity_ms > row.read_watermark_ms;
+            events.push(UiEvent::ThreadsUpserted(vec![row.summary.clone()]));
+        }
+        events.push(UiEvent::MessagesUpserted {
+            thread,
+            messages: vec![msg],
+        });
+        self.trim();
+        events
+    }
+
+    /// Set someone's reaction to a message (an empty emoji removes it).
+    pub fn set_reaction_of(
+        &mut self,
+        thread: ThreadKey,
+        id: &str,
+        actor_id: i64,
+        emoji: &str,
+    ) -> Option<ChatMessage> {
+        let name = self.person_name(actor_id);
+        self.update_message(thread, id, |m| set_reaction(m, actor_id, name, emoji))
+            .map(|(_, after)| after)
+    }
+
+    /// Someone else read a chat up to `ms` (receipts of encrypted chats).
+    pub fn read_by(&mut self, thread: ThreadKey, user: i64, ms: i64) -> Option<UiEvent> {
+        let w = self
+            .receipts
+            .entry(thread)
+            .or_default()
+            .entry(user)
+            .or_default();
+        if ms <= *w {
+            return None;
+        }
+        *w = ms;
+        Some(UiEvent::ReadReceipts {
+            thread,
+            receipts: self.receipts_of(thread),
+        })
+    }
+
+    /// We read a chat up to `ms`, here or on another device.
+    pub fn mark_read(&mut self, thread: ThreadKey, ms: i64) -> Option<UiEvent> {
+        let row = self.threads.get_mut(&thread)?;
+        let was_unread = row.summary.unread;
+        row.read_watermark_ms = row.read_watermark_ms.max(ms);
+        row.summary.unread = row.summary.last_activity_ms > row.read_watermark_ms;
+        (was_unread != row.summary.unread)
+            .then(|| UiEvent::ThreadsUpserted(vec![row.summary.clone()]))
+    }
+
+    /// The others' messages we have not read yet: (sender, id), oldest first.
+    pub fn unread_from_others(&self, thread: ThreadKey) -> Vec<(i64, String)> {
+        let Some(row) = self.threads.get(&thread) else {
+            return Vec::new();
+        };
+        let mut out: Vec<(i64, i64, String)> = self
+            .messages
+            .get(&thread)
+            .into_iter()
+            .flat_map(|m| m.values())
+            .filter(|m| !m.outgoing && m.timestamp_ms > row.read_watermark_ms)
+            .map(|m| (m.timestamp_ms, m.sender_id, m.id.clone()))
+            .collect();
+        out.sort();
+        out.into_iter().map(|(_, s, id)| (s, id)).collect()
+    }
+
     fn trim(&mut self) {
         for msgs in self.messages.values_mut() {
             if msgs.len() <= MAX_MESSAGES_PER_THREAD {
@@ -882,6 +1031,24 @@ fn quote_text(m: &ChatMessage) -> String {
         .first()
         .map(|a| kind_label(a.kind).to_string())
         .unwrap_or_else(|| "Message".to_string())
+}
+
+/// What the chat list shows for a message.
+fn snippet_of(m: &ChatMessage) -> String {
+    if m.unsent {
+        let who = if m.outgoing { "You" } else { "Someone" };
+        return format!("{who} unsent a message");
+    }
+    let what = if m.text.is_empty() {
+        quote_text(m)
+    } else {
+        m.text.clone()
+    };
+    if m.outgoing {
+        format!("You: {what}")
+    } else {
+        what
+    }
 }
 
 fn kind_label(kind: AttachmentKind) -> &'static str {
@@ -1449,5 +1616,100 @@ mod tests {
         assert_eq!(msgs.len(), MAX_MESSAGES_PER_THREAD + 1);
         assert!(msgs.contains_key("keep"));
         assert!(!msgs.contains_key("mid.0"));
+    }
+
+    #[test]
+    fn encrypted_messages_create_their_chat_and_are_kept() {
+        let mut m = Mapper::new(ME);
+        m.apply(&{
+            let mut t = LsTable::default();
+            t.ls_verify_contact_row_exists.push(contact(BOB, "Bob"));
+            t
+        });
+        let msg = |id: &str, from: i64, text: &str, ts: i64| ChatMessage {
+            id: id.into(),
+            thread: BOB,
+            sender_id: from,
+            text: text.into(),
+            timestamp_ms: ts,
+            outgoing: from == ME,
+            ..Default::default()
+        };
+        // A chat the list does not have yet is created, named after the contact.
+        let evs = m.put_encrypted(msg("a", BOB, "hi", 10), false);
+        let list = threads_of(&evs);
+        assert_eq!(list.len(), 1);
+        assert!(list[0].encrypted && !list[0].is_group && list[0].unread);
+        assert_eq!(
+            (list[0].name.as_str(), list[0].snippet.as_str()),
+            ("Bob", "hi")
+        );
+        assert_eq!(messages_of(&evs)[0].sender_name, "Bob");
+
+        // Our pending copy is replaced by the sent one.
+        m.pending_message(BOB, "o1", "yo", None);
+        let mut sent = msg("b", ME, "yo", 20);
+        sent.otid = Some("o1".into());
+        let evs = m.put_encrypted(sent, false);
+        assert_eq!(threads_of(&evs)[0].snippet, "You: yo");
+        assert!(!threads_of(&evs)[0].unread);
+        assert!(m.message(BOB, "o1").is_none());
+        assert_eq!(
+            m.messages_of(BOB)
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+
+        // Kept messages from disk fill in without replacing newer copies.
+        let added = m.add_kept(
+            BOB,
+            vec![msg("z", BOB, "old", 1), msg("a", BOB, "stale", 10)],
+        );
+        assert_eq!(added.len(), 1);
+        assert_eq!(m.message(BOB, "a").unwrap().text, "hi");
+        assert_eq!(m.messages_of(BOB).len(), 3);
+    }
+
+    #[test]
+    fn encrypted_receipts_and_reading() {
+        let mut m = Mapper::new(ME);
+        let msg = |id: &str, ts: i64| ChatMessage {
+            id: id.into(),
+            thread: BOB,
+            sender_id: BOB,
+            timestamp_ms: ts,
+            ..Default::default()
+        };
+        m.put_encrypted(msg("a", 10), false);
+        m.put_encrypted(msg("b", 20), false);
+        assert_eq!(
+            m.unread_from_others(BOB),
+            [(BOB, "a".to_string()), (BOB, "b".to_string())]
+        );
+        let Some(UiEvent::ThreadsUpserted(list)) = m.mark_read(BOB, 20) else {
+            panic!("the chat should change");
+        };
+        assert!(!list[0].unread);
+        assert!(m.unread_from_others(BOB).is_empty());
+        assert!(m.mark_read(BOB, 20).is_none());
+
+        // Bob read our messages; an older receipt changes nothing.
+        let Some(UiEvent::ReadReceipts { receipts, .. }) = m.read_by(BOB, BOB, 30) else {
+            panic!("expected receipts");
+        };
+        assert_eq!(receipts[0].watermark_ms, 30);
+        assert!(m.read_by(BOB, BOB, 25).is_none());
+
+        // Someone else's reaction.
+        let r = m.set_reaction_of(BOB, "a", BOB, "😮").unwrap();
+        assert_eq!(r.reactions[0].actor_id, BOB);
+        assert!(
+            m.set_reaction_of(BOB, "a", BOB, "")
+                .unwrap()
+                .reactions
+                .is_empty()
+        );
     }
 }

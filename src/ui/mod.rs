@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use egui::{Align2, FontId, RichText};
 
-use crate::model::{AttachmentSummary, ConnState, ThreadKey, UiCommand, UiEvent};
+use crate::model::{AttachmentSummary, ConnState, EncryptionState, ThreadKey, UiCommand, UiEvent};
 use conversation::ThreadView;
 use login::LoginForm;
 use store::Store;
@@ -48,6 +48,8 @@ pub struct App {
     voice: voice::Voice,
     /// Photo shown in the full-window viewer.
     viewer: Option<AttachmentSummary>,
+    /// How encrypted chats are doing.
+    encryption: EncryptionState,
 }
 
 impl App {
@@ -75,6 +77,7 @@ impl App {
             media: media::MediaCache::default(),
             voice: voice::Voice::default(),
             viewer: None,
+            encryption: EncryptionState::Off,
         }
     }
 
@@ -106,6 +109,7 @@ impl App {
     }
 
     fn reset_session(&mut self) {
+        self.encryption = EncryptionState::Off;
         self.store.clear();
         self.views.clear();
         self.selected = None;
@@ -189,6 +193,10 @@ impl App {
             } => self.store.set_typing(thread, user_id, name, typing),
             UiEvent::ReadReceipts { thread, receipts } => {
                 self.store.set_receipts(thread, receipts);
+            }
+            UiEvent::Encryption(state) => {
+                tracing::debug!(?state, "encrypted chats");
+                self.encryption = state;
             }
             UiEvent::Notice(text) => {
                 tracing::info!(notice = %text);

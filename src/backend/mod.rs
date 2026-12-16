@@ -2,6 +2,7 @@
 //! to the UI through two channels of `model` types.
 
 pub mod demo;
+mod encrypted;
 mod mapper;
 mod media;
 mod store;
@@ -14,7 +15,8 @@ use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 
 use crate::model::{
-    AttachmentKind, AttachmentSummary, ChatMessage, ConnState, ThreadKey, UiCommand, UiEvent,
+    AttachmentKind, AttachmentSummary, ChatMessage, ConnState, EncryptionState, ThreadKey,
+    UiCommand, UiEvent,
 };
 use crate::proto::client::{
     Client, ClientConfig, ClientEvent, apply_page_sync, parent_thread_keys,
@@ -106,6 +108,7 @@ enum Internal {
         me: i64,
         name: String,
         page: Option<Box<LsTable>>,
+        encrypted: Box<encrypted::Seed>,
     },
     SendDone {
         thread: ThreadKey,
@@ -135,6 +138,16 @@ enum Internal {
         error: String,
     },
     Expired,
+    /// From the encrypted-chat task.
+    Encrypted(encrypted::Update),
+    /// An encrypted message was sent (or not).
+    EncryptedSent {
+        thread: ThreadKey,
+        otid: String,
+        result: Result<crate::e2ee::client::Sent, String>,
+    },
+    /// Time to write the changed encrypted chats to disk.
+    SaveKept,
 }
 
 struct Backend {
@@ -147,6 +160,7 @@ struct Backend {
     session: Option<Session>,
     mapper: Mapper,
     media: media::Media,
+    kept: encrypted::Kept,
 }
 
 struct Session {
@@ -155,6 +169,8 @@ struct Session {
     client: Option<Client>,
     http: Option<HttpClient>,
     connected: bool,
+    /// Encrypted chats, once the page is loaded (stopped when dropped).
+    encrypted: Option<encrypted::Encrypted>,
 }
 
 impl Backend {
@@ -172,6 +188,7 @@ impl Backend {
             session: None,
             mapper: Mapper::new(0),
             media,
+            kept: encrypted::Kept::default(),
         }
     }
 
@@ -227,10 +244,12 @@ impl Backend {
             client: None,
             http: None,
             connected: false,
+            encrypted: None,
         });
     }
 
     async fn stop_session(&mut self) {
+        self.save_kept();
         if let Some(s) = self.session.take() {
             s.supervisor.abort();
             if let Some(c) = s.client {
@@ -263,6 +282,8 @@ impl Backend {
                         s.supervisor.abort();
                     }
                     self.mapper = Mapper::new(0);
+                    self.kept = encrypted::Kept::default();
+                    self.emit(UiEvent::Encryption(EncryptionState::Off));
                     self.start_session(c);
                 }
                 Ok(_) => self.emit(UiEvent::State(ConnState::Failed(
@@ -282,6 +303,7 @@ impl Backend {
                 if let Err(e) = store::delete_cookies() {
                     tracing::warn!(error = %e, "could not delete the saved session");
                 }
+                self.forget_encrypted();
                 media::clear_cache();
                 self.mapper = Mapper::new(0);
                 self.emit(UiEvent::State(ConnState::LoggedOut));
@@ -359,17 +381,18 @@ impl Backend {
             UiCommand::Retry => {
                 if let Some(s) = &self.session {
                     s.retry.notify_one();
+                    self.retry_encrypted();
                 } else if let Ok(Some(c)) = store::load_cookies() {
                     self.start_session(c);
                 }
             }
             UiCommand::OpenThread { thread } => {
+                if self.is_encrypted(thread) {
+                    return self.open_encrypted(thread);
+                }
                 let Some(client) = self.client().cloned() else {
                     return;
                 };
-                if self.mapper.thread(thread).is_some_and(|t| t.encrypted) {
-                    return;
-                }
                 let load = !self.mapper.has_messages(thread);
                 let read_ts = self
                     .mapper
@@ -388,6 +411,13 @@ impl Backend {
                 });
             }
             UiCommand::LoadOlder { thread } => {
+                if self.is_encrypted(thread) {
+                    // Everything this computer has is already shown.
+                    return self.emit(UiEvent::OlderLoaded {
+                        thread,
+                        has_more: false,
+                    });
+                }
                 let Some(client) = self.client().cloned() else {
                     self.emit(UiEvent::OlderLoaded {
                         thread,
@@ -419,7 +449,21 @@ impl Backend {
                 thread,
                 message_id,
                 emoji,
+            } if self.is_encrypted(thread) => self.send_encrypted_change(
+                thread,
+                encrypted::Change::React {
+                    emoji: crate::proto::socket::strip_variation_selectors(&emoji),
+                    message_id,
+                },
+            ),
+            UiCommand::React {
+                thread,
+                message_id,
+                emoji,
             } => self.react(thread, message_id, emoji),
+            UiCommand::Unsend { thread, message_id } if self.is_encrypted(thread) => {
+                self.send_encrypted_change(thread, encrypted::Change::Unsend { message_id })
+            }
             UiCommand::Unsend { thread, message_id } => {
                 let Some(client) = self.connected_client() else {
                     return;
@@ -448,6 +492,13 @@ impl Backend {
                         });
                     }
                 });
+            }
+            UiCommand::Edit {
+                thread,
+                message_id,
+                text,
+            } if self.is_encrypted(thread) => {
+                self.send_encrypted_change(thread, encrypted::Change::Edit { message_id, text })
             }
             UiCommand::Edit {
                 thread,
@@ -509,15 +560,8 @@ impl Backend {
                     thread,
                     messages: vec![pending],
                 });
-                if self.mapper.thread(thread).is_some_and(|t| t.encrypted) {
-                    let result =
-                        Err("End-to-end encrypted chats are not supported yet.".to_string());
-                    self.on_internal(Internal::SendDone {
-                        thread,
-                        otid,
-                        result,
-                    });
-                    return;
+                if self.is_encrypted(thread) {
+                    return self.send_encrypted_text(thread, otid, text, reply_to);
                 }
                 let Some(client) = self.client().cloned() else {
                     let result = Err("Not connected.".to_string());
@@ -653,10 +697,11 @@ impl Backend {
                 ),
             );
         }
-        if self.mapper.thread(thread).is_some_and(|t| t.encrypted) {
+        if self.is_encrypted(thread) {
             return refuse(
                 self,
-                "End-to-end encrypted chats are not supported yet.".into(),
+                "Photos, videos and files can't be sent to encrypted chats from this app yet."
+                    .into(),
             );
         }
         let (Some(client), Some(http)) = (self.client().cloned(), self.http().cloned()) else {
@@ -714,17 +759,19 @@ impl Backend {
                 me,
                 name,
                 page,
+                encrypted,
             } => {
                 self.mapper = Mapper::new(me);
                 if let Some(s) = &mut self.session {
                     s.client = Some(client);
-                    s.http = Some(http);
+                    s.http = Some(http.clone());
                 }
                 self.emit(UiEvent::Me { user_id: me, name });
                 if let Some(page) = page {
                     let evs = self.mapper.apply(&page);
                     self.emit_all(evs);
                 }
+                self.start_encrypted(*encrypted, http);
             }
             Internal::SendDone {
                 thread,
@@ -751,10 +798,12 @@ impl Backend {
             } => self.send_file(thread, path, otid, None, reply_to),
             Internal::Undo { message, error } => {
                 let restored = self.mapper.restore(*message);
+                let thread = restored.thread;
                 self.emit(UiEvent::MessagesUpserted {
-                    thread: restored.thread,
+                    thread,
                     messages: vec![restored],
                 });
+                self.keep(thread);
                 self.emit(UiEvent::Notice(error));
             }
             Internal::UndoReaction {
@@ -768,13 +817,23 @@ impl Backend {
                         thread,
                         messages: vec![m],
                     });
+                    self.keep(thread);
                 }
                 self.emit(UiEvent::Notice(error));
             }
+            Internal::Encrypted(update) => self.on_encrypted(update),
+            Internal::EncryptedSent {
+                thread,
+                otid,
+                result,
+            } => self.encrypted_sent(thread, otid, result),
+            Internal::SaveKept => self.save_kept(),
             Internal::Expired => {
                 if let Some(s) = self.session.take() {
                     s.supervisor.abort();
                 }
+                self.save_kept();
+                self.emit(UiEvent::Encryption(EncryptionState::Off));
                 if let Err(e) = store::delete_cookies() {
                     tracing::warn!(error = %e, "could not delete the expired session");
                 }
@@ -1015,6 +1074,7 @@ async fn prepare(
         me: page.user_id,
         name: page.name.clone(),
         page: table.map(Box::new),
+        encrypted: Box::new(encrypted::Seed::from_page(&page, &http)),
     });
     Ok((client, http))
 }

@@ -14,8 +14,8 @@ use super::store::Typist;
 use super::voice::{self, Voice};
 use super::{App, fonts, reactions, text, theme, widgets};
 use crate::model::{
-    AttachmentKind, AttachmentSummary, ChatMessage, ImageKey, PastedImage, ReadReceipt, ReplyTo,
-    ThreadKey, ThreadSummary, UiCommand,
+    AttachmentKind, AttachmentSummary, ChatMessage, EncryptionState, ImageKey, PastedImage,
+    ReadReceipt, ReplyTo, ThreadKey, ThreadSummary, UiCommand,
 };
 
 /// Most files sent at once (picker or drop).
@@ -43,6 +43,8 @@ const SIDE_PAD: f32 = 16.0;
 const GUTTER: f32 = 36.0;
 const BUBBLE_PAD: egui::Vec2 = egui::vec2(12.0, 8.0);
 const TOP_STRIP: f32 = 40.0;
+/// Encrypted chats have no history on the server.
+const ENCRYPTED_HISTORY_NOTE: &str = "Only messages since this computer was set up are shown";
 /// Messenger lets people edit a message for this long after sending it.
 const EDIT_WINDOW_MS: i64 = 15 * 60_000;
 /// "Typing" is sent again this often while typing, and "stopped" this long after the
@@ -294,14 +296,14 @@ impl App {
         let p = theme::palette(ui.ctx());
         let area = ui.max_rect();
         if !thread.encrypted {
+            // Files and typing indicators are not sent to encrypted chats yet.
             self.drop_files_ui(ui, key, area);
             self.paste_ui(ui, key);
             self.typing_tick(ui.ctx(), key);
-            if ui.input_mut(|i| {
-                i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::F))
-            }) {
-                self.view(key).open_search();
-            }
+        }
+        if ui.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::F)))
+        {
+            self.view(key).open_search();
         }
 
         let search_clicked = egui::Panel::top("conversation_header")
@@ -367,22 +369,7 @@ impl App {
     fn composer_ui(&mut self, ui: &mut egui::Ui, thread: &ThreadSummary) {
         let p = theme::palette(ui.ctx());
         if thread.encrypted {
-            Frame::new()
-                .fill(p.field_bg)
-                .corner_radius(CornerRadius::same(18))
-                .inner_margin(Margin::symmetric(14, 9))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        let (r, _) = ui.allocate_exact_size(vec2(14.0, 16.0), Sense::hover());
-                        widgets::lock_icon(ui.painter(), r.center(), 12.0, p.text_weak);
-                        ui.label(super::weak(
-                            "End-to-end encrypted chats are not supported yet (coming in stage 3)",
-                            ui.ctx(),
-                        ));
-                    });
-                });
-            return;
+            self.encryption_banner(ui);
         }
 
         let key = thread.key;
@@ -422,21 +409,24 @@ impl App {
             // The row's full height up front, so the first button is centred like the last.
             ui.set_min_height(row_height);
             let gap = ui.spacing().item_spacing.x;
-            let attach = egui::Button::new(RichText::new("📎").size(17.0).color(p.accent))
-                .fill(p.field_bg)
-                .corner_radius(CornerRadius::same(18))
-                .min_size(attach_size);
-            if ui
-                .add(attach)
-                .on_hover_text("Send photos or videos (or drop them here)")
-                .clicked()
-            {
-                pick = true;
-            }
-            let mic = voice::round_button(ui, p.field_bg, "Record a voice message");
-            voice::mic_icon(ui.painter(), mic.rect.center(), 17.0, p.accent);
-            if mic.clicked() {
-                record = true;
+            // Photos, files and voice messages go to unencrypted chats only (for now).
+            if !thread.encrypted {
+                let attach = egui::Button::new(RichText::new("📎").size(17.0).color(p.accent))
+                    .fill(p.field_bg)
+                    .corner_radius(CornerRadius::same(18))
+                    .min_size(attach_size);
+                if ui
+                    .add(attach)
+                    .on_hover_text("Send photos or videos (or drop them here)")
+                    .clicked()
+                {
+                    pick = true;
+                }
+                let mic = voice::round_button(ui, p.field_bg, "Record a voice message");
+                voice::mic_icon(ui.painter(), mic.rect.center(), 17.0, p.accent);
+                if mic.clicked() {
+                    record = true;
+                }
             }
             let text_width = (ui.available_width() - button_size.x - gap).max(80.0);
             ui.allocate_ui(vec2(text_width, row_height), |ui| {
@@ -548,6 +538,34 @@ impl App {
             tracing::warn!(error = %e, "could not start recording");
             self.notice = Some((e, Instant::now()));
         }
+    }
+
+    /// Above the composer of an encrypted chat while encrypted chats are not
+    /// working: what is going on.
+    fn encryption_banner(&self, ui: &mut egui::Ui) {
+        let p = theme::palette(ui.ctx());
+        let text = match &self.encryption {
+            EncryptionState::Ready => return,
+            EncryptionState::Off | EncryptionState::Starting => {
+                "Connecting to encrypted chats…".to_string()
+            }
+            EncryptionState::Failed(e) => {
+                format!("Encrypted chats are offline ({e}). Trying again…")
+            }
+        };
+        Frame::new()
+            .fill(p.field_bg)
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(12, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(vec2(12.0, 14.0), Sense::hover());
+                    widgets::lock_icon(ui.painter(), r.center(), 11.0, p.text_weak);
+                    ui.add(egui::Label::new(super::weak(text, ui.ctx())).wrap());
+                });
+            });
+        ui.add_space(6.0);
     }
 
     /// "Replying to …" or "Editing message" above the composer, with a close button.
@@ -935,30 +953,6 @@ impl App {
     fn messages_ui(&mut self, ui: &mut egui::Ui, thread: &ThreadSummary) {
         let p = theme::palette(ui.ctx());
         let key = thread.key;
-        if thread.encrypted {
-            let rect = ui.available_rect_before_wrap();
-            widgets::lock_icon(
-                ui.painter(),
-                rect.center() - vec2(0.0, 34.0),
-                28.0,
-                p.text_weak,
-            );
-            ui.painter().text(
-                rect.center() + vec2(0.0, 6.0),
-                Align2::CENTER_CENTER,
-                "This chat is end-to-end encrypted",
-                FontId::new(16.0, fonts::bold()),
-                p.text,
-            );
-            ui.painter().text(
-                rect.center() + vec2(0.0, 30.0),
-                Align2::CENTER_CENTER,
-                "Its messages can't be shown in this version yet.",
-                egui::TextStyle::Body.resolve(ui.style()),
-                p.text_weak,
-            );
-            return;
-        }
 
         let now = text::now_ms();
         let (typists, typing_next) = self.store.typists(key);
@@ -994,6 +988,30 @@ impl App {
                 .map(|r| r.emoji.clone())
         };
 
+        if msgs.is_empty() && thread.encrypted {
+            let rect = ui.available_rect_before_wrap();
+            widgets::lock_icon(
+                ui.painter(),
+                rect.center() - vec2(0.0, 34.0),
+                28.0,
+                p.text_weak,
+            );
+            ui.painter().text(
+                rect.center() + vec2(0.0, 6.0),
+                Align2::CENTER_CENTER,
+                "This chat is end-to-end encrypted",
+                FontId::new(16.0, fonts::bold()),
+                p.text,
+            );
+            ui.painter().text(
+                rect.center() + vec2(0.0, 30.0),
+                Align2::CENTER_CENTER,
+                ENCRYPTED_HISTORY_NOTE,
+                egui::TextStyle::Body.resolve(ui.style()),
+                p.text_weak,
+            );
+            return;
+        }
         if msgs.is_empty() {
             let rect = ui.available_rect_before_wrap();
             if view.opened_at.is_some_and(|t| t.elapsed() < OPEN_TIMEOUT) {
@@ -1036,7 +1054,27 @@ impl App {
 
             // Top strip: spinner while loading older messages, or the start of the chat.
             let (strip, _) = ui.allocate_exact_size(vec2(width, TOP_STRIP), Sense::hover());
-            if loading_older {
+            if thread.encrypted {
+                let galley = ui.painter().layout_no_wrap(
+                    ENCRYPTED_HISTORY_NOTE.to_owned(),
+                    FontId::proportional(12.0),
+                    p.text_weak,
+                );
+                let lock_w = 14.0;
+                let total = lock_w + galley.size().x;
+                let left = strip.center().x - total / 2.0;
+                widgets::lock_icon(
+                    ui.painter(),
+                    egui::pos2(left + 5.0, strip.center().y),
+                    10.0,
+                    p.text_weak,
+                );
+                ui.painter().galley(
+                    egui::pos2(left + lock_w, strip.center().y - galley.size().y / 2.0),
+                    galley,
+                    p.text_weak,
+                );
+            } else if loading_older {
                 ui.put(
                     Rect::from_center_size(strip.center(), vec2(20.0, 20.0)),
                     egui::Spinner::new().size(20.0),
@@ -1317,24 +1355,22 @@ fn header_ui(ui: &mut egui::Ui, thread: &ThreadSummary) -> bool {
                 ui.label(RichText::new(subtitle).color(p.text_weak).small());
             });
         });
-        if !thread.encrypted {
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                let (rect, resp) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::click());
-                if resp.hovered() {
-                    ui.painter().circle_filled(rect.center(), 18.0, p.row_hover);
-                }
-                widgets::search_icon(ui.painter(), rect.center(), 16.0, p.accent);
-                let tip = if cfg!(target_os = "macos") {
-                    "Search in this chat (\u{2318}F)"
-                } else {
-                    "Search in this chat (Ctrl+F)"
-                };
-                search = resp
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text(tip)
-                    .clicked();
-            });
-        }
+        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+            let (rect, resp) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::click());
+            if resp.hovered() {
+                ui.painter().circle_filled(rect.center(), 18.0, p.row_hover);
+            }
+            widgets::search_icon(ui.painter(), rect.center(), 16.0, p.accent);
+            let tip = if cfg!(target_os = "macos") {
+                "Search in this chat (\u{2318}F)"
+            } else {
+                "Search in this chat (Ctrl+F)"
+            };
+            search = resp
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(tip)
+                .clicked();
+        });
     });
     search
 }
