@@ -163,6 +163,23 @@ pub fn save_e2ee_history(generation: u64, thread: i64, json: &str) -> Result<()>
     write_private(&path, json.as_bytes())
 }
 
+/// A decrypted photo or file from an encrypted chat, kept so it is
+/// downloaded once (in `e2ee/media`, deleted with the rest on log out).
+pub fn load_e2ee_media(name: &str) -> Option<Vec<u8>> {
+    fs::read(e2ee_dir().ok()?.join("media").join(name)).ok()
+}
+
+/// Keep a decrypted file, unless the files were deleted since `generation`.
+pub fn save_e2ee_media(generation: u64, name: &str, data: &[u8]) -> Result<PathBuf> {
+    let current = e2ee_lock();
+    anyhow::ensure!(*current == generation, "logged out meanwhile");
+    let dir = e2ee_dir()?.join("media");
+    fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let path = dir.join(name);
+    write_private(&path, data)?;
+    Ok(path)
+}
+
 /// Forget the encrypted-chat device and every kept encrypted message.
 pub fn delete_e2ee() -> Result<()> {
     let mut generation = e2ee_lock();

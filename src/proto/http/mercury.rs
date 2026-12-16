@@ -224,7 +224,7 @@ pub fn multipart_body(
 }
 
 /// A request body that reports how much of it was handed to the connection.
-fn progress_body(body: Arc<Vec<u8>>, progress: Option<Progress>) -> reqwest::Body {
+pub(crate) fn progress_body(body: Arc<Vec<u8>>, progress: Option<Progress>) -> reqwest::Body {
     reqwest::Body::wrap_stream(progress_chunks(body, progress))
 }
 

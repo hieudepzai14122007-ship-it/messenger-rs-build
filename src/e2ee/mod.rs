@@ -12,6 +12,7 @@ pub mod binary;
 pub mod client;
 pub mod convert;
 pub mod device;
+pub mod media;
 pub mod noise;
 pub mod pb;
 pub mod register;

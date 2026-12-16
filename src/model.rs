@@ -78,10 +78,27 @@ impl AttachmentSummary {
 }
 
 /// Where an image comes from.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub enum MediaSource {
     Url(String),
     File(PathBuf),
+}
+
+/// Whether a link is to a file of an encrypted chat (`e2ee:`), which holds the
+/// file's key: never logged or shown, and opened by the app, not a browser.
+pub fn is_encrypted_link(url: &str) -> bool {
+    url.starts_with(crate::e2ee::media::LINK_SCHEME)
+}
+
+// Not derived: an encrypted chat's link holds the key to its file.
+impl std::fmt::Debug for MediaSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Url(u) if is_encrypted_link(u) => f.write_str("Url(<encrypted file>)"),
+            Self::Url(u) => f.debug_tuple("Url").field(u).finish(),
+            Self::File(p) => f.debug_tuple("File").field(p).finish(),
+        }
+    }
 }
 
 /// An image to decode, scaled down so that neither side exceeds `max_side`.

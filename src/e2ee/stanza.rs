@@ -309,6 +309,64 @@ pub fn encrypted_for(
         .children(vec![enc.bytes(ciphertext)])
 }
 
+/// Ask where photos and files go and the token to upload them (whatsmeow
+/// `queryMediaConn`): `<iq xmlns="w:m" type="set"><media_conn/></iq>`.
+pub fn media_conn_query(id: &str) -> Node {
+    iq(id, "w:m", "set", vec![Node::new("media_conn")])
+}
+
+/// The answer to [`media_conn_query`]: an upload token, how many seconds it
+/// lasts, and the media servers (first is preferred).
+#[derive(Clone, PartialEq)]
+pub struct MediaConnInfo {
+    pub auth: String,
+    pub ttl_secs: u64,
+    pub hosts: Vec<String>,
+}
+
+// Not derived: the token lets anyone upload as us.
+impl std::fmt::Debug for MediaConnInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MediaConnInfo")
+            .field("ttl_secs", &self.ttl_secs)
+            .field("hosts", &self.hosts)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A host name the server may give for media: letters, digits, dots and
+/// dashes only, so it cannot smuggle a path, port or credentials into a URL.
+fn plain_host(h: &str) -> bool {
+    !h.is_empty()
+        && h.len() <= 253
+        && h.contains('.')
+        && h.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+}
+
+pub fn parse_media_conn(resp: &Node) -> Result<MediaConnInfo, StanzaError> {
+    let Some(mc) = resp.child("media_conn") else {
+        return err("media connection answer without media_conn");
+    };
+    let Some(auth) = mc.attr_str("auth").filter(|a| !a.is_empty()) else {
+        return err("media connection without a token");
+    };
+    let hosts: Vec<String> = mc
+        .children_by_tag("host")
+        .filter_map(|h| h.attr_str("hostname"))
+        .filter(|h| plain_host(h))
+        .map(str::to_owned)
+        .collect();
+    if hosts.is_empty() {
+        return err("media connection without servers");
+    }
+    Ok(MediaConnInfo {
+        auth: auth.to_owned(),
+        ttl_secs: mc.attr_u64("ttl").unwrap_or(0),
+        hosts,
+    })
+}
+
 /// Ask a group for its members (whatsmeow `getGroupInfo`): `<iq xmlns="w:g2"
 /// to="id@g.us"><query request="interactive"/></iq>`.
 pub fn group_info_query(id: &str, group: &Jid) -> Node {
@@ -340,8 +398,11 @@ pub fn parse_group_members(resp: &Node) -> Result<Vec<Jid>, StanzaError> {
 
 /// The group-wide ciphertext of a group message, encrypted once with our
 /// sender key: `<enc v="3" type="skmsg">` (whatsmeow `sendGroupV3`).
-pub fn sender_key_enc(ciphertext: Vec<u8>, hide: bool) -> Node {
+pub fn sender_key_enc(ciphertext: Vec<u8>, media_type: Option<&str>, hide: bool) -> Node {
     let mut enc = Node::new("enc").attr("v", "3").attr("type", "skmsg");
+    if let Some(mt) = media_type {
+        enc = enc.attr("mediatype", mt);
+    }
     if hide {
         enc = enc.attr("decrypt-fail", "hide");
     }
@@ -698,7 +759,7 @@ mod tests {
             participants: vec![encrypted_for(&fb("100", 2), false, vec![1], None, false)],
             franking_tag: &[7; 32],
             trace_id: [1; 16],
-            group: Some(("2:abcdefgh".into(), sender_key_enc(vec![9, 9], false))),
+            group: Some(("2:abcdefgh".into(), sender_key_enc(vec![9, 9], None, false))),
         });
         let node = unmarshal(&marshal(&node)).unwrap();
         assert_eq!(node.attr_jid("to"), Some(group));
@@ -712,6 +773,36 @@ mod tests {
         assert_eq!(last.content_bytes(), Some(&[9u8, 9][..]));
         let enc = node.child_path(&["participants", "to", "enc"]).unwrap();
         assert_eq!(enc.attr_str("type"), Some("msg"));
+    }
+
+    #[test]
+    fn media_conn_query_and_answer() {
+        let q = unmarshal(&marshal(&media_conn_query("m1"))).unwrap();
+        assert_eq!(q.attr_str("xmlns"), Some("w:m"));
+        assert_eq!(q.attr_str("type"), Some("set"));
+        assert!(q.child("media_conn").is_some());
+
+        let resp = Node::new("iq").children(vec![
+            Node::new("media_conn")
+                .attr("auth", "TOKEN")
+                .attr("ttl", "300")
+                .children(vec![
+                    Node::new("host").attr("hostname", "media.fsgn1-1.fna.whatsapp.net"),
+                    Node::new("host").attr("hostname", "evil.example/path?x="),
+                    Node::new("host").attr("hostname", "user@host.example"),
+                    Node::new("host").attr("hostname", "mmg.whatsapp.net"),
+                ]),
+        ]);
+        let mc = parse_media_conn(&unmarshal(&marshal(&resp)).unwrap()).unwrap();
+        assert_eq!(mc.auth, "TOKEN");
+        assert_eq!(mc.ttl_secs, 300);
+        assert_eq!(
+            mc.hosts,
+            ["media.fsgn1-1.fna.whatsapp.net", "mmg.whatsapp.net"]
+        );
+        assert!(!format!("{mc:?}").contains("TOKEN"));
+        let no_hosts = Node::new("iq").children(vec![Node::new("media_conn").attr("auth", "T")]);
+        assert!(parse_media_conn(&no_hosts).is_err());
     }
 
     #[test]

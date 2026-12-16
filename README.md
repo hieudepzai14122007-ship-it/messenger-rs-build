@@ -21,6 +21,7 @@ client uses.
 | 2c | Replies, reactions, paste images, seen and typing, unsend and edit, search in a chat | built, not yet tried with a real account |
 | 3 | End-to-end encrypted chats: read and send text, replies, reactions, edits, unsends, seen | built, not yet tried with a real account |
 | 3b | Send to end-to-end encrypted group chats | built, not yet tried with a real account |
+| 3c | Photos, videos, voice messages and files in end-to-end encrypted chats | built, not yet tried with a real account |
 
 Most 1:1 chats on Messenger have been end-to-end encrypted since late 2023. See
 [Encrypted chats](#encrypted-chats) for what works in them and what does not yet.
@@ -77,8 +78,8 @@ Logging out of Facebook in the browser also ends the session.
   send shows a plain tile until Messenger returns its thumbnail.
 - Photos and videos you open are downloaded to a `media` folder next to
   `session.json`. *Log out* deletes that folder too.
-- Photos, videos and files cannot be sent to end-to-end encrypted chats yet, and
-  the ones people send there are shown by name only (see [Encrypted chats](#encrypted-chats)).
+- All of this works in end-to-end encrypted chats too (see [Encrypted chats](#encrypted-chats)
+  for the differences).
 
 On Linux the file picker uses the desktop portal (`xdg-desktop-portal`), or
 `zenity` when there is no portal. Dropping files onto the window works on X11 but
@@ -102,7 +103,7 @@ not yet under Wayland (the windowing library does not support it there): use the
   app itself: everything is Rust, with no ffmpeg or system codecs.
 - The ones you record are kept in a `voice` folder inside the `media` folder until
   you log out, so a failed send can be retried.
-- Voice messages cannot be sent to end-to-end encrypted chats yet.
+- Voice messages work in end-to-end encrypted chats too.
   Voice and video *calls* are not supported.
 
 The first time you record, your system may ask whether the app can use the microphone:
@@ -188,10 +189,20 @@ Things to know:
   `session.json` (readable only by you), along with this computer's keys. *Log out*
   deletes that folder: the keys are gone and old encrypted messages can't be read
   here again. Logging in with another account also starts over.
-- Photos, videos, voice messages and files that people send in encrypted chats are
-  shown by name only (they can't be downloaded here yet), and none can be sent to an
-  encrypted chat from this app yet (stickers too). Polls and other Messenger-only
-  messages show a short notice.
+- Photos, videos, voice messages and files work in encrypted chats. Each file is
+  encrypted on this computer with its own key before it is uploaded, and the key
+  travels inside the encrypted message, so Messenger's servers only ever hold
+  scrambled bytes. Received files are downloaded when you look at them (photos when
+  they scroll into view), checked against the hashes in the message, and kept
+  decrypted in `e2ee/media` so each is downloaded once; *Log out* deletes them with
+  the rest of the `e2ee` folder. Files in an encrypted chat show as a chip: click it
+  to save the file to your Downloads folder.
+- In encrypted chats, only JPEG, PNG, WebP and GIF photos and MP4 videos are sent as
+  photos and videos; anything else (HEIC photos, MOV or WebM videos, MP3s) is sent
+  as a file, which every Messenger app can open. Videos are sent without a preview
+  picture, and the ones people send show a plain tile until you open them. Stickers
+  can't be sent to encrypted chats yet. Polls and other Messenger-only messages show
+  a short notice.
 - Encrypted *group* chats work too. A group message is encrypted once with this
   computer's own group key, and that key is sent to each member's devices with
   it. When someone leaves the group, the app makes a new key, so they cannot read

@@ -145,6 +145,8 @@ enum Internal {
         thread: ThreadKey,
         otid: String,
         result: Result<crate::e2ee::client::Sent, String>,
+        /// A file we sent, as it should be shown from now on.
+        attachment: Option<AttachmentSummary>,
     },
     /// Time to write the changed encrypted chats to disk.
     SaveKept,
@@ -662,6 +664,7 @@ impl Backend {
         } else {
             (0, 0)
         };
+        let pending_title = title.clone();
         let attachment = AttachmentSummary {
             width,
             height,
@@ -698,10 +701,15 @@ impl Backend {
             );
         }
         if self.is_encrypted(thread) {
-            return refuse(
-                self,
-                "Photos, videos and files can't be sent to encrypted chats from this app yet."
-                    .into(),
+            return self.send_encrypted_file(
+                thread,
+                path,
+                otid,
+                ftype,
+                voice,
+                filename,
+                pending_title,
+                reply_to,
             );
         }
         let (Some(client), Some(http)) = (self.client().cloned(), self.http().cloned()) else {
@@ -826,7 +834,8 @@ impl Backend {
                 thread,
                 otid,
                 result,
-            } => self.encrypted_sent(thread, otid, result),
+                attachment,
+            } => self.encrypted_sent(thread, otid, result, attachment),
             Internal::SaveKept => self.save_kept(),
             Internal::Expired => {
                 if let Some(s) = self.session.take() {

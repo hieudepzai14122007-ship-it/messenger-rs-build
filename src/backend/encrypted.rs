@@ -13,10 +13,15 @@ use std::time::Duration;
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 
+use super::media::EncryptedAccess;
 use super::{Backend, Internal, backoff, store};
 use crate::e2ee::binary::{GROUP_SERVER, Jid, MESSENGER_SERVER};
 use crate::e2ee::client::{Client, DisconnectReason, Event, LoginInfo, Sent, SharedStore};
-use crate::e2ee::convert::{Content, Draft, Incoming, MessageRef};
+use anyhow::Context as _;
+
+use super::media;
+use crate::e2ee::convert::{Content, Draft, Incoming, MediaDetails, MessageRef, OutgoingMedia};
+use crate::e2ee::media::{self as e2ee_media, MediaError, MediaKind};
 use crate::e2ee::register::{self, Account, RegisterError};
 use crate::e2ee::stanza::MessageInfo;
 use crate::e2ee::store::{DeviceKeys, DeviceStore, StoreError};
@@ -97,6 +102,8 @@ pub(super) struct Encrypted {
     retry: Arc<Notify>,
     client: Option<Client>,
     device: DeviceSlot,
+    /// Messenger's web origin, sent to the media servers.
+    origin: String,
 }
 
 impl Encrypted {
@@ -107,12 +114,14 @@ impl Encrypted {
     ) -> Self {
         let retry = Arc::new(Notify::new());
         let device = DeviceSlot::default();
+        let origin = seed.origin.clone();
         let task = tokio::spawn(run(seed, http, out, retry.clone(), device.clone()));
         Self {
             task,
             retry,
             client: None,
             device,
+            origin,
         }
     }
 
@@ -507,6 +516,42 @@ fn media_title(kind: AttachmentKind, voice: bool) -> &'static str {
     }
 }
 
+/// An encrypted chat's photo, video, voice message or file. Its link is an
+/// `e2ee:` link (the file's place and key) that the media loader decrypts;
+/// photos and stickers show the file itself as their preview.
+pub(super) fn attachment_of(
+    kind: AttachmentKind,
+    title: String,
+    details: &MediaDetails,
+) -> AttachmentSummary {
+    let link = details.file.as_ref().map(|f| f.to_link());
+    let preview = matches!(kind, AttachmentKind::Image | AttachmentKind::Sticker)
+        .then(|| link.clone())
+        .flatten();
+    AttachmentSummary {
+        preview_url: preview,
+        width: details.width,
+        height: details.height,
+        duration_ms: i64::from(details.seconds) * 1000,
+        ..AttachmentSummary::new(kind, title, link)
+    }
+}
+
+/// Photos are sent with a thumbnail this big (WhatsApp's own size).
+const THUMBNAIL_SIDE: u32 = 100;
+
+/// How a file goes to an encrypted chat, and its MIME type. Only the formats
+/// every Messenger app shows go as photos, videos or voice messages; anything
+/// else (an MP3, a HEIC photo, a WebM video) goes as a file.
+fn outgoing_kind(ftype: media::FileType, voice: bool) -> (MediaKind, &'static str) {
+    match ftype.mime {
+        _ if voice => (MediaKind::Audio, "audio/ogg; codecs=opus"),
+        "image/jpeg" | "image/png" | "image/webp" | "image/gif" => (MediaKind::Image, ftype.mime),
+        "video/mp4" => (MediaKind::Video, ftype.mime),
+        mime => (MediaKind::Document, mime),
+    }
+}
+
 /// What an incoming encrypted message does.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Action {
@@ -569,17 +614,16 @@ pub(super) fn action_of(info: &MessageInfo, incoming: Incoming, me: i64) -> Opti
             voice,
             caption,
             file_name,
-            ..
+            details,
         } => {
             message.text = caption;
             let kind = if voice { AttachmentKind::Audio } else { kind };
             let title = file_name
                 .filter(|n| !n.is_empty())
                 .unwrap_or_else(|| media_title(kind, voice).to_string());
-            // Encrypted media is not downloaded yet: a named placeholder.
             message
                 .attachments
-                .push(AttachmentSummary::new(kind, title, None));
+                .push(attachment_of(kind, title, &details));
         }
         Content::Link { text, url, title } => {
             message.text = if text.is_empty() { url.clone() } else { text };
@@ -698,6 +742,11 @@ impl Backend {
             Update::State(state) => self.emit(UiEvent::Encryption(state)),
             Update::Client(client) => {
                 if let Some(e) = self.session.as_mut().and_then(|s| s.encrypted.as_mut()) {
+                    self.media
+                        .set_encrypted(client.clone().map(|client| EncryptedAccess {
+                            client,
+                            origin: e.origin.clone(),
+                        }));
                     e.client = client;
                 }
             }
@@ -725,7 +774,7 @@ impl Backend {
     fn on_encrypted_event(&mut self, ev: Event) {
         match ev {
             Event::Message { info, message } => {
-                if let Some(action) = action_of(&info, message, self.mapper.me()) {
+                if let Some(action) = action_of(&info, *message, self.mapper.me()) {
                     self.apply_action(action);
                 }
             }
@@ -910,6 +959,7 @@ impl Backend {
     /// Logged out: forget the encrypted chats of this computer.
     pub(super) fn forget_encrypted(&mut self) {
         self.kept = Kept::default();
+        self.media.set_encrypted(None);
         if let Err(e) = store::delete_e2ee() {
             tracing::warn!(
                 error = format!("{e:#}"),
@@ -994,6 +1044,149 @@ impl Backend {
                 thread,
                 otid,
                 result,
+                attachment: None,
+            });
+        });
+    }
+
+    /// Encrypt, upload and send a photo, video, voice message or file to an
+    /// encrypted chat (its pending copy is already shown). `filename` is the
+    /// name the recipient sees; `voice` marks a recorded voice message.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn send_encrypted_file(
+        &mut self,
+        thread: ThreadKey,
+        path: std::path::PathBuf,
+        otid: String,
+        ftype: media::FileType,
+        voice: Option<super::Voice>,
+        filename: String,
+        title: String,
+        reply_to: Option<String>,
+    ) {
+        let Some(client) = self.e2ee_client() else {
+            let result = Err("Encrypted chats are not connected.".to_string());
+            return self.on_internal(Internal::SendDone {
+                thread,
+                otid,
+                result,
+            });
+        };
+        let origin = self
+            .session
+            .as_ref()
+            .and_then(|s| s.encrypted.as_ref())
+            .map(|e| e.origin.clone())
+            .unwrap_or_default();
+        let (chat, members) = self.send_target(thread);
+        let reply = reply_to.and_then(|id| self.mapper.message(thread, &id).map(target_of));
+        let http = self.media.http().clone();
+        let progress =
+            super::upload_progress(self.ui.clone(), self.ctx.clone(), thread, otid.clone());
+        let tx = self.internal_tx.clone();
+        tokio::spawn(async move {
+            let result: anyhow::Result<(Sent, AttachmentSummary)> = async {
+                let data = tokio::fs::read(&path).await.context("reading the file")?;
+                let (kind, mime) = outgoing_kind(ftype, voice.is_some());
+                let seconds = voice.as_ref().map_or(0, |v| {
+                    u32::try_from((v.duration_ms + 999) / 1000).unwrap_or(0)
+                });
+                let generation = store::e2ee_generation();
+                let (data, file, dims, thumbnail) = tokio::task::spawn_blocking(move || {
+                    let file = e2ee_media::encrypt(&data, kind);
+                    let (dims, thumbnail) = if kind == MediaKind::Image {
+                        (
+                            media::decoded_dimensions(&data),
+                            media::jpeg_thumbnail(&data, THUMBNAIL_SIDE),
+                        )
+                    } else {
+                        ((0, 0), None)
+                    };
+                    (data, file, dims, thumbnail)
+                })
+                .await?;
+
+                let mut conn = client.media_conn(false).await?;
+                let mut uploaded =
+                    e2ee_media::upload(&http, &conn, &origin, &file, kind, Some(progress.clone()))
+                        .await;
+                if let Err(MediaError::Status(401 | 403)) = uploaded {
+                    // The token expired early: ask for a new one once.
+                    conn = client.media_conn(true).await?;
+                    uploaded =
+                        e2ee_media::upload(&http, &conn, &origin, &file, kind, Some(progress))
+                            .await;
+                }
+                let uploaded = uploaded?;
+                tracing::info!(thread, ?kind, size = data.len(), "encrypted file uploaded");
+
+                let outgoing = OutgoingMedia {
+                    kind,
+                    direct_path: uploaded.direct_path,
+                    object_id: uploaded.object_id,
+                    media_key: file.media_key,
+                    file_sha256: file.file_sha256,
+                    file_enc_sha256: file.file_enc_sha256,
+                    file_length: file.file_length,
+                    mime: mime.to_string(),
+                    file_name: (kind == MediaKind::Document).then(|| filename.clone()),
+                    caption: None,
+                    width: dims.0,
+                    height: dims.1,
+                    seconds,
+                    thumbnail,
+                    key_timestamp: now_secs(),
+                };
+                let draft = Draft::Media {
+                    media: &outgoing,
+                    reply_to: reply.as_ref(),
+                };
+                let sent = client.send(&chat, &draft, &members).await?;
+
+                // Keep our copy where received files go, so the chat does not
+                // depend on the original file staying where it was.
+                let file_ref = outgoing.file_ref();
+                let name = media::encrypted_cache_name(&file_ref);
+                tokio::task::spawn_blocking(move || {
+                    if let Err(e) = store::save_e2ee_media(generation, &name, &data) {
+                        tracing::debug!(error = format!("{e:#}"), "sent file not kept");
+                    }
+                });
+                let shown_kind = match kind {
+                    MediaKind::Image | MediaKind::Sticker => AttachmentKind::Image,
+                    MediaKind::Video => AttachmentKind::Video,
+                    MediaKind::Audio => AttachmentKind::Audio,
+                    MediaKind::Document => AttachmentKind::File,
+                };
+                let details = MediaDetails {
+                    file: Some(file_ref),
+                    width: dims.0,
+                    height: dims.1,
+                    seconds,
+                };
+                let mut attachment = attachment_of(shown_kind, title, &details);
+                if let Some(v) = &voice {
+                    attachment.duration_ms = v.duration_ms;
+                }
+                Ok((sent, attachment))
+            }
+            .await;
+            let (result, attachment) = match result {
+                Ok((sent, attachment)) => (Ok(sent), Some(attachment)),
+                Err(e) => {
+                    tracing::warn!(
+                        thread,
+                        error = format!("{e:#}"),
+                        "sending an encrypted file failed"
+                    );
+                    (Err(format!("{e:#}")), None)
+                }
+            };
+            let _ = tx.send(Internal::EncryptedSent {
+                thread,
+                otid,
+                result,
+                attachment,
             });
         });
     }
@@ -1004,6 +1197,7 @@ impl Backend {
         thread: ThreadKey,
         otid: String,
         result: Result<Sent, String>,
+        attachment: Option<AttachmentSummary>,
     ) {
         let sent = match result {
             Ok(sent) => sent,
@@ -1017,13 +1211,17 @@ impl Backend {
         };
         // There is no server copy to wait for: the pending message becomes it.
         if let Some(pending) = self.mapper.message(thread, &otid).cloned() {
-            let message = ChatMessage {
+            let mut message = ChatMessage {
                 id: sent.id.clone(),
                 otid: Some(otid.clone()),
                 pending: false,
                 failed: false,
                 ..pending
             };
+            // A file we sent: from now on read from where received files are kept.
+            if let Some(a) = attachment {
+                message.attachments = vec![a];
+            }
             self.emit(UiEvent::SendResult {
                 thread,
                 otid,
@@ -1226,13 +1424,96 @@ mod tests {
     }
 
     #[test]
+    fn received_files_get_an_encrypted_link() {
+        use crate::e2ee::media::MediaRef;
+        let file = MediaRef {
+            kind: MediaKind::Image,
+            direct_path: "/v/t62/x.enc?ccb=1".into(),
+            media_key: vec![5; 32],
+            file_sha256: vec![6; 32],
+            file_enc_sha256: vec![7; 32],
+            mime: "image/jpeg".into(),
+            file_length: 99,
+        };
+        let details = MediaDetails {
+            file: Some(file.clone()),
+            width: 800,
+            height: 600,
+            seconds: 0,
+        };
+        let photo = attachment_of(AttachmentKind::Image, "Photo".into(), &details);
+        let link = photo.url.clone().unwrap();
+        assert!(crate::model::is_encrypted_link(&link));
+        assert_eq!(MediaRef::from_link(&link), Some(file.clone()));
+        assert_eq!(photo.preview_url.as_deref(), Some(link.as_str()));
+        assert_eq!((photo.width, photo.height), (800, 600));
+
+        let voice = attachment_of(
+            AttachmentKind::Audio,
+            "Voice message".into(),
+            &MediaDetails {
+                file: Some(MediaRef {
+                    kind: MediaKind::Audio,
+                    ..file
+                }),
+                seconds: 4,
+                ..Default::default()
+            },
+        );
+        assert!(voice.url.is_some() && voice.preview_url.is_none());
+        assert_eq!(voice.duration_ms, 4000);
+
+        // No location in the message: shown by name, nothing to fetch.
+        let unknown = attachment_of(
+            AttachmentKind::File,
+            "a.pdf".into(),
+            &MediaDetails::default(),
+        );
+        assert_eq!(unknown.url, None);
+    }
+
+    #[test]
+    fn outgoing_kinds() {
+        use crate::model::AttachmentKind::{Audio, File, Image, Video};
+        let t = |kind, mime| media::FileType { kind, mime };
+        assert_eq!(
+            outgoing_kind(t(Image, "image/jpeg"), false).0,
+            MediaKind::Image
+        );
+        assert_eq!(
+            outgoing_kind(t(Image, "image/heic"), false).0,
+            MediaKind::Document
+        );
+        assert_eq!(
+            outgoing_kind(t(Video, "video/mp4"), false).0,
+            MediaKind::Video
+        );
+        assert_eq!(
+            outgoing_kind(t(Video, "video/webm"), false).0,
+            MediaKind::Document
+        );
+        assert_eq!(
+            outgoing_kind(t(Audio, "audio/mpeg"), false).0,
+            MediaKind::Document
+        );
+        assert_eq!(
+            outgoing_kind(t(Audio, "audio/ogg"), true),
+            (MediaKind::Audio, "audio/ogg; codecs=opus")
+        );
+        assert_eq!(
+            outgoing_kind(t(File, "application/pdf"), false),
+            (MediaKind::Document, "application/pdf")
+        );
+    }
+
+    #[test]
     fn group_media_link_and_location() {
         let media = incoming(Content::Media {
             kind: AttachmentKind::Image,
             voice: false,
             caption: "look".into(),
             file_name: None,
-            transport: vec![1, 2],
+            details: Default::default(),
         });
         let Some(Action::Show { message, is_group }) =
             action_of(&info("555@g.us", "200.1@msgr", false), media, ME)
@@ -1250,7 +1531,7 @@ mod tests {
             voice: true,
             caption: String::new(),
             file_name: None,
-            transport: Vec::new(),
+            details: Default::default(),
         });
         let Some(Action::Show { message, .. }) =
             action_of(&info("200@msgr", "200@msgr", false), voice, ME)

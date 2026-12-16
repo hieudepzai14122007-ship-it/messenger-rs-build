@@ -201,6 +201,8 @@ enum Action {
 struct Chip {
     label: String,
     url: Option<String>,
+    /// The file's name when `url` is an encrypted chat's file: clicking saves it.
+    save_as: Option<String>,
 }
 
 fn kind_label(kind: AttachmentKind) -> &'static str {
@@ -295,10 +297,10 @@ impl App {
         };
         let p = theme::palette(ui.ctx());
         let area = ui.max_rect();
+        self.drop_files_ui(ui, key, area);
+        self.paste_ui(ui, key);
         if !thread.encrypted {
-            // Files and typing indicators are not sent to encrypted chats yet.
-            self.drop_files_ui(ui, key, area);
-            self.paste_ui(ui, key);
+            // Typing indicators are not sent to encrypted chats yet.
             self.typing_tick(ui.ctx(), key);
         }
         if ui.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::F)))
@@ -409,24 +411,21 @@ impl App {
             // The row's full height up front, so the first button is centred like the last.
             ui.set_min_height(row_height);
             let gap = ui.spacing().item_spacing.x;
-            // Photos, files and voice messages go to unencrypted chats only (for now).
-            if !thread.encrypted {
-                let attach = egui::Button::new(RichText::new("📎").size(17.0).color(p.accent))
-                    .fill(p.field_bg)
-                    .corner_radius(CornerRadius::same(18))
-                    .min_size(attach_size);
-                if ui
-                    .add(attach)
-                    .on_hover_text("Send photos or videos (or drop them here)")
-                    .clicked()
-                {
-                    pick = true;
-                }
-                let mic = voice::round_button(ui, p.field_bg, "Record a voice message");
-                voice::mic_icon(ui.painter(), mic.rect.center(), 17.0, p.accent);
-                if mic.clicked() {
-                    record = true;
-                }
+            let attach = egui::Button::new(RichText::new("📎").size(17.0).color(p.accent))
+                .fill(p.field_bg)
+                .corner_radius(CornerRadius::same(18))
+                .min_size(attach_size);
+            if ui
+                .add(attach)
+                .on_hover_text("Send photos or videos (or drop them here)")
+                .clicked()
+            {
+                pick = true;
+            }
+            let mic = voice::round_button(ui, p.field_bg, "Record a voice message");
+            voice::mic_icon(ui.painter(), mic.rect.center(), 17.0, p.accent);
+            if mic.clicked() {
+                record = true;
             }
             let text_width = (ui.available_width() - button_size.x - gap).max(80.0);
             ui.allocate_ui(vec2(text_width, row_height), |ui| {
@@ -1808,6 +1807,11 @@ impl MessageRow<'_> {
             .map(|a| Chip {
                 label: format!("[{}] {}", kind_label(a.kind), a.title),
                 url: a.url.clone(),
+                save_as: a
+                    .url
+                    .as_deref()
+                    .filter(|u| crate::model::is_encrypted_link(u))
+                    .map(|_| a.title.clone()),
             })
             .chain(text::find_urls(&m.text).into_iter().map(|u| Chip {
                 label: format!(
@@ -1816,6 +1820,7 @@ impl MessageRow<'_> {
                             .trim_start_matches("http://")
                     ),
                 url: Some(u.to_string()),
+                save_as: None,
             }))
             .collect();
         let chip_pad = vec2(10.0, 5.0);
@@ -2013,13 +2018,29 @@ impl MessageRow<'_> {
                         Stroke::new(1.0, text_color),
                     );
                 }
-                if let Some(url) = &chip.url {
-                    let response = response
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text(url);
-                    if response.clicked() {
-                        ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                match (&chip.url, &chip.save_as) {
+                    // An encrypted chat's file: the app fetches and decrypts it.
+                    (Some(url), Some(filename)) => {
+                        let response = response
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Save to Downloads");
+                        if response.clicked() {
+                            action = Some(Action::Media {
+                                url: url.clone(),
+                                filename: filename.clone(),
+                                save: true,
+                            });
+                        }
                     }
+                    (Some(url), None) => {
+                        let response = response
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(url);
+                        if response.clicked() {
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                        }
+                    }
+                    (None, _) => {}
                 }
             }
 

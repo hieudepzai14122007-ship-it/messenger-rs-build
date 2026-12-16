@@ -132,7 +132,7 @@ pub enum Event {
     Disconnected(DisconnectReason),
     Message {
         info: MessageInfo,
-        message: Incoming,
+        message: Box<Incoming>,
     },
     /// A message we could not decrypt (sent before this device existed, or a
     /// broken session; the sender's device is asked to try again).
@@ -177,6 +177,8 @@ struct Inner {
     groups: StdMutex<HashMap<String, GroupMembers>>,
     /// Retry receipts sent per message id (give up after a few).
     retries: StdMutex<HashMap<String, u32>>,
+    /// The media servers and upload token, until they expire.
+    media_conn: StdMutex<Option<(stanza::MediaConnInfo, std::time::Instant)>>,
 }
 
 /// The members of a group as the server last listed them.
@@ -292,6 +294,7 @@ impl Client {
                 devices: StdMutex::new(HashMap::new()),
                 groups: StdMutex::new(HashMap::new()),
                 retries: StdMutex::new(HashMap::new()),
+                media_conn: StdMutex::new(None),
             }),
         };
         tokio::spawn(client.clone().read_loop(frames));
@@ -657,7 +660,7 @@ impl Client {
                     if message.content.is_some() {
                         self.emit(Event::Message {
                             info: info.clone(),
-                            message,
+                            message: Box::new(message),
                         });
                     }
                 }
@@ -861,6 +864,24 @@ impl Client {
         Ok(())
     }
 
+    /// Where photos and files are uploaded and downloaded, and the token for
+    /// it (cached; `refresh` asks again, e.g. after the server refused it).
+    pub async fn media_conn(&self, refresh: bool) -> Result<stanza::MediaConnInfo, ClientError> {
+        if !refresh
+            && let Some((mc, expires)) = &*self.inner.media_conn.lock().expect("media lock")
+            && std::time::Instant::now() < *expires
+        {
+            return Ok(mc.clone());
+        }
+        let resp = self.iq(stanza::media_conn_query).await?;
+        let mc = stanza::parse_media_conn(&resp)?;
+        // Ask again a little early; a missing TTL means a few minutes.
+        let ttl = Duration::from_secs(mc.ttl_secs.clamp(60, 24 * 3600).saturating_sub(30));
+        *self.inner.media_conn.lock().expect("media lock") =
+            Some((mc.clone(), std::time::Instant::now() + ttl));
+        Ok(mc)
+    }
+
     fn mark_group_stale(&self, group: &str) {
         if let Some(g) = self
             .inner
@@ -1001,7 +1022,7 @@ impl Client {
                         device,
                         matches!(ct, Ciphertext::PreKey(_)),
                         ct.into_bytes(),
-                        None,
+                        out.media_type,
                         out.hide_on_failure,
                     )),
                     Err(e) => warn!(%device, error = %e, "Could not encrypt for a device"),
@@ -1035,7 +1056,7 @@ impl Client {
             group: group_ciphertext.map(|ct| {
                 (
                     expected.clone(),
-                    stanza::sender_key_enc(ct, out.hide_on_failure),
+                    stanza::sender_key_enc(ct, out.media_type, out.hide_on_failure),
                 )
             }),
         });

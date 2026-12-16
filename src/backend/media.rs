@@ -13,6 +13,8 @@ use image::{DynamicImage, ImageDecoder, ImageReader};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Semaphore;
 
+use crate::e2ee::client::Client as E2eeClient;
+use crate::e2ee::media::{self as e2ee_media, MediaError, MediaRef};
 use crate::model::{AttachmentKind, DecodedAudio, DecodedImage, ImageKey, MediaSource, UiEvent};
 
 /// Messenger refuses attachments above 25 MB.
@@ -121,6 +123,28 @@ pub fn image_dimensions(path: &Path) -> Option<(u32, u32)> {
         .ok()
 }
 
+/// Pixel size of an image in memory, as shown (EXIF rotation applied);
+/// (0, 0) when it cannot be read.
+pub fn decoded_dimensions(bytes: &[u8]) -> (u32, u32) {
+    let size = || -> Option<(u32, u32)> {
+        let mut decoder = ImageReader::new(Cursor::new(bytes))
+            .with_guessed_format()
+            .ok()?
+            .into_decoder()
+            .ok()?;
+        let (w, h) = decoder.dimensions();
+        let turned = matches!(
+            decoder.orientation().ok()?,
+            image::metadata::Orientation::Rotate90
+                | image::metadata::Orientation::Rotate270
+                | image::metadata::Orientation::Rotate90FlipH
+                | image::metadata::Orientation::Rotate270FlipH
+        );
+        Some(if turned { (h, w) } else { (w, h) })
+    };
+    size().unwrap_or((0, 0))
+}
+
 /// Decode an image (EXIF rotation applied) and shrink it so no side exceeds `max_side`.
 pub fn decode(bytes: &[u8], max_side: u32) -> Result<DecodedImage> {
     let reader = ImageReader::new(Cursor::new(bytes))
@@ -149,6 +173,28 @@ pub fn decode(bytes: &[u8], max_side: u32) -> Result<DecodedImage> {
         height: rgba.height(),
         rgba: Arc::from(rgba.into_raw()),
     })
+}
+
+/// A small JPEG of a photo (no side above `max_side`), sent with it in
+/// encrypted chats and shown while the photo loads. Returns (JPEG, width, height).
+pub fn jpeg_thumbnail(bytes: &[u8], max_side: u32) -> Option<(Vec<u8>, u32, u32)> {
+    use image::ImageEncoder;
+    let img = decode(bytes, max_side).ok()?;
+    // JPEG has no alpha: flatten onto white.
+    let rgb: Vec<u8> = img
+        .rgba
+        .chunks_exact(4)
+        .flat_map(|px| {
+            let a = u16::from(px[3]);
+            let mix = |c: u8| ((u16::from(c) * a + 255 * (255 - a)) / 255) as u8;
+            [mix(px[0]), mix(px[1]), mix(px[2])]
+        })
+        .collect();
+    let mut out = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 60)
+        .write_image(&rgb, img.width, img.height, image::ExtendedColorType::Rgb8)
+        .ok()?;
+    Some((out, img.width, img.height))
 }
 
 /// Photos and videos downloaded to be opened in another app.
@@ -312,12 +358,21 @@ fn unique_path(dir: &Path, name: &str) -> PathBuf {
         .unwrap_or(first)
 }
 
+/// What the loader needs for files of encrypted chats (`e2ee:` links): the
+/// connection that names the media servers, and Messenger's web origin.
+#[derive(Clone)]
+pub struct EncryptedAccess {
+    pub client: E2eeClient,
+    pub origin: String,
+}
+
 /// Downloads and decodes media for the UI. Cheap to clone.
 #[derive(Clone)]
 pub struct Media {
     http: reqwest::Client,
     ui: std::sync::mpsc::Sender<UiEvent>,
     ctx: egui::Context,
+    encrypted: Arc<Mutex<Option<EncryptedAccess>>>,
     inflight: Arc<Mutex<HashSet<ImageKey>>>,
     audio_inflight: Arc<Mutex<HashSet<MediaSource>>>,
     slots: Arc<Semaphore>,
@@ -336,6 +391,7 @@ impl Media {
             http,
             ui,
             ctx,
+            encrypted: Arc::new(Mutex::new(None)),
             inflight: Arc::new(Mutex::new(HashSet::new())),
             audio_inflight: Arc::new(Mutex::new(HashSet::new())),
             slots: Arc::new(Semaphore::new(PARALLEL_IMAGES)),
@@ -345,6 +401,54 @@ impl Media {
     fn emit(&self, ev: UiEvent) {
         let _ = self.ui.send(ev);
         self.ctx.request_repaint();
+    }
+
+    /// Encrypted chats connected (or not): their files can be fetched (or not).
+    pub fn set_encrypted(&self, access: Option<EncryptedAccess>) {
+        *self.encrypted.lock().unwrap() = access;
+    }
+
+    pub fn http(&self) -> &reqwest::Client {
+        &self.http
+    }
+
+    /// The file behind an `e2ee:` link, decrypted: from this computer if it was
+    /// fetched before, else from the media servers. Returns (MIME type, bytes).
+    pub async fn fetch_encrypted(&self, link: &str, limit: u64) -> Result<(String, Vec<u8>)> {
+        let r = MediaRef::from_link(link).context("damaged link to an encrypted file")?;
+        if r.file_length > limit {
+            bail!("file too large");
+        }
+        let name = encrypted_cache_name(&r);
+        let cached = {
+            let name = name.clone();
+            tokio::task::spawn_blocking(move || super::store::load_e2ee_media(&name)).await?
+        };
+        if let Some(data) = cached {
+            return Ok((r.mime, data));
+        }
+        let generation = super::store::e2ee_generation();
+        let access = self
+            .encrypted
+            .lock()
+            .unwrap()
+            .clone()
+            .context("encrypted chats are not connected")?;
+        let mut conn = access.client.media_conn(false).await?;
+        let mut result = e2ee_media::download(&self.http, &conn, &access.origin, &r, limit).await;
+        if let Err(MediaError::Status(401 | 403)) = result {
+            // The servers' token expired early: ask for a new one once.
+            conn = access.client.media_conn(true).await?;
+            result = e2ee_media::download(&self.http, &conn, &access.origin, &r, limit).await;
+        }
+        let data = result?;
+        let to_keep = data.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Err(e) = super::store::save_e2ee_media(generation, &name, &to_keep) {
+                tracing::debug!(error = format!("{e:#}"), "encrypted file not kept");
+            }
+        });
+        Ok((r.mime, data))
     }
 
     /// Load an image in the background; answers with `UiEvent::ImageLoaded`.
@@ -377,6 +481,9 @@ impl Media {
                     bail!("image file too large to preview");
                 }
                 tokio::fs::read(path).await.context("reading the file")?
+            }
+            MediaSource::Url(url) if e2ee_media::is_link(url) => {
+                self.fetch_encrypted(url, MAX_IMAGE_BYTES).await?.1
             }
             MediaSource::Url(url) => self.download(url, MAX_IMAGE_BYTES).await?.1,
         };
@@ -412,6 +519,9 @@ impl Media {
                     bail!("audio file too large to play here");
                 }
                 tokio::fs::read(path).await.context("reading the file")?
+            }
+            MediaSource::Url(url) if e2ee_media::is_link(url) => {
+                self.fetch_encrypted(url, MAX_AUDIO_BYTES).await?.1
             }
             MediaSource::Url(url) => self.download(url, MAX_AUDIO_BYTES).await?.1,
         };
@@ -467,6 +577,9 @@ impl Media {
     }
 
     async fn download_to_disk(&self, url: &str, filename: &str, save: bool) -> Result<PathBuf> {
+        if e2ee_media::is_link(url) {
+            return self.encrypted_to_disk(url, filename, save).await;
+        }
         check_url(url)?;
         let mut resp = self
             .http
@@ -528,6 +641,55 @@ impl Media {
         tokio::fs::rename(&part, &target).await?;
         Ok(target)
     }
+}
+
+impl Media {
+    /// `download_to_disk` for a file of an encrypted chat. Saving keeps any
+    /// kind of file; opening only photos, videos and audio, as for other chats.
+    async fn encrypted_to_disk(&self, link: &str, filename: &str, save: bool) -> Result<PathBuf> {
+        let (mime, data) = self.fetch_encrypted(link, MAX_DOWNLOAD_BYTES).await?;
+        let ext = media_extension(&mime);
+        let target = if save {
+            let dir = dirs::download_dir()
+                .or_else(dirs::home_dir)
+                .context("no Downloads folder")?;
+            let mut name = safe_filename(filename);
+            if let Some(ext) = ext
+                && Path::new(&name).extension().is_none()
+            {
+                name = format!("{name}.{ext}");
+            }
+            unique_path(&dir, &name)
+        } else {
+            let ext = ext.context("not a photo or video")?;
+            let dir = cache_dir()?;
+            tokio::fs::create_dir_all(&dir).await?;
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            link.hash(&mut h);
+            dir.join(format!("{:016x}.{ext}", h.finish()))
+        };
+        let part = target.with_extension("part");
+        tokio::fs::write(&part, &data)
+            .await
+            .with_context(|| format!("writing {}", part.display()))?;
+        tokio::fs::rename(&part, &target).await?;
+        Ok(target)
+    }
+}
+
+/// The cache file of a decrypted file: named by the hash of its encrypted bytes.
+pub(super) fn encrypted_cache_name(r: &MediaRef) -> String {
+    let hex: String = if r.file_enc_sha256.is_empty() {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        r.direct_path.hash(&mut h);
+        format!("{:016x}", h.finish())
+    } else {
+        r.file_enc_sha256
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
+    format!("{hex}.bin")
 }
 
 fn content_type(resp: &reqwest::Response) -> String {
@@ -602,6 +764,17 @@ mod tests {
         assert_eq!((d.width, d.height), (30, 20));
         assert!(decode(b"not an image", 100).is_err());
         assert!(decode(&png(10, 10)[..20], 100).is_err());
+    }
+
+    #[test]
+    fn thumbnails_are_small_jpegs() {
+        assert_eq!(decoded_dimensions(&png(400, 100)), (400, 100));
+        assert_eq!(decoded_dimensions(b"nope"), (0, 0));
+        let (jpeg, w, h) = jpeg_thumbnail(&png(400, 100), 100).unwrap();
+        assert_eq!((w, h), (100, 25));
+        assert!(jpeg.starts_with(b"\xff\xd8\xff"));
+        assert_eq!(decode(&jpeg, 1000).unwrap().width, 100);
+        assert!(jpeg_thumbnail(b"nope", 100).is_none());
     }
 
     #[test]

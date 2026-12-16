@@ -10,7 +10,8 @@ use hmac::{Hmac, KeyInit, Mac};
 use prost::Message;
 use sha2::Sha256;
 
-use super::pb::{application as app, common, consumer, transport};
+use super::media::{MediaKind, MediaRef};
+use super::pb::{application as app, common, consumer, media as mt, transport};
 use crate::model::AttachmentKind;
 
 /// `enc v="3"`: Messenger's message format (no plaintext padding to strip).
@@ -39,14 +40,13 @@ pub struct MessageRef {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Content {
     Text(String),
-    /// A photo, video, voice message, file or sticker. `transport` is the
-    /// serialized media transport (where to download it and its keys).
+    /// A photo, video, voice message, file or sticker.
     Media {
         kind: AttachmentKind,
         voice: bool,
         caption: String,
         file_name: Option<String>,
-        transport: Vec<u8>,
+        details: MediaDetails,
     },
     /// A link with its preview.
     Link {
@@ -88,6 +88,73 @@ pub struct Incoming {
     pub sent_to: Option<String>,
 }
 
+/// What a message's media transport says about its file.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MediaDetails {
+    /// Where to download it and its key; `None` if the message does not say.
+    pub file: Option<MediaRef>,
+    pub width: u32,
+    pub height: u32,
+    /// Length of a video or voice message.
+    pub seconds: u32,
+}
+
+/// Read the kind-specific transport of a photo, video, audio, file or sticker.
+/// A transport that does not parse leaves the file unknown (shown by name).
+fn media_details(kind: AttachmentKind, sub: Option<&common::SubProtocol>) -> MediaDetails {
+    let Some(sub) = sub else {
+        return MediaDetails::default();
+    };
+    let wrapped = |w: Option<mt::Wrapped>| w.and_then(|w| w.transport);
+    let file = |k: MediaKind, t: Option<mt::WaMediaTransport>| {
+        t.and_then(|t| MediaRef::from_transport(k, &t))
+    };
+    let parsed = match kind {
+        AttachmentKind::Image => sub.decode::<mt::ImageTransport>().map(|t| {
+            let a = t.ancillary.unwrap_or_default();
+            MediaDetails {
+                file: file(MediaKind::Image, wrapped(t.integral)),
+                width: a.width.unwrap_or(0),
+                height: a.height.unwrap_or(0),
+                seconds: 0,
+            }
+        }),
+        AttachmentKind::Video => sub.decode::<mt::VideoTransport>().map(|t| {
+            let a = t.ancillary.unwrap_or_default();
+            MediaDetails {
+                file: file(MediaKind::Video, wrapped(t.integral)),
+                width: a.width.unwrap_or(0),
+                height: a.height.unwrap_or(0),
+                seconds: a.seconds.unwrap_or(0),
+            }
+        }),
+        AttachmentKind::Audio => sub.decode::<mt::AudioTransport>().map(|t| MediaDetails {
+            file: file(MediaKind::Audio, wrapped(t.integral)),
+            seconds: t.ancillary.and_then(|a| a.seconds).unwrap_or(0),
+            ..Default::default()
+        }),
+        AttachmentKind::Sticker | AttachmentKind::File => {
+            let k = if kind == AttachmentKind::Sticker {
+                MediaKind::Sticker
+            } else {
+                MediaKind::Document
+            };
+            sub.decode::<mt::OtherTransport>().map(|t| {
+                let a = t.ancillary.unwrap_or_default();
+                let sticker = k == MediaKind::Sticker;
+                MediaDetails {
+                    file: file(k, wrapped(t.integral)),
+                    width: if sticker { a.width.unwrap_or(0) } else { 0 },
+                    height: if sticker { a.height.unwrap_or(0) } else { 0 },
+                    seconds: 0,
+                }
+            })
+        }
+        AttachmentKind::Link | AttachmentKind::Other => return MediaDetails::default(),
+    };
+    parsed.unwrap_or_default()
+}
+
 fn text_of(t: Option<&common::MessageText>) -> String {
     t.and_then(|t| t.text.clone()).unwrap_or_default()
 }
@@ -110,7 +177,7 @@ fn media(
         voice: false,
         caption: text_of(caption),
         file_name: None,
-        transport: sub.and_then(|s| s.payload.clone()).unwrap_or_default(),
+        details: media_details(kind, sub),
     }
 }
 
@@ -248,6 +315,157 @@ pub struct Outgoing {
     pub edit: Option<&'static str>,
     /// `decrypt-fail` attribute: hide, rather than show "waiting for this message".
     pub hide_on_failure: bool,
+    /// `mediatype` attribute of each `<enc>`, for photos, videos and files.
+    pub media_type: Option<&'static str>,
+}
+
+/// A file we uploaded, to send as a message.
+#[derive(Clone, PartialEq)]
+pub struct OutgoingMedia {
+    /// Image, Video, Audio (a voice message) or Document.
+    pub kind: MediaKind,
+    pub direct_path: String,
+    pub object_id: Option<String>,
+    pub media_key: [u8; 32],
+    pub file_sha256: [u8; 32],
+    pub file_enc_sha256: [u8; 32],
+    pub file_length: u64,
+    pub mime: String,
+    /// Documents: the name the recipient sees.
+    pub file_name: Option<String>,
+    pub caption: Option<String>,
+    pub width: u32,
+    pub height: u32,
+    pub seconds: u32,
+    /// A small JPEG shown while the photo loads, with its size.
+    pub thumbnail: Option<(Vec<u8>, u32, u32)>,
+    /// Unix seconds when the key was made.
+    pub key_timestamp: i64,
+}
+
+// Not derived: the media key decrypts the file.
+impl std::fmt::Debug for OutgoingMedia {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutgoingMedia")
+            .field("kind", &self.kind)
+            .field("mime", &self.mime)
+            .field("file_length", &self.file_length)
+            .finish_non_exhaustive()
+    }
+}
+
+impl OutgoingMedia {
+    /// Where the file is, as a received copy of this message would say.
+    pub fn file_ref(&self) -> MediaRef {
+        MediaRef {
+            kind: self.kind,
+            direct_path: self.direct_path.clone(),
+            media_key: self.media_key.to_vec(),
+            file_sha256: self.file_sha256.to_vec(),
+            file_enc_sha256: self.file_enc_sha256.to_vec(),
+            mime: self.mime.clone(),
+            file_length: self.file_length,
+        }
+    }
+
+    fn transport(&self) -> mt::WaMediaTransport {
+        mt::WaMediaTransport {
+            integral: Some(mt::Integral {
+                file_sha256: Some(self.file_sha256.to_vec()),
+                media_key: Some(self.media_key.to_vec()),
+                file_enc_sha256: Some(self.file_enc_sha256.to_vec()),
+                direct_path: Some(self.direct_path.clone()),
+                media_key_timestamp: Some(self.key_timestamp),
+            }),
+            ancillary: Some(mt::Ancillary {
+                file_length: Some(self.file_length),
+                mimetype: Some(self.mime.clone()),
+                thumbnail: self.thumbnail.as_ref().map(|(jpeg, w, h)| mt::Thumbnail {
+                    jpeg_thumbnail: Some(jpeg.clone()),
+                    thumbnail_width: Some(*w),
+                    thumbnail_height: Some(*h),
+                }),
+                object_id: self.object_id.clone(),
+            }),
+        }
+    }
+
+    /// The consumer content for this file, and the `mediatype` attribute
+    /// (whatsmeow `getAttrsFromFBConsumerMessage`).
+    fn content(&self) -> (consumer::ContentKind, &'static str) {
+        use consumer::ContentKind;
+        let wrapped = |audio_format: Option<i32>| {
+            Some(mt::Wrapped {
+                transport: Some(self.transport()),
+                audio_format,
+            })
+        };
+        let some = |n: u32| (n > 0).then_some(n);
+        let caption =
+            self.caption
+                .as_ref()
+                .filter(|c| !c.is_empty())
+                .map(|c| common::MessageText {
+                    text: Some(c.clone()),
+                    ..Default::default()
+                });
+        fn wrap<M: prost::Message>(m: &M) -> common::SubProtocol {
+            common::SubProtocol::wrap(m, mt::TRANSPORT_VERSION)
+        }
+        match self.kind {
+            MediaKind::Image | MediaKind::Sticker => (
+                ContentKind::ImageMessage(consumer::ImageMessage {
+                    image: Some(wrap(&mt::ImageTransport {
+                        integral: wrapped(None),
+                        ancillary: Some(mt::ImageAncillary {
+                            height: some(self.height),
+                            width: some(self.width),
+                        }),
+                    })),
+                    caption,
+                }),
+                "image",
+            ),
+            MediaKind::Video => (
+                ContentKind::VideoMessage(consumer::VideoMessage {
+                    video: Some(wrap(&mt::VideoTransport {
+                        integral: wrapped(None),
+                        ancillary: Some(mt::VideoAncillary {
+                            seconds: some(self.seconds),
+                            gif_playback: None,
+                            height: some(self.height),
+                            width: some(self.width),
+                        }),
+                    })),
+                    caption,
+                }),
+                "video",
+            ),
+            MediaKind::Audio => (
+                ContentKind::AudioMessage(consumer::AudioMessage {
+                    audio: Some(wrap(&mt::AudioTransport {
+                        // 1: Opus, what this app records.
+                        integral: wrapped(self.mime.contains("opus").then_some(1)),
+                        ancillary: Some(mt::AudioAncillary {
+                            seconds: some(self.seconds),
+                        }),
+                    })),
+                    ptt: Some(true),
+                }),
+                "ptt",
+            ),
+            MediaKind::Document => (
+                ContentKind::DocumentMessage(consumer::DocumentMessage {
+                    document: Some(wrap(&mt::OtherTransport {
+                        integral: wrapped(None),
+                        ancillary: None,
+                    })),
+                    file_name: self.file_name.clone(),
+                }),
+                "document",
+            ),
+        }
+    }
 }
 
 fn message_key(target: &MessageRef, chat: &str, from_me: bool) -> common::MessageKey {
@@ -277,6 +495,11 @@ pub enum Draft<'a> {
     Revoke {
         target: &'a MessageRef,
     },
+    /// A photo, video, voice message or file, already uploaded.
+    Media {
+        media: &'a OutgoingMedia,
+        reply_to: Option<&'a MessageRef>,
+    },
 }
 
 /// Build the application layers for `draft` in `chat` (a chat JID as text).
@@ -284,7 +507,25 @@ pub enum Draft<'a> {
 pub fn encode(draft: &Draft<'_>, chat: &str, franking_key: [u8; 32], now_ms: i64) -> Outgoing {
     use consumer::{ApplicationContent, ApplicationData, ContentKind, PayloadKind};
     let mut quoted = None;
+    let mut media_type = None;
     let (payload, stanza_type, edit, hide) = match draft {
+        Draft::Media { media, reply_to } => {
+            quoted = reply_to.map(|r| app::QuotedMessage {
+                stanza_id: Some(r.id.clone()),
+                participant: Some(r.sender.clone()),
+                ..Default::default()
+            });
+            let (content, mt) = media.content();
+            media_type = Some(mt);
+            (
+                PayloadKind::Content(consumer::Content {
+                    content: Some(content),
+                }),
+                "media",
+                None,
+                false,
+            )
+        }
         Draft::Text { text, reply_to } => {
             quoted = reply_to.map(|r| app::QuotedMessage {
                 stanza_id: Some(r.id.clone()),
@@ -383,6 +624,7 @@ pub fn encode(draft: &Draft<'_>, chat: &str, franking_key: [u8; 32], now_ms: i64
         stanza_type,
         edit,
         hide_on_failure: hide,
+        media_type,
     }
 }
 
@@ -459,6 +701,144 @@ mod tests {
         let inc = decode(&plain).unwrap();
         assert_eq!(inc.content, None);
         assert_eq!(inc.sender_key, Some(("55@g.us".into(), vec![1, 2, 3])));
+    }
+
+    fn uploaded(kind: MediaKind, mime: &str) -> OutgoingMedia {
+        OutgoingMedia {
+            kind,
+            direct_path: "/v/t62.7118-24/1_2.enc?ccb=11-4".into(),
+            object_id: Some("4242".into()),
+            media_key: [1; 32],
+            file_sha256: [2; 32],
+            file_enc_sha256: [3; 32],
+            file_length: 12_345,
+            mime: mime.into(),
+            file_name: None,
+            caption: None,
+            width: 0,
+            height: 0,
+            seconds: 0,
+            thumbnail: None,
+            key_timestamp: 1_700_000_000,
+        }
+    }
+
+    fn sent_and_read(media: &OutgoingMedia, reply_to: Option<&MessageRef>) -> (Outgoing, Incoming) {
+        round_trip(Draft::Media { media, reply_to })
+    }
+
+    #[test]
+    fn photos_read_back_with_their_file_and_size() {
+        let photo = OutgoingMedia {
+            width: 640,
+            height: 480,
+            caption: Some("look (^_^)".into()),
+            thumbnail: Some((vec![0xff, 0xd8], 100, 75)),
+            ..uploaded(MediaKind::Image, "image/jpeg")
+        };
+        let target = MessageRef {
+            id: "3EB0Q".into(),
+            sender: "100002@msgr".into(),
+        };
+        let (out, inc) = sent_and_read(&photo, Some(&target));
+        assert_eq!(out.stanza_type, "media");
+        assert_eq!(out.media_type, Some("image"));
+        assert!(!out.hide_on_failure);
+        assert_eq!(inc.reply_to, Some(target));
+        let Some(Content::Media {
+            kind,
+            voice,
+            caption,
+            details,
+            ..
+        }) = inc.content
+        else {
+            panic!("expected media, got {:?}", inc.content);
+        };
+        assert_eq!(
+            (kind, voice, caption.as_str()),
+            (AttachmentKind::Image, false, "look (^_^)")
+        );
+        assert_eq!((details.width, details.height), (640, 480));
+        assert_eq!(details.file, Some(photo.file_ref()));
+    }
+
+    #[test]
+    fn voice_video_and_files_read_back() {
+        let voice = OutgoingMedia {
+            seconds: 7,
+            ..uploaded(MediaKind::Audio, "audio/ogg; codecs=opus")
+        };
+        let (out, inc) = sent_and_read(&voice, None);
+        assert_eq!(out.media_type, Some("ptt"));
+        let Some(Content::Media {
+            kind,
+            voice: ptt,
+            details,
+            ..
+        }) = inc.content
+        else {
+            panic!("expected media");
+        };
+        assert_eq!(
+            (kind, ptt, details.seconds),
+            (AttachmentKind::Audio, true, 7)
+        );
+        assert_eq!(details.file.unwrap().kind, MediaKind::Audio);
+
+        let video = OutgoingMedia {
+            seconds: 12,
+            ..uploaded(MediaKind::Video, "video/mp4")
+        };
+        let (out, inc) = sent_and_read(&video, None);
+        assert_eq!(out.media_type, Some("video"));
+        let Some(Content::Media { kind, details, .. }) = inc.content else {
+            panic!("expected media");
+        };
+        assert_eq!((kind, details.seconds), (AttachmentKind::Video, 12));
+
+        let doc = OutgoingMedia {
+            file_name: Some("report.pdf".into()),
+            ..uploaded(MediaKind::Document, "application/pdf")
+        };
+        let (out, inc) = sent_and_read(&doc, None);
+        assert_eq!(out.media_type, Some("document"));
+        let Some(Content::Media {
+            kind,
+            file_name,
+            details,
+            ..
+        }) = inc.content
+        else {
+            panic!("expected media");
+        };
+        assert_eq!(kind, AttachmentKind::File);
+        assert_eq!(file_name.as_deref(), Some("report.pdf"));
+        let file = details.file.unwrap();
+        assert_eq!(
+            (file.kind, file.mime.as_str()),
+            (MediaKind::Document, "application/pdf")
+        );
+        assert!(
+            !format!("{doc:?}").contains("[1, 1"),
+            "media keys stay out of logs"
+        );
+    }
+
+    #[test]
+    fn unreadable_transports_leave_the_file_unknown() {
+        let garbage = common::SubProtocol {
+            payload: Some(vec![0xff, 0xff, 0xff]),
+            version: Some(1),
+        };
+        assert_eq!(
+            media_details(AttachmentKind::Image, Some(&garbage)),
+            MediaDetails::default()
+        );
+        assert_eq!(
+            media_details(AttachmentKind::Video, None),
+            MediaDetails::default()
+        );
     }
 
     /// The two halves of a group send, as a member device sees them: our key
@@ -661,7 +1041,7 @@ mod tests {
                 voice: true,
                 caption: String::new(),
                 file_name: None,
-                transport: vec![1, 2, 3],
+                details: MediaDetails::default(),
             })
         );
         // Instagram's application version is refused, garbage is an error.

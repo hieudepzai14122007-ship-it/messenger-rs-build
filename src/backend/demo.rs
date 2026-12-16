@@ -975,8 +975,8 @@ impl Demo {
             page.push(last);
             self.decorate(&t, &mut page);
             if spec.encrypted {
-                // Text only: the app does not download encrypted photos and files yet.
-                page.retain(|m| m.attachments.is_empty() && m.reply_to.is_none());
+                // Nothing quoting what came before this computer was set up.
+                page.retain(|m| m.reply_to.is_none());
                 // Sent before this computer was set up: it can't be read here.
                 let first_ts = page.first().map_or(last_ts, |m| m.timestamp_ms);
                 let lost = ChatMessage {

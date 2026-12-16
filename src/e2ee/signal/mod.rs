@@ -16,6 +16,9 @@ mod keys;
 mod proto;
 pub mod protocol;
 mod ratchet;
+
+/// Shared with the encryption of photos and files.
+pub(crate) use ratchet::{aes_cbc_decrypt, aes_cbc_encrypt, derive_secrets, hmac_sha256};
 mod session;
 mod state;
 mod store;

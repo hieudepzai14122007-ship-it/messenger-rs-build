@@ -528,6 +528,151 @@ pub mod consumer {
     }
 }
 
+/// `WAMediaTransport`: where a photo, video, voice message or file is
+/// stored, and the keys to read it. Each kind wraps the shared part in its own
+/// message with a few extra fields.
+pub mod media {
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct WaMediaTransport {
+        #[prost(message, optional, tag = "1")]
+        pub integral: Option<Integral>,
+        #[prost(message, optional, tag = "2")]
+        pub ancillary: Option<Ancillary>,
+    }
+
+    /// What is needed to download and decrypt the file.
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct Integral {
+        #[prost(bytes = "vec", optional, tag = "1")]
+        pub file_sha256: Option<Vec<u8>>,
+        #[prost(bytes = "vec", optional, tag = "2")]
+        pub media_key: Option<Vec<u8>>,
+        #[prost(bytes = "vec", optional, tag = "3")]
+        pub file_enc_sha256: Option<Vec<u8>>,
+        #[prost(string, optional, tag = "4")]
+        pub direct_path: Option<String>,
+        #[prost(int64, optional, tag = "5")]
+        pub media_key_timestamp: Option<i64>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct Ancillary {
+        #[prost(uint64, optional, tag = "1")]
+        pub file_length: Option<u64>,
+        #[prost(string, optional, tag = "2")]
+        pub mimetype: Option<String>,
+        #[prost(message, optional, tag = "3")]
+        pub thumbnail: Option<Thumbnail>,
+        #[prost(string, optional, tag = "4")]
+        pub object_id: Option<String>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct Thumbnail {
+        #[prost(bytes = "vec", optional, tag = "1")]
+        pub jpeg_thumbnail: Option<Vec<u8>>,
+        #[prost(uint32, optional, tag = "3")]
+        pub thumbnail_width: Option<u32>,
+        #[prost(uint32, optional, tag = "4")]
+        pub thumbnail_height: Option<u32>,
+    }
+
+    /// The `integral` of every kind below: the shared transport.
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct Wrapped {
+        #[prost(message, optional, tag = "1")]
+        pub transport: Option<WaMediaTransport>,
+        /// Audio only: 1 is Opus.
+        #[prost(int32, optional, tag = "2")]
+        pub audio_format: Option<i32>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct ImageTransport {
+        #[prost(message, optional, tag = "1")]
+        pub integral: Option<Wrapped>,
+        #[prost(message, optional, tag = "2")]
+        pub ancillary: Option<ImageAncillary>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct ImageAncillary {
+        #[prost(uint32, optional, tag = "1")]
+        pub height: Option<u32>,
+        #[prost(uint32, optional, tag = "2")]
+        pub width: Option<u32>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct VideoTransport {
+        #[prost(message, optional, tag = "1")]
+        pub integral: Option<Wrapped>,
+        #[prost(message, optional, tag = "2")]
+        pub ancillary: Option<VideoAncillary>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct VideoAncillary {
+        #[prost(uint32, optional, tag = "1")]
+        pub seconds: Option<u32>,
+        #[prost(bool, optional, tag = "3")]
+        pub gif_playback: Option<bool>,
+        #[prost(uint32, optional, tag = "4")]
+        pub height: Option<u32>,
+        #[prost(uint32, optional, tag = "5")]
+        pub width: Option<u32>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct AudioTransport {
+        #[prost(message, optional, tag = "1")]
+        pub integral: Option<Wrapped>,
+        #[prost(message, optional, tag = "2")]
+        pub ancillary: Option<AudioAncillary>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct AudioAncillary {
+        #[prost(uint32, optional, tag = "1")]
+        pub seconds: Option<u32>,
+    }
+
+    /// Documents and stickers: only the shared transport matters here.
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct OtherTransport {
+        #[prost(message, optional, tag = "1")]
+        pub integral: Option<Wrapped>,
+        #[prost(message, optional, tag = "2")]
+        pub ancillary: Option<OtherAncillary>,
+    }
+
+    /// Stickers' size (a document's field 1 is its page count, unused here).
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct OtherAncillary {
+        #[prost(uint32, optional, tag = "2")]
+        pub height: Option<u32>,
+        #[prost(uint32, optional, tag = "3")]
+        pub width: Option<u32>,
+    }
+
+    /// This app's own record of an encrypted file (not sent anywhere): kept in
+    /// the `e2ee:` link of an attachment.
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct LocalRef {
+        #[prost(int32, optional, tag = "1")]
+        pub kind: Option<i32>,
+        #[prost(message, optional, tag = "2")]
+        pub integral: Option<Integral>,
+        #[prost(string, optional, tag = "3")]
+        pub mimetype: Option<String>,
+        #[prost(uint64, optional, tag = "4")]
+        pub file_length: Option<u64>,
+    }
+
+    /// `SubProtocol.version` of every media transport.
+    pub const TRANSPORT_VERSION: i32 = 1;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
