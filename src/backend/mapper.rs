@@ -38,6 +38,7 @@ fn attachment_kind(t: i64) -> AttachmentKind {
 #[derive(Debug, Clone, Default)]
 struct Contact {
     name: String,
+    first_name: String,
     picture: Option<String>,
 }
 
@@ -61,6 +62,8 @@ struct ThreadRow {
     read_watermark_ms: i64,
     /// Messenger thread type (needed by the typing indicator).
     thread_type: i64,
+    /// The preview was taken from our messages, not given by the server.
+    guessed_snippet: bool,
 }
 
 /// The message columns the UI needs, from any kind of message row.
@@ -126,7 +129,10 @@ pub struct Mapper {
     older_pending: HashMap<ThreadKey, usize>,
     has_more_before: HashMap<ThreadKey, bool>,
     /// Read positions of the other people in each chat: contact id -> watermark.
+    /// Its keys are also the chat's members (without us).
     receipts: HashMap<ThreadKey, HashMap<i64, i64>>,
+    /// People whose name was already asked for (asked once per session).
+    asked_contacts: HashSet<i64>,
 }
 
 /// A pixel size from the server (0 when missing or nonsense).
@@ -168,6 +174,18 @@ impl Mapper {
 
     pub fn thread(&self, key: ThreadKey) -> Option<&ThreadSummary> {
         self.threads.get(&key).map(|t| &t.summary)
+    }
+
+    /// The encrypted chats of the chat list, the newest first.
+    pub fn encrypted_threads(&self) -> Vec<ThreadKey> {
+        let mut list: Vec<&ThreadSummary> = self
+            .threads
+            .values()
+            .map(|r| &r.summary)
+            .filter(|t| t.encrypted)
+            .collect();
+        list.sort_by_key(|t| (std::cmp::Reverse(t.last_activity_ms), t.key));
+        list.into_iter().map(|t| t.key).collect()
     }
 
     /// Messenger's thread type and whether it is a group (for the typing indicator).
@@ -271,10 +289,97 @@ impl Mapper {
         if !own_name.is_empty() {
             return own_name.to_string();
         }
-        if one_to_one && let Some(n) = self.contact_name(key) {
-            return n.to_string();
+        if one_to_one {
+            return self.contact_name(key).unwrap_or_default().to_string();
         }
-        String::new()
+        self.members_name(key)
+    }
+
+    /// The short name of a person: their first name when we know it.
+    fn short_name(&self, id: i64) -> Option<&str> {
+        let c = self.contacts.get(&id)?;
+        [c.first_name.as_str(), c.name.as_str()]
+            .into_iter()
+            .find(|n| !n.is_empty())
+    }
+
+    /// The other people of a chat we know of: its members, and the senders of
+    /// the messages we have (encrypted groups have no member rows).
+    fn members(&self, key: ThreadKey) -> Vec<i64> {
+        let mut ids: Vec<i64> = self
+            .receipts
+            .get(&key)
+            .into_iter()
+            .flat_map(|r| r.keys().copied())
+            .chain(
+                self.messages
+                    .get(&key)
+                    .into_iter()
+                    .flat_map(|m| m.values().map(|m| m.sender_id)),
+            )
+            .filter(|&id| id != self.me && id != 0)
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
+    /// What Messenger shows for a group without a name: its members' names,
+    /// "Anna, Ben and Chris" or "Anna, Ben and 3 others". Empty when no
+    /// member's name is known yet.
+    fn members_name(&self, key: ThreadKey) -> String {
+        let mut names: Vec<&str> = self
+            .members(key)
+            .into_iter()
+            .filter_map(|id| self.short_name(id))
+            .collect();
+        names.sort_unstable();
+        match names.as_slice() {
+            [] => String::new(),
+            [a] => a.to_string(),
+            [a, b] => format!("{a} and {b}"),
+            [a, b, c] => format!("{a}, {b} and {c}"),
+            [a, b, rest @ ..] => format!("{a}, {b} and {} others", rest.len()),
+        }
+    }
+
+    /// Rename a group without its own name after its members; true if the name changed.
+    fn name_group(&mut self, key: ThreadKey) -> bool {
+        let name = self.members_name(key);
+        match self.threads.get_mut(&key) {
+            Some(row)
+                if row.summary.is_group
+                    && row.own_name.is_empty()
+                    && !name.is_empty()
+                    && row.summary.name != name =>
+            {
+                row.summary.name = name;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// People shown in the chat list or as senders whose name we do not know
+    /// and have not asked for yet; they are marked as asked.
+    pub fn take_unknown_people(&mut self) -> Vec<i64> {
+        let mut out: Vec<i64> = Vec::new();
+        for (key, row) in &self.threads {
+            let ids = if row.summary.is_group {
+                self.members(*key)
+            } else {
+                vec![*key]
+            };
+            out.extend(ids.into_iter().filter(|id| {
+                *id != self.me
+                    && self.contact_name(*id).is_none()
+                    && !self.asked_contacts.contains(id)
+            }));
+        }
+        out.sort_unstable();
+        out.dedup();
+        self.asked_contacts.extend(out.iter().copied());
+        out
     }
 
     fn upsert_thread(&mut self, t: ThreadInput<'_>) {
@@ -288,10 +393,18 @@ impl Mapper {
                 None
             }
         });
+        // Encrypted chats come with an empty preview: keep the one taken from
+        // their messages.
+        let old = self.threads.get(&key);
+        let guessed = t.snippet.is_empty() && old.is_some_and(|r| r.guessed_snippet);
+        let snippet = match old {
+            Some(r) if guessed => r.summary.snippet.clone(),
+            _ => t.snippet.to_string(),
+        };
         let summary = ThreadSummary {
             key,
             name,
-            snippet: t.snippet.to_string(),
+            snippet,
             last_activity_ms: t.last_activity_ms,
             unread: t.last_activity_ms > t.read_watermark_ms,
             is_group: !one_to_one,
@@ -305,6 +418,7 @@ impl Mapper {
                 own_name: t.own_name.to_string(),
                 read_watermark_ms: t.read_watermark_ms,
                 thread_type: t.thread_type,
+                guessed_snippet: guessed,
             },
         );
     }
@@ -322,6 +436,7 @@ impl Mapper {
                 c.contact_id,
                 Contact {
                     name: c.name.clone(),
+                    first_name: c.first_name.clone(),
                     picture: non_empty(&c.profile_picture_url),
                 },
             );
@@ -332,10 +447,37 @@ impl Mapper {
                 c.id,
                 Contact {
                     name: c.name.clone(),
+                    first_name: c.first_name.clone(),
                     picture: non_empty(&c.profile_picture_url),
                 },
             );
             new_contacts.push(c.id);
+        }
+        // Only a name, for members of a chat: never replaces a full contact row.
+        for c in &t.ls_verify_contact_participant_exist {
+            if c.name.is_empty() || self.contact_name(c.contact_id).is_some() {
+                continue;
+            }
+            let contact = self.contacts.entry(c.contact_id).or_default();
+            contact.name = c.name.clone();
+            new_contacts.push(c.contact_id);
+        }
+        // Messages shown without their sender's name get it.
+        let named: HashSet<i64> = new_contacts
+            .iter()
+            .copied()
+            .filter(|id| self.contact_name(*id).is_some())
+            .collect();
+        if !named.is_empty() {
+            for (thread, msgs) in &mut self.messages {
+                for m in msgs.values_mut() {
+                    if m.sender_name.is_empty() && named.contains(&m.sender_id) {
+                        let c = &self.contacts[&m.sender_id];
+                        m.sender_name = c.name.clone();
+                        touched.entry(*thread).or_default().insert(m.id.clone());
+                    }
+                }
+            }
         }
         for id in new_contacts {
             if let Some(row) = self.threads.get_mut(&id)
@@ -343,6 +485,9 @@ impl Mapper {
                 && !row.summary.is_group
             {
                 let c = &self.contacts[&id];
+                if c.name.is_empty() {
+                    continue;
+                }
                 row.summary.name = c.name.clone();
                 if row.summary.picture_url.is_none() {
                     row.summary.picture_url = c.picture.clone();
@@ -379,6 +524,7 @@ impl Mapper {
         for s in &t.ls_update_thread_snippet {
             if let Some(row) = self.threads.get_mut(&s.thread_key) {
                 row.summary.snippet = s.snippet.clone();
+                row.guessed_snippet = false;
                 changed_threads.insert(s.thread_key);
             }
         }
@@ -706,6 +852,20 @@ impl Mapper {
             }
         }
 
+        // Groups without a name are named after their members, who may have
+        // changed (or been named) by anything above.
+        let unnamed: Vec<ThreadKey> = self
+            .threads
+            .iter()
+            .filter(|(_, r)| r.summary.is_group && r.own_name.is_empty())
+            .map(|(k, _)| *k)
+            .collect();
+        for key in unnamed {
+            if self.name_group(key) {
+                changed_threads.insert(key);
+            }
+        }
+
         // Emit: threads, then messages, then paging results.
         if !changed_threads.is_empty() {
             let mut list: Vec<ThreadSummary> = changed_threads
@@ -907,16 +1067,43 @@ impl Mapper {
             read_watermark_ms: 0,
             // Messenger's encrypted one-to-one and group thread types.
             thread_type: if is_group { 16 } else { 15 },
+            guessed_snippet: false,
         });
-        let mut events = Vec::new();
+        let mut changed = false;
         if msg.timestamp_ms >= row.summary.last_activity_ms {
             row.summary.last_activity_ms = msg.timestamp_ms;
             row.summary.snippet = snippet_of(&msg);
+            row.guessed_snippet = false;
             if msg.outgoing {
                 row.read_watermark_ms = row.read_watermark_ms.max(msg.timestamp_ms);
             }
             row.summary.unread = row.summary.last_activity_ms > row.read_watermark_ms;
-            events.push(UiEvent::ThreadsUpserted(vec![row.summary.clone()]));
+            changed = true;
+        } else if row.summary.snippet.is_empty() || row.guessed_snippet {
+            // An older message (restored from the backup): the chat list has no
+            // preview for encrypted chats, so show the newest message we have,
+            // without touching the time or the unread state.
+            let newest = self.messages[&thread]
+                .values()
+                .filter(|m| !m.pending && !m.failed)
+                .max_by_key(|m| m.timestamp_ms);
+            if let Some(newest) = newest {
+                let snippet = snippet_of(newest);
+                if snippet != row.summary.snippet {
+                    row.summary.snippet = snippet;
+                    row.guessed_snippet = true;
+                    changed = true;
+                }
+            }
+        }
+        if self.name_group(thread) {
+            changed = true;
+        }
+        let mut events = Vec::new();
+        if changed {
+            events.push(UiEvent::ThreadsUpserted(vec![
+                self.threads[&thread].summary.clone(),
+            ]));
         }
         events.push(UiEvent::MessagesUpserted {
             thread,
@@ -1173,6 +1360,137 @@ mod tests {
         assert!(list[0].encrypted && !list[0].is_group);
         assert_eq!(list[1].name, "Team");
         assert!(list[1].is_group && !list[1].encrypted);
+    }
+
+    #[test]
+    fn unnamed_groups_are_named_after_their_members() {
+        let mut m = Mapper::new(ME);
+        let mut t = thread(GROUP, ThreadType::GROUP_THREAD, "", 20, 0);
+        for (id, first, name) in [(300, "Ngoc", "Ngoc Minh"), (301, "", "Phong")] {
+            t.ls_verify_contact_row_exists
+                .push(LsVerifyContactRowExists {
+                    first_name: first.into(),
+                    ..contact(id, name)
+                });
+        }
+        for id in [ME, 300, 301] {
+            t.ls_add_participant_id_to_group_thread
+                .push(LsAddParticipantIdToGroupThread {
+                    thread_key: GROUP,
+                    contact_id: id,
+                    ..Default::default()
+                });
+        }
+        let list = threads_of(&m.apply(&t));
+        assert_eq!(list[0].name, "Ngoc and Phong");
+
+        // A member arriving later renames it; a real name wins.
+        let mut t = LsTable::default();
+        t.ls_add_participant_id_to_group_thread
+            .push(LsAddParticipantIdToGroupThread {
+                thread_key: GROUP,
+                contact_id: 302,
+                ..Default::default()
+            });
+        t.ls_verify_contact_participant_exist
+            .push(LsVerifyContactParticipantExist {
+                contact_id: 302,
+                thread_key: GROUP,
+                name: "Anna".into(),
+                ..Default::default()
+            });
+        assert_eq!(threads_of(&m.apply(&t))[0].name, "Anna, Ngoc and Phong");
+        let mut t = LsTable::default();
+        t.ls_add_participant_id_to_group_thread
+            .push(LsAddParticipantIdToGroupThread {
+                thread_key: GROUP,
+                contact_id: 303,
+                ..Default::default()
+            });
+        t.ls_verify_contact_row_exists.push(contact(303, "Zoe"));
+        assert_eq!(threads_of(&m.apply(&t))[0].name, "Anna, Ngoc and 2 others");
+        let mut t = LsTable::default();
+        t.ls_sync_update_thread_name.push(LsSyncUpdateThreadName {
+            thread_key: GROUP,
+            thread_name: "Team".into(),
+            ..Default::default()
+        });
+        assert_eq!(threads_of(&m.apply(&t))[0].name, "Team");
+    }
+
+    #[test]
+    fn encrypted_groups_are_named_after_senders_and_unknown_people_are_asked_once() {
+        let mut m = Mapper::new(ME);
+        let msg = |id: &str, from: i64, ts: i64| ChatMessage {
+            id: id.into(),
+            thread: GROUP,
+            sender_id: from,
+            text: "hi".into(),
+            timestamp_ms: ts,
+            ..Default::default()
+        };
+        let evs = m.put_encrypted(msg("a", 300, 10), true);
+        assert_eq!(threads_of(&evs)[0].name, "");
+        m.put_encrypted(msg("b", 301, 11), true);
+        assert_eq!(m.take_unknown_people(), [300, 301]);
+        assert!(m.take_unknown_people().is_empty());
+
+        // The asked contacts arrive: the chat and the messages get names.
+        let mut t = LsTable::default();
+        t.ls_delete_then_insert_contact
+            .push(LsDeleteThenInsertContact {
+                id: 300,
+                name: "Ngoc Minh".into(),
+                first_name: "Ngoc".into(),
+                ..Default::default()
+            });
+        let evs = m.apply(&t);
+        assert_eq!(threads_of(&evs)[0].name, "Ngoc");
+        let msgs = messages_of(&evs);
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(
+            (msgs[0].id.as_str(), msgs[0].sender_name.as_str()),
+            ("a", "Ngoc Minh")
+        );
+    }
+
+    #[test]
+    fn restored_messages_give_encrypted_chats_a_preview() {
+        let mut m = Mapper::new(ME);
+        // Encrypted chats come with no preview, and a time newer than the backup.
+        let mut t = thread(BOB, ThreadType::ENCRYPTED_OVER_WA_ONE_TO_ONE, "", 100, 100);
+        t.ls_delete_then_insert_thread[0].snippet.clear();
+        m.apply(&t);
+        let msg = |id: &str, text: &str, ts: i64| ChatMessage {
+            id: id.into(),
+            thread: BOB,
+            sender_id: BOB,
+            text: text.into(),
+            timestamp_ms: ts,
+            ..Default::default()
+        };
+        let evs = m.put_encrypted(msg("b", "newer", 50), false);
+        let row = &threads_of(&evs)[0];
+        assert_eq!(row.snippet, "newer");
+        assert_eq!((row.last_activity_ms, row.unread), (100, false));
+        // An older one does not replace it; nothing changes, so no update.
+        let evs = m.put_encrypted(msg("a", "older", 40), false);
+        assert!(threads_of(&evs).is_empty());
+        assert_eq!(m.thread(BOB).unwrap().snippet, "newer");
+        // The thread row again, still without a preview, keeps ours.
+        m.apply(&t);
+        assert_eq!(m.thread(BOB).unwrap().snippet, "newer");
+        // A preview from the server wins.
+        m.apply(&thread(
+            BOB,
+            ThreadType::ENCRYPTED_OVER_WA_ONE_TO_ONE,
+            "",
+            100,
+            100,
+        ));
+        m.put_encrypted(msg("c", "newest restored", 60), false);
+        assert_eq!(m.thread(BOB).unwrap().snippet, "snip");
+        assert_eq!(m.encrypted_threads(), [BOB]);
     }
 
     #[test]

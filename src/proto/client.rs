@@ -18,9 +18,9 @@ use super::dgw::{PersistentStream, Socket, StreamInit};
 use super::lightspeed::parse_publish_payload;
 use super::socket::{
     Counters, CreateThreadTask, DeleteMessageTask, EditMessageTask, FetchMessagesTask,
-    FetchThreadsTask, LS_TYPE_STATELESS, LS_TYPE_TASKS, PublishResponse, SendMessageTask,
-    SendReactionTask, TOP_OF_INBOX_TS, Task, TaskBatch, ThreadMarkReadTask, UpdatePresenceTask,
-    encode_ls_request, now_ms, stateless_task,
+    FetchThreadsTask, GetContactsFullTask, LS_TYPE_STATELESS, LS_TYPE_TASKS, PublishResponse,
+    SendMessageTask, SendReactionTask, TOP_OF_INBOX_TS, Task, TaskBatch, ThreadMarkReadTask,
+    UpdatePresenceTask, encode_ls_request, now_ms, stateless_task,
 };
 use super::sync::{
     KeyStore, MINIMAL_FB_SYNC, SYNC_STATUS_RESYNC, SyncBlock, SyncState, ThreadRange,
@@ -618,6 +618,21 @@ impl Client {
             }
             None => self.execute(&[&CreateThreadTask::new(thread)]).await,
         }
+    }
+
+    /// Ask for the contact rows of these people (the answer is applied like
+    /// any other table).
+    pub async fn fetch_contacts(&self, ids: &[i64]) -> Result<()> {
+        let tasks: Vec<GetContactsFullTask> = ids
+            .iter()
+            .map(|&contact_id| GetContactsFullTask { contact_id })
+            .collect();
+        let refs: Vec<&(dyn ErasedTask + Sync)> = tasks
+            .iter()
+            .map(|t| t as &(dyn ErasedTask + Sync))
+            .collect();
+        self.execute(&refs).await?;
+        Ok(())
     }
 
     pub async fn mark_read(&self, thread: ThreadKey, ts: i64) -> Result<()> {

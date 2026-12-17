@@ -29,6 +29,9 @@ use crate::proto::sync::{CHANNEL_CONTACT, CHANNEL_MAILBOX, SyncParams, SyncState
 use crate::proto::table::LsTable;
 use mapper::Mapper;
 
+/// Contact rows asked for in one request.
+const CONTACTS_PER_REQUEST: usize = 10;
+
 /// Start the real backend. Returns the UI's ends of the two channels.
 pub fn spawn(
     ctx: egui::Context,
@@ -280,6 +283,26 @@ impl Backend {
             .as_ref()
             .filter(|s| s.connected)
             .and_then(|s| s.client.as_ref())
+    }
+
+    /// Ask Messenger for the names of people shown without one (chats with
+    /// "?" as their name, unnamed groups, senders), a few at a time.
+    fn ask_unknown_people(&mut self) {
+        let Some(client) = self.client().cloned() else {
+            return;
+        };
+        let ids = self.mapper.take_unknown_people();
+        if ids.is_empty() {
+            return;
+        }
+        tracing::debug!(count = ids.len(), "asking for unknown contacts");
+        tokio::spawn(async move {
+            for chunk in ids.chunks(CONTACTS_PER_REQUEST) {
+                if let Err(e) = client.fetch_contacts(chunk).await {
+                    tracing::debug!(error = %e, "fetching contacts failed");
+                }
+            }
+        });
     }
 
     /// Run one handler; a bug that panics in it loses that one step and is reported,
@@ -794,7 +817,11 @@ impl Backend {
                 if let Some(s) = &mut self.session {
                     s.connected = state == ConnState::Connected;
                 }
+                let connected = state == ConnState::Connected;
                 self.emit(UiEvent::State(state));
+                if connected {
+                    self.ask_unknown_people();
+                }
             }
             Internal::Ready {
                 client,
@@ -903,6 +930,12 @@ impl Backend {
                 }
                 let evs = self.mapper.apply(&table);
                 self.emit_all(evs);
+                self.ask_unknown_people();
+                if !table.ls_delete_then_insert_thread.is_empty()
+                    || !table.ls_update_or_insert_thread.is_empty()
+                {
+                    self.prefetch_history();
+                }
             }
             ClientEvent::Connected { reconnect } => {
                 tracing::info!(reconnect, "connected and synced");

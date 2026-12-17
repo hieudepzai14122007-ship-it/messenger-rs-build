@@ -330,6 +330,22 @@ impl Task for CreateThreadTask {
     }
 }
 
+/// Ask for a person's contact row (name, picture); it comes back as a
+/// `LSDeleteThenInsertContact` row. Go: `GetContactsFullTask` (socket/contacts.go).
+#[derive(Debug, Clone, Serialize)]
+pub struct GetContactsFullTask {
+    pub contact_id: i64,
+}
+
+impl Task for GetContactsFullTask {
+    fn label(&self) -> &'static str {
+        "207"
+    }
+    fn queue_name(&self) -> String {
+        "cpq_v2".to_string()
+    }
+}
+
 /// Fetch a page of threads (chat list).
 #[derive(Debug, Clone, Serialize)]
 pub struct FetchThreadsTask {

@@ -186,8 +186,9 @@ Things to know:
   before this computer was set up were encrypted for your other devices only. If
   your account has secure storage turned on (the 6-digit PIN Messenger asks for on
   a new device), an encrypted chat shows a banner above the message box: enter the
-  PIN and the app joins the backup as a device of its own, then loads older
-  messages from it as you open chats and scroll up. The PIN is sent to Meta's
+  PIN and the app joins the backup as a device of its own. It then loads the
+  newest messages of every encrypted chat in the background (so the chat list
+  shows their last message), and older ones as you scroll up. The PIN is sent to Meta's
   recovery servers only through the same PIN protocol Messenger's apps use (it never
   leaves this computer in readable form) and is not stored. A wrong PIN shows how
   many tries are left; too many wrong tries lock the backup, as in Messenger.

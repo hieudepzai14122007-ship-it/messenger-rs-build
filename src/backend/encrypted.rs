@@ -890,6 +890,7 @@ impl Backend {
                 let events = self.mapper.put_encrypted(message, is_group);
                 self.emit_all(events);
                 self.keep(thread);
+                self.ask_unknown_people();
             }
             Action::React {
                 thread,
