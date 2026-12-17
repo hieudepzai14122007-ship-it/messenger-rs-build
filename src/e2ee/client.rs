@@ -175,6 +175,8 @@ struct Inner {
     devices: StdMutex<HashMap<String, Vec<Jid>>>,
     /// Retry receipts sent per message id (give up after a few).
     retries: StdMutex<HashMap<String, u32>>,
+    /// Where to upload media, while it is valid.
+    media_conn: StdMutex<Option<super::media::MediaConn>>,
 }
 
 /// Cheap to clone; all clones share the connection.
@@ -281,6 +283,7 @@ impl Client {
                 closed: AtomicBool::new(false),
                 send_lock: Mutex::new(()),
                 devices: StdMutex::new(HashMap::new()),
+                media_conn: StdMutex::new(None),
                 retries: StdMutex::new(HashMap::new()),
             }),
         };
@@ -845,6 +848,30 @@ impl Client {
         Ok(())
     }
 
+    /// Where to upload media: asked once, then reused until it expires.
+    pub async fn media_conn(&self) -> Result<super::media::MediaConn, ClientError> {
+        if let Some(conn) = self
+            .inner
+            .media_conn
+            .lock()
+            .expect("media conn lock")
+            .as_ref()
+            .filter(|c| c.is_fresh())
+        {
+            return Ok(conn.clone());
+        }
+        let resp = self.iq(stanza::media_conn).await?;
+        if let Some(e) = stanza::iq_error(&resp) {
+            return Err(ClientError::Server(format!(
+                "the server gave no media upload place ({e})"
+            )));
+        }
+        let conn = super::media::parse_media_conn(&resp)
+            .ok_or_else(|| ClientError::Server("the server gave no media upload place".into()))?;
+        *self.inner.media_conn.lock().expect("media conn lock") = Some(conn.clone());
+        Ok(conn)
+    }
+
     /// Encrypt and send `draft` to a one-to-one chat (`fbid@msgr`).
     pub async fn send(&self, chat: &Jid, draft: &Draft<'_>) -> Result<Sent, ClientError> {
         if chat.server != MESSENGER_SERVER {
@@ -884,7 +911,7 @@ impl Client {
                         device,
                         matches!(ct, Ciphertext::PreKey(_)),
                         ct.into_bytes(),
-                        None,
+                        out.media_type,
                         out.hide_on_failure,
                     )),
                     Err(e) => warn!(%device, error = %e, "Could not encrypt for a device"),

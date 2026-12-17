@@ -363,6 +363,76 @@ pub mod application {
 }
 
 /// `WAConsumerApplication`: what a person wrote or sent.
+/// `waMediaTransport`: where an uploaded, encrypted file is and how to open it.
+pub mod media {
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct MediaTransport {
+        #[prost(message, optional, tag = "1")]
+        pub integral: Option<MediaIntegral>,
+        #[prost(message, optional, tag = "2")]
+        pub ancillary: Option<MediaAncillary>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct MediaIntegral {
+        #[prost(bytes = "vec", optional, tag = "1")]
+        pub file_sha256: Option<Vec<u8>>,
+        #[prost(bytes = "vec", optional, tag = "2")]
+        pub media_key: Option<Vec<u8>>,
+        #[prost(bytes = "vec", optional, tag = "3")]
+        pub file_enc_sha256: Option<Vec<u8>>,
+        #[prost(string, optional, tag = "4")]
+        pub direct_path: Option<String>,
+        #[prost(int64, optional, tag = "5")]
+        pub media_key_timestamp: Option<i64>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct MediaAncillary {
+        #[prost(uint64, optional, tag = "1")]
+        pub file_length: Option<u64>,
+        #[prost(string, optional, tag = "2")]
+        pub mimetype: Option<String>,
+        #[prost(message, optional, tag = "3")]
+        pub thumbnail: Option<Thumbnail>,
+        #[prost(string, optional, tag = "4")]
+        pub object_id: Option<String>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct Thumbnail {
+        #[prost(bytes = "vec", optional, tag = "1")]
+        pub jpeg_thumbnail: Option<Vec<u8>>,
+        #[prost(uint32, optional, tag = "3")]
+        pub thumbnail_width: Option<u32>,
+        #[prost(uint32, optional, tag = "4")]
+        pub thumbnail_height: Option<u32>,
+    }
+
+    /// `ImageTransport`, carried (serialized) in a consumer `ImageMessage`.
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct ImageTransport {
+        #[prost(message, optional, tag = "1")]
+        pub integral: Option<ImageIntegral>,
+        #[prost(message, optional, tag = "2")]
+        pub ancillary: Option<ImageAncillary>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct ImageIntegral {
+        #[prost(message, optional, tag = "1")]
+        pub transport: Option<MediaTransport>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct ImageAncillary {
+        #[prost(uint32, optional, tag = "1")]
+        pub height: Option<u32>,
+        #[prost(uint32, optional, tag = "2")]
+        pub width: Option<u32>,
+    }
+}
+
 pub mod consumer {
     use super::common::{MessageKey, MessageText, SubProtocol};
 

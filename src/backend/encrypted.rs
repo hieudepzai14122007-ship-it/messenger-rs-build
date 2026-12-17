@@ -17,6 +17,7 @@ use super::{Backend, Internal, backoff, store};
 use crate::e2ee::binary::{GROUP_SERVER, Jid, MESSENGER_SERVER};
 use crate::e2ee::client::{Client, DisconnectReason, Event, LoginInfo, Sent, SharedStore};
 use crate::e2ee::convert::{Content, Draft, Incoming, MessageRef};
+use crate::e2ee::media;
 use crate::e2ee::register::{self, Account, RegisterError};
 use crate::e2ee::stanza::MessageInfo;
 use crate::e2ee::store::{DeviceKeys, DeviceStore, StoreError};
@@ -521,6 +522,62 @@ fn media_title(kind: AttachmentKind, voice: bool) -> &'static str {
         AttachmentKind::File => "File",
         AttachmentKind::Link | AttachmentKind::Other => "Attachment",
     }
+}
+
+/// A photo to send to an encrypted chat.
+pub(super) struct Photo {
+    pub path: std::path::PathBuf,
+    pub mime: &'static str,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Encrypt, upload and send a photo (whatsmeow `Upload`, then the
+/// `ImageMessage` mautrix-meta builds).
+async fn send_photo(
+    client: &Client,
+    http: &HttpClient,
+    chat: &Jid,
+    photo: &Photo,
+    reply_to: Option<&MessageRef>,
+) -> Result<Sent, String> {
+    if chat.server != MESSENGER_SERVER {
+        return Err("Sending to encrypted group chats is not supported yet.".into());
+    }
+    let data = tokio::fs::read(&photo.path)
+        .await
+        .map_err(|e| format!("Could not read the photo: {e}"))?;
+    let encrypted = tokio::task::spawn_blocking(move || {
+        let data = media::trim_png_trailer(&data);
+        media::encrypt(data, media::MediaKind::Image)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let conn = client.media_conn().await.map_err(|e| e.to_string())?;
+    let uploaded = media::upload(
+        http.upload_http(),
+        &conn,
+        &http.endpoints().base,
+        http.user_agent(),
+        &encrypted,
+    )
+    .await
+    .map_err(|e| format!("Could not upload the photo: {e}"))?;
+    tracing::info!(size = encrypted.file_length, "encrypted photo uploaded");
+    let transport = media::image_transport(
+        &encrypted,
+        &uploaded,
+        photo.mime,
+        photo.width,
+        photo.height,
+        now_secs(),
+    );
+    let draft = Draft::Image {
+        transport: &transport,
+        caption: "",
+        reply_to,
+    };
+    client.send(chat, &draft).await.map_err(|e| e.to_string())
 }
 
 /// What an incoming encrypted message does.
@@ -1034,6 +1091,41 @@ impl Backend {
                 tracing::warn!(thread, error = %e, "sending an encrypted message failed");
                 e.to_string()
             });
+            let _ = tx.send(Internal::EncryptedSent {
+                thread,
+                otid,
+                result,
+            });
+        });
+    }
+
+    /// Send a photo to an encrypted chat: encrypted on this computer, uploaded,
+    /// then sent with its key (its pending copy is shown).
+    pub(super) fn send_encrypted_photo(
+        &mut self,
+        thread: ThreadKey,
+        otid: String,
+        photo: Photo,
+        reply_to: Option<String>,
+    ) {
+        let (Some(client), Some(http)) = (self.e2ee_client(), self.http().cloned()) else {
+            let result = Err("Encrypted chats are not connected.".to_string());
+            return self.on_internal(Internal::SendDone {
+                thread,
+                otid,
+                result,
+            });
+        };
+        let chat = chat_jid(thread, self.is_group(thread));
+        let reply = reply_to.and_then(|id| self.mapper.message(thread, &id).map(target_of));
+        let tx = self.internal_tx.clone();
+        tokio::spawn(async move {
+            let result = send_photo(&client, &http, &chat, &photo, reply.as_ref())
+                .await
+                .map_err(|e| {
+                    tracing::warn!(thread, error = %e, "sending an encrypted photo failed");
+                    e
+                });
             let _ = tx.send(Internal::EncryptedSent {
                 thread,
                 otid,

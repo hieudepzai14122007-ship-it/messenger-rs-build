@@ -262,6 +262,8 @@ pub struct Outgoing {
     pub edit: Option<&'static str>,
     /// `decrypt-fail` attribute: hide, rather than show "waiting for this message".
     pub hide_on_failure: bool,
+    /// `mediatype` attribute of each `<enc>`, for media.
+    pub media_type: Option<&'static str>,
 }
 
 fn message_key(target: &MessageRef, chat: &str, from_me: bool) -> common::MessageKey {
@@ -291,13 +293,24 @@ pub enum Draft<'a> {
     Revoke {
         target: &'a MessageRef,
     },
+    /// A photo already uploaded: `transport` is its serialized `ImageTransport`.
+    Image {
+        transport: &'a [u8],
+        caption: &'a str,
+        reply_to: Option<&'a MessageRef>,
+    },
 }
+
+/// `ImageTransport` version in a consumer `ImageMessage` (whatsmeow
+/// `ImageTransportVersion`).
+const IMAGE_TRANSPORT_VERSION: i32 = 1;
 
 /// Build the application layers for `draft` in `chat` (a chat JID as text).
 /// `franking_key` is 32 random bytes; `now_ms` the sender's clock.
 pub fn encode(draft: &Draft<'_>, chat: &str, franking_key: [u8; 32], now_ms: i64) -> Outgoing {
     use consumer::{ApplicationContent, ApplicationData, ContentKind, PayloadKind};
     let mut quoted = None;
+    let mut media_type = None;
     let (payload, stanza_type, edit, hide) = match draft {
         Draft::Text { text, reply_to } => {
             quoted = reply_to.map(|r| app::QuotedMessage {
@@ -349,6 +362,36 @@ pub fn encode(draft: &Draft<'_>, chat: &str, franking_key: [u8; 32], now_ms: i64
             Some("1"),
             true,
         ),
+        Draft::Image {
+            transport,
+            caption,
+            reply_to,
+        } => {
+            quoted = reply_to.map(|r| app::QuotedMessage {
+                stanza_id: Some(r.id.clone()),
+                participant: Some(r.sender.clone()),
+                ..Default::default()
+            });
+            media_type = Some("image");
+            let image = consumer::ImageMessage {
+                image: Some(common::SubProtocol {
+                    payload: Some(transport.to_vec()),
+                    version: Some(IMAGE_TRANSPORT_VERSION),
+                }),
+                caption: (!caption.is_empty()).then(|| common::MessageText {
+                    text: Some((*caption).to_owned()),
+                    ..Default::default()
+                }),
+            };
+            (
+                PayloadKind::Content(consumer::Content {
+                    content: Some(ContentKind::ImageMessage(image)),
+                }),
+                "media",
+                None,
+                false,
+            )
+        }
         Draft::Revoke { target } => (
             PayloadKind::ApplicationData(ApplicationData {
                 content: Some(ApplicationContent::Revoke(consumer::RevokeMessage {
@@ -397,6 +440,7 @@ pub fn encode(draft: &Draft<'_>, chat: &str, franking_key: [u8; 32], now_ms: i64
         stanza_type,
         edit,
         hide_on_failure: hide,
+        media_type,
     }
 }
 
@@ -449,6 +493,41 @@ mod tests {
         let plain = transport_for_device(&out.payload, None, None);
         let incoming = decode(&plain).unwrap();
         (out, incoming)
+    }
+
+    #[test]
+    fn photo_with_caption_round_trips_as_media() {
+        let target = MessageRef {
+            id: "3EB0ABC".into(),
+            sender: "100002@msgr".into(),
+        };
+        let transport = vec![1, 2, 3];
+        let (out, inc) = round_trip(Draft::Image {
+            transport: &transport,
+            caption: "look (^_^)",
+            reply_to: Some(&target),
+        });
+        assert_eq!(out.stanza_type, "media");
+        assert_eq!(out.media_type, Some("image"));
+        assert!(!out.hide_on_failure);
+        assert_eq!(
+            inc.reply_to.as_ref().map(|r| r.id.as_str()),
+            Some("3EB0ABC")
+        );
+        let Some(Content::Media {
+            kind,
+            voice,
+            caption,
+            transport: got,
+            ..
+        }) = inc.content
+        else {
+            panic!("not media: {:?}", inc.content)
+        };
+        assert_eq!(kind, AttachmentKind::Image);
+        assert!(!voice);
+        assert_eq!(caption, "look (^_^)");
+        assert_eq!(got, transport);
     }
 
     #[test]

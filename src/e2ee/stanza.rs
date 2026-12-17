@@ -127,6 +127,11 @@ pub fn prekey_count(id: &str) -> Node {
     iq(id, "encrypt", "get", vec![Node::new("count")])
 }
 
+/// Ask where to upload media (`<media_conn>`).
+pub fn media_conn(id: &str) -> Node {
+    iq(id, "w:m", "set", vec![Node::new("media_conn")])
+}
+
 pub fn parse_prekey_count(resp: &Node) -> Option<u64> {
     resp.child("count")?.attr_u64("value")
 }
