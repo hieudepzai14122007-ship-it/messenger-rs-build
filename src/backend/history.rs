@@ -7,7 +7,7 @@
 //! the chat is opened and scrolled up, decrypted here, and shown and kept like
 //! the messages that arrive live. Ported from mautrix-meta's securehistory.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -33,6 +33,8 @@ const CHECK_ATTEMPTS: u32 = 5;
 /// A chat stops asking for older pages after this many failures in a row
 /// (until it is opened again).
 const PAGE_FAILURES: u32 = 3;
+/// Encrypted chats whose newest page loads at the same time in the background.
+const PREFETCH_PARALLEL: usize = 2;
 
 /// What the account and session give to read the backup.
 #[derive(Clone)]
@@ -79,6 +81,10 @@ pub(super) struct History {
     threads: HashMap<ThreadKey, Cursor>,
     /// The encrypted chat opened last: its history is loaded once restored.
     open: Option<ThreadKey>,
+    /// Encrypted chats whose newest page loads in the background once the
+    /// backup is unlocked (newest chats first), and those queued already.
+    prefetch: VecDeque<ThreadKey>,
+    queued: HashSet<ThreadKey>,
 }
 
 /// Answers of the background work.
@@ -455,6 +461,7 @@ impl Backend {
                     if let Some(thread) = self.history.open {
                         self.history_opened(thread);
                     }
+                    self.prefetch_history();
                 } else if let Some(backup) = backup {
                     self.history.backup = Some(backup);
                     self.set_history_state(HistoryState::AskPin);
@@ -472,16 +479,56 @@ impl Backend {
                         self.history.threads.clear();
                         self.set_history_state(HistoryState::Ready);
                         self.emit(UiEvent::Notice(
-                            "PIN accepted: older encrypted messages load as you open chats.".into(),
+                            "PIN accepted: loading the messages of your encrypted chats.".into(),
                         ));
+                        self.history.queued.clear();
+                        self.history.prefetch.clear();
                         if let Some(thread) = self.history.open {
                             self.history_opened(thread);
                         }
+                        self.prefetch_history();
                     }
                     Err(e) => self.restore_failed(e),
                 }
             }
-            Update::Page { thread, result } => self.history_page(thread, result),
+            Update::Page { thread, result } => {
+                self.history_page(thread, result);
+                self.pump_prefetch();
+            }
+        }
+    }
+
+    /// Queue the newest page of every encrypted chat not loaded yet (the chat
+    /// list shows them empty until then), and start loading. Called once the
+    /// backup is unlocked and when more chats arrive.
+    pub(super) fn prefetch_history(&mut self) {
+        if self.history.device.is_none() {
+            return;
+        }
+        for thread in self.mapper.encrypted_threads() {
+            if !self.history.threads.contains_key(&thread) && self.history.queued.insert(thread) {
+                self.history.prefetch.push_back(thread);
+            }
+        }
+        self.pump_prefetch();
+    }
+
+    /// Start queued pages while fewer than `PREFETCH_PARALLEL` are loading.
+    fn pump_prefetch(&mut self) {
+        if self.history.device.is_none() {
+            return;
+        }
+        let mut loading = self.history.threads.values().filter(|c| c.loading).count();
+        while loading < PREFETCH_PARALLEL {
+            let Some(thread) = self.history.prefetch.pop_front() else {
+                break;
+            };
+            // Opened (and so loaded) in the meantime.
+            if self.history.threads.contains_key(&thread) {
+                continue;
+            }
+            self.fetch_history(thread, None);
+            loading += 1;
         }
     }
 

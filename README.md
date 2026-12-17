@@ -20,7 +20,7 @@ client uses.
 | 2b | Record, send and play voice messages | built, not yet tried with a real account |
 | 2c | Replies, reactions, paste images, seen and typing, unsend and edit, search in a chat | built, not yet tried with a real account |
 | 3 | End-to-end encrypted chats: read and send text, replies, reactions, edits, unsends, seen | built, not yet tried with a real account |
-| 3c | Send photos to encrypted chats | built, not yet tried with a real account |
+| 3c | Photos, videos, voice messages and files in encrypted chats: send, view, play and save | built, not yet tried with a real account |
 | 3b | Older messages of encrypted chats, restored from the Messenger PIN backup | built, not yet tried with a real account |
 
 Most 1:1 chats on Messenger have been end-to-end encrypted since late 2023. See
@@ -78,9 +78,9 @@ Logging out of Facebook in the browser also ends the session.
   send shows a plain tile until Messenger returns its thumbnail.
 - Photos and videos you open are downloaded to a `media` folder next to
   `session.json`. *Log out* deletes that folder too.
-- End-to-end encrypted chats take photos (📎, drag and drop, or paste) but not
-  videos or other files yet, and the media people send there is shown by name only
-  (see [Encrypted chats](#encrypted-chats)).
+- End-to-end encrypted one-to-one chats take photos, videos, voice messages and
+  files too, and show what people send there (see
+  [Encrypted chats](#encrypted-chats)).
 
 On Linux the file picker uses the desktop portal (`xdg-desktop-portal`), or
 `zenity` when there is no portal. Dropping files onto the window works on X11 but
@@ -186,13 +186,14 @@ Things to know:
   before this computer was set up were encrypted for your other devices only. If
   your account has secure storage turned on (the 6-digit PIN Messenger asks for on
   a new device), an encrypted chat shows a banner above the message box: enter the
-  PIN and the app joins the backup as a device of its own, then loads older
-  messages from it as you open chats and scroll up. The PIN is sent to Meta's
+  PIN and the app joins the backup as a device of its own. It then loads the
+  newest messages of every encrypted chat in the background (so the chat list
+  shows their last message), and older ones as you scroll up. The PIN is sent to Meta's
   recovery servers only through the same PIN protocol Messenger's apps use (it never
   leaves this computer in readable form) and is not stored. A wrong PIN shows how
   many tries are left; too many wrong tries lock the backup, as in Messenger.
-  Restored messages are kept on this computer like the others. Photos and files in
-  them are shown by name only.
+  Restored messages are kept on this computer like the others, photos, videos,
+  voice messages and files included.
 - Without the PIN, only messages that arrive after this computer was set up can be
   read. A message that can't be decrypted shows a notice instead (the sender's
   device is asked to send it again, which sometimes works; restoring the backup
@@ -207,13 +208,19 @@ Things to know:
   unlock it or log out. *Log out*
   deletes that folder: the keys are gone and old encrypted messages can't be read
   here again. Logging in with another account also starts over.
-- **Photos can be sent** to encrypted one-to-one chats: with 📎 (it offers photos
-  only there), by dragging them onto the chat, or by pasting. Each photo is
-  encrypted on this computer with a new key before it is uploaded to Meta's media
-  servers; the key goes only inside the end-to-end encrypted message. Videos, voice
-  messages, files and stickers can't be sent to encrypted chats yet.
-- Photos, videos, voice messages and files that people send in encrypted chats are
-  shown by name only (they can't be downloaded here yet). Polls and other
+- **Photos, videos, voice messages and files can be sent** to encrypted one-to-one
+  chats: with 📎, the 🎤 button, by dragging them onto the chat, or by pasting. Each
+  file is encrypted on this computer with a new key before it is uploaded to Meta's
+  media servers; the key goes only inside the end-to-end encrypted message. MP4 and
+  QuickTime videos go as videos (other video types, and audio files, go as files,
+  since Messenger's apps only play those and voice messages). Stickers can't be sent
+  yet.
+- **Photos, videos, voice messages, stickers and files that people send** in
+  encrypted chats are downloaded and decrypted when they are shown or opened: photos
+  and stickers appear in the chat, voice messages play in it, videos open in your
+  video player, and clicking a file saves it to your Downloads folder. Decrypted
+  copies are kept in the `media/e2ee` folder (deleted by *Log out*). Messages that
+  arrived before this version show their media by name only. Polls and other
   Messenger-only messages show a short notice.
 - Sending to encrypted *group* chats is not supported yet; reading them is.
 - The typing indicator is not sent or shown in encrypted chats.

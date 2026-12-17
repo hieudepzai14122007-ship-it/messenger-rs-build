@@ -29,6 +29,9 @@ use crate::proto::sync::{CHANNEL_CONTACT, CHANNEL_MAILBOX, SyncParams, SyncState
 use crate::proto::table::LsTable;
 use mapper::Mapper;
 
+/// Contact rows asked for in one request.
+const CONTACTS_PER_REQUEST: usize = 10;
+
 /// Start the real backend. Returns the UI's ends of the two channels.
 pub fn spawn(
     ctx: egui::Context,
@@ -146,6 +149,8 @@ enum Internal {
         thread: ThreadKey,
         otid: String,
         result: Result<crate::e2ee::client::Sent, String>,
+        /// For a file: the link to its uploaded copy.
+        media_url: Option<String>,
     },
     /// Time to write the changed encrypted chats to disk.
     SaveKept,
@@ -282,6 +287,26 @@ impl Backend {
             .and_then(|s| s.client.as_ref())
     }
 
+    /// Ask Messenger for the names of people shown without one (chats with
+    /// "?" as their name, unnamed groups, senders), a few at a time.
+    fn ask_unknown_people(&mut self) {
+        let Some(client) = self.client().cloned() else {
+            return;
+        };
+        let ids = self.mapper.take_unknown_people();
+        if ids.is_empty() {
+            return;
+        }
+        tracing::debug!(count = ids.len(), "asking for unknown contacts");
+        tokio::spawn(async move {
+            for chunk in ids.chunks(CONTACTS_PER_REQUEST) {
+                if let Err(e) = client.fetch_contacts(chunk).await {
+                    tracing::debug!(error = %e, "fetching contacts failed");
+                }
+            }
+        });
+    }
+
     /// Run one handler; a bug that panics in it loses that one step and is reported,
     /// instead of ending the backend (and with it the app) for the rest of the run.
     fn guarded(&mut self, what: &str, f: impl FnOnce(&mut Self)) {
@@ -331,6 +356,7 @@ impl Backend {
                 }
                 self.stop_history();
                 self.forget_encrypted();
+                self.media.set_e2ee(None);
                 media::clear_cache();
                 self.mapper = Mapper::new(0);
                 self.emit(UiEvent::State(ConnState::LoggedOut));
@@ -731,21 +757,25 @@ impl Backend {
             );
         }
         if self.is_encrypted(thread) {
-            if ftype.kind == AttachmentKind::Image && voice.is_none() {
-                let photo = encrypted::Photo {
-                    path,
-                    mime: ftype.mime,
-                    width,
-                    height,
-                };
-                return self.send_encrypted_photo(thread, otid, photo, reply_to);
-            }
-            return refuse(
-                self,
-                "Only photos can be sent to encrypted chats from this app yet \
-                 (not videos, voice messages or other files)."
-                    .into(),
-            );
+            // Messenger takes voice messages but not audio files, and plays
+            // MP4 and QuickTime videos only: the rest go as documents.
+            let playable = matches!(ftype.mime, "video/mp4" | "video/quicktime" | "video/3gpp");
+            let (kind, mime) = match (&voice, ftype.kind) {
+                (Some(_), _) => (AttachmentKind::Audio, "audio/ogg; codecs=opus"),
+                (None, AttachmentKind::Image) => (ftype.kind, ftype.mime),
+                (None, AttachmentKind::Video) if playable => (ftype.kind, ftype.mime),
+                (None, _) => (AttachmentKind::File, ftype.mime),
+            };
+            let file = encrypted::OutgoingFile {
+                path,
+                kind,
+                mime,
+                file_name: filename,
+                width,
+                height,
+                duration_ms: voice.as_ref().map_or(0, |v| v.duration_ms),
+            };
+            return self.send_encrypted_file(thread, otid, file, reply_to);
         }
         let (Some(client), Some(http)) = (self.client().cloned(), self.http().cloned()) else {
             return refuse(self, "Not connected.".into());
@@ -794,7 +824,11 @@ impl Backend {
                 if let Some(s) = &mut self.session {
                     s.connected = state == ConnState::Connected;
                 }
+                let connected = state == ConnState::Connected;
                 self.emit(UiEvent::State(state));
+                if connected {
+                    self.ask_unknown_people();
+                }
             }
             Internal::Ready {
                 client,
@@ -875,7 +909,8 @@ impl Backend {
                 thread,
                 otid,
                 result,
-            } => self.encrypted_sent(thread, otid, result),
+                media_url,
+            } => self.encrypted_sent(thread, otid, result, media_url),
             Internal::SaveKept => self.save_kept(),
             Internal::History { session, update } => self.on_history(session, update),
             Internal::Expired => {
@@ -903,6 +938,12 @@ impl Backend {
                 }
                 let evs = self.mapper.apply(&table);
                 self.emit_all(evs);
+                self.ask_unknown_people();
+                if !table.ls_delete_then_insert_thread.is_empty()
+                    || !table.ls_update_or_insert_thread.is_empty()
+                {
+                    self.prefetch_history();
+                }
             }
             ClientEvent::Connected { reconnect } => {
                 tracing::info!(reconnect, "connected and synced");
