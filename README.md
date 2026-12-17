@@ -184,7 +184,12 @@ Things to know:
   for your other devices only. A message that can't be decrypted shows a notice
   instead (the sender's device is asked to send it again, which sometimes works).
 - Encrypted messages are kept on this computer in the `e2ee` folder next to
-  `session.json` (readable only by you), along with this computer's keys. *Log out*
+  `session.json` (readable only by you), along with this computer's keys. Those
+  files are also encrypted with a key kept in your system keychain (Keychain on
+  macOS, Credential Manager on Windows, the Secret Service such as GNOME Keyring or
+  KWallet on Linux); without a keychain they are stored unencrypted. If the keychain
+  is locked or its entry is deleted, encrypted chats stop with an error until you
+  unlock it or log out. *Log out*
   deletes that folder: the keys are gone and old encrypted messages can't be read
   here again. Logging in with another account also starts over.
 - Photos, videos, voice messages and files that people send in encrypted chats are

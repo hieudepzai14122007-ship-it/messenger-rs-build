@@ -135,12 +135,23 @@ fn open_log_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     const MAX_LEN: u64 = 5 * 1024 * 1024;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
+        // The data folder holds other people's photos and the log names chats:
+        // only this user may open it (0700; Windows AppData is per-user already).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
     }
     if std::fs::metadata(path).is_ok_and(|m| m.len() > MAX_LEN) {
         let _ = std::fs::rename(path, path.with_extension("log.old"));
     }
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
 }

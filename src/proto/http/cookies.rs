@@ -613,7 +613,12 @@ const SET_COOKIE_ATTRIBUTES: [&str; 8] = [
 fn parse_header_line(line: &str, p: &mut Parsed) {
     let mut line = line.trim();
     for prefix in ["cookie:", "set-cookie:"] {
-        if line.len() >= prefix.len() && line[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        // `get` and not `[..]`: the prefix length can fall inside a multi-byte
+        // character of pasted text ("xin chào c_user=..."), which would panic.
+        if line
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        {
             line = line[prefix.len()..].trim();
         }
     }
@@ -792,6 +797,22 @@ mod tests {
         check(&c, Platform::Facebook);
         assert_eq!(c.len(), 2);
         assert_eq!(c.missing_cookie_names(), vec!["datr"]);
+    }
+
+    /// A multi-byte character across byte 7 or 11 (the prefix lengths) used to panic
+    /// and take the whole backend down.
+    #[test]
+    fn non_ascii_text_before_the_cookies() {
+        for text in [
+            "xin chào c_user=1; xs=2",
+            "Cookieé c_user=1; xs=2",
+            "set-cooki😀 c_user=1",
+        ] {
+            let _ = Cookies::parse(text);
+        }
+        // The prefix is still taken off, in any case.
+        let c = Cookies::parse(&format!("COOKIE: xs={XS}; c_user=100012345678901")).unwrap();
+        check(&c, Platform::Facebook);
     }
 
     #[test]

@@ -220,11 +220,11 @@ impl Backend {
         loop {
             tokio::select! {
                 cmd = cmds.recv() => match cmd {
-                    Some(cmd) => self.on_command(cmd),
+                    Some(cmd) => self.guarded("a command", |b| b.on_command(cmd)),
                     None => break, // the UI closed
                 },
-                Some(ev) = internal.recv() => self.on_internal(ev),
-                Some(ev) = client_events.recv() => self.on_client_event(ev),
+                Some(ev) = internal.recv() => self.guarded("a background result", |b| b.on_internal(ev)),
+                Some(ev) = client_events.recv() => self.guarded("a server event", |b| b.on_client_event(ev)),
             }
         }
         self.stop_session().await;
@@ -272,6 +272,23 @@ impl Backend {
             .as_ref()
             .filter(|s| s.connected)
             .and_then(|s| s.client.as_ref())
+    }
+
+    /// Run one handler; a bug that panics in it loses that one step and is reported,
+    /// instead of ending the backend (and with it the app) for the rest of the run.
+    fn guarded(&mut self, what: &str, f: impl FnOnce(&mut Self)) {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self)));
+        if let Err(payload) = result {
+            let msg = payload
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_owned())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown error".into());
+            tracing::error!(what, panic = %msg, "a backend handler panicked");
+            self.emit(UiEvent::Notice(format!(
+                "Something went wrong while handling {what}. Please report it with the log file."
+            )));
+        }
     }
 
     fn on_command(&mut self, cmd: UiCommand) {

@@ -48,6 +48,7 @@ hkdf = "0.13"
 prost = "0.14"
 base64 = "0.23"
 flate2 = "1.1"
+keyring = "4.2"
 
 [dev-dependencies]
 # Independent Ed25519 verifier for the XEdDSA cross-check in the Signal tests

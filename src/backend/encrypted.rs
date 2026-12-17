@@ -160,6 +160,9 @@ pub(super) struct Kept {
     generation: Option<u64>,
     dirty: HashSet<ThreadKey>,
     save_scheduled: bool,
+    /// The write in progress: the next one waits for it, so an older copy of a
+    /// chat can never land on disk after a newer one.
+    last_write: Option<tokio::task::JoinHandle<()>>,
 }
 
 struct Cat {
@@ -865,30 +868,38 @@ impl Backend {
         let Some(generation) = self.kept.generation else {
             return;
         };
-        let chats: Vec<(ThreadKey, String)> = self
+        // Copy the messages here; turning them into JSON (whole chats, which can be
+        // long) happens off the backend loop.
+        let chats: Vec<(ThreadKey, Vec<ChatMessage>)> = self
             .kept
             .dirty
             .drain()
-            .filter_map(|thread| {
-                serde_json::to_string(&self.mapper.messages_of(thread))
-                    .ok()
-                    .map(|json| (thread, json))
-            })
+            .map(|thread| (thread, self.mapper.messages_of(thread)))
             .collect();
         if chats.is_empty() {
             return;
         }
-        tokio::task::spawn_blocking(move || {
-            for (thread, json) in chats {
-                if let Err(e) = store::save_e2ee_history(generation, thread, &json) {
-                    tracing::warn!(
-                        thread,
-                        error = format!("{e:#}"),
-                        "could not keep encrypted messages"
-                    );
-                }
+        let previous = self.kept.last_write.take();
+        self.kept.last_write = Some(tokio::spawn(async move {
+            if let Some(previous) = previous {
+                let _ = previous.await;
             }
-        });
+            let _ = tokio::task::spawn_blocking(move || {
+                for (thread, messages) in chats {
+                    let saved = serde_json::to_string(&messages)
+                        .map_err(anyhow::Error::from)
+                        .and_then(|json| store::save_e2ee_history(generation, thread, &json));
+                    if let Err(e) = saved {
+                        tracing::warn!(
+                            thread,
+                            error = format!("{e:#}"),
+                            "could not keep encrypted messages"
+                        );
+                    }
+                }
+            })
+            .await;
+        }));
     }
 
     /// Logged out: forget the encrypted chats of this computer.

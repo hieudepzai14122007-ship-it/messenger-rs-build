@@ -240,6 +240,8 @@ pub fn safe_filename(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or("");
     let mut out: String = base
         .chars()
+        // Bidi controls can make "photo\u{202E}gpj.exe" look like "photoexe.jpg".
+        .filter(|&c| !is_invisible_format_char(c))
         .map(|c| match c {
             '<' | '>' | ':' | '"' | '|' | '?' | '*' => '_',
             c if c.is_control() => '_',
@@ -265,6 +267,40 @@ pub fn safe_filename(name: &str) -> String {
         out = out.chars().take(110).collect::<String>() + &ext;
     }
     out
+}
+
+/// Direction marks, bidi embeddings and overrides, and zero-width characters: they
+/// change how a name looks without being visible themselves.
+fn is_invisible_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+    )
+}
+
+/// The name to save a downloaded photo or video under: the sender's name, made safe,
+/// with the extension of what the server actually sent (a video named "x.exe" is saved
+/// as "x.exe.mp4", so it opens as a video and not as a program).
+pub fn media_save_name(filename: &str, ext: Option<&str>) -> String {
+    let name = safe_filename(filename);
+    let Some(ext) = ext else { return name };
+    let same = |a: &str| {
+        let a = a.to_ascii_lowercase();
+        a == ext
+            || matches!(
+                (ext, a.as_str()),
+                ("jpg", "jpeg" | "jpe" | "jfif") | ("mov", "qt") | ("ogg", "opus" | "oga")
+            )
+    };
+    match Path::new(&name).extension().and_then(|e| e.to_str()) {
+        Some(current) if same(current) => name,
+        _ => format!("{name}.{ext}"),
+    }
 }
 
 /// The file extension for a downloaded photo or video, from its Content-Type. Only media
@@ -293,23 +329,51 @@ pub fn media_extension(content_type: &str) -> Option<&'static str> {
     })
 }
 
-/// `dir/name`, or `dir/name (2).ext`... if that is taken.
-fn unique_path(dir: &Path, name: &str) -> PathBuf {
-    let first = dir.join(name);
-    if !first.exists() {
-        return first;
-    }
+/// `dir/name`, `dir/name (2).ext`, ... `dir/name (9999).ext`.
+fn candidates(dir: &Path, name: &str) -> impl Iterator<Item = PathBuf> {
     let p = Path::new(name);
-    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
+    let stem = p
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file")
+        .to_owned();
     let ext = p
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| format!(".{e}"))
         .unwrap_or_default();
-    (2..10_000)
-        .map(|i| dir.join(format!("{stem} ({i}){ext}")))
-        .find(|p| !p.exists())
-        .unwrap_or(first)
+    let first = dir.join(name);
+    let dir = dir.to_owned();
+    std::iter::once(first).chain((2..10_000).map(move |i| dir.join(format!("{stem} ({i}){ext}"))))
+}
+
+/// Claim the first free name among [`candidates`] by creating it empty: checking and
+/// creating are one step, so nothing else can take the name in between.
+fn reserve_unique_path(dir: &Path, name: &str) -> std::io::Result<PathBuf> {
+    for path in candidates(dir, name) {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(_) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "too many files with this name",
+    ))
+}
+
+/// A hidden temporary name next to `target`, unique to this download.
+fn part_path(target: &Path) -> PathBuf {
+    let name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("download");
+    target.with_file_name(format!(".{name}.{:08x}.part", rand::random::<u32>()))
 }
 
 /// Downloads and decodes media for the UI. Cheap to clone.
@@ -483,17 +547,17 @@ impl Media {
             bail!("file too large");
         }
         let ext = media_extension(&content_type(&resp));
-        let target = if save {
+        // `reserved`: an empty file holding the chosen name in Downloads, so two saves
+        // of the same name, or a file appearing meanwhile, never get overwritten.
+        let (target, reserved) = if save {
             let dir = dirs::download_dir()
                 .or_else(dirs::home_dir)
                 .context("no Downloads folder")?;
-            let mut name = safe_filename(filename);
-            if let Some(ext) = ext
-                && Path::new(&name).extension().is_none()
-            {
-                name = format!("{name}.{ext}");
-            }
-            unique_path(&dir, &name)
+            let name = media_save_name(filename, ext);
+            let target = tokio::task::spawn_blocking(move || reserve_unique_path(&dir, &name))
+                .await?
+                .context("choosing a file name in Downloads")?;
+            (target, true)
         } else {
             // Opening: only photos, videos and audio, with an extension we chose.
             let ext = ext.context("not a photo or video")?;
@@ -501,12 +565,26 @@ impl Media {
             tokio::fs::create_dir_all(&dir).await?;
             let mut h = std::collections::hash_map::DefaultHasher::new();
             url.hash(&mut h);
-            dir.join(format!("{:016x}.{ext}", h.finish()))
+            (dir.join(format!("{:016x}.{ext}", h.finish())), false)
         };
-        let part = target.with_extension("part");
-        let mut file = tokio::fs::File::create(&part)
+        // A temporary name of our own next to the target: never an existing file
+        // of the user's ("report.part" next to "report.pdf").
+        let part = part_path(&target);
+        let created = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&part)
             .await
-            .with_context(|| format!("creating {}", part.display()))?;
+            .with_context(|| format!("creating {}", part.display()));
+        let mut file = match created {
+            Ok(f) => f,
+            Err(e) => {
+                if reserved {
+                    let _ = tokio::fs::remove_file(&target).await;
+                }
+                return Err(e);
+            }
+        };
         let mut written = 0u64;
         let result: Result<()> = async {
             while let Some(chunk) = resp.chunk().await.context("downloading")? {
@@ -521,11 +599,18 @@ impl Media {
         }
         .await;
         drop(file);
+        // Replaces only our own empty placeholder (or our own cache file).
+        let result = match result {
+            Ok(()) => tokio::fs::rename(&part, &target).await.map_err(Into::into),
+            Err(e) => Err(e),
+        };
         if let Err(e) = result {
             let _ = tokio::fs::remove_file(&part).await;
+            if reserved {
+                let _ = tokio::fs::remove_file(&target).await;
+            }
             return Err(e);
         }
-        tokio::fs::rename(&part, &target).await?;
         Ok(target)
     }
 }
@@ -642,11 +727,38 @@ mod tests {
     fn unique_paths_do_not_overwrite() {
         let dir = std::env::temp_dir().join(format!("mn-unique-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let a = unique_path(&dir, "v.mp4");
-        std::fs::write(&a, b"1").unwrap();
-        let b = unique_path(&dir, "v.mp4");
+        let a = reserve_unique_path(&dir, "v.mp4").unwrap();
+        assert_eq!(a.file_name().unwrap(), "v.mp4");
+        // Reserved, even though nothing was written yet.
+        let b = reserve_unique_path(&dir, "v.mp4").unwrap();
         assert_eq!(b.file_name().unwrap(), "v (2).mp4");
+        // The temporary file is ours alone, never "v.part" that the user may have.
+        std::fs::write(dir.join("v.part"), b"keep").unwrap();
+        let part = part_path(&a);
+        assert_ne!(part.file_name().unwrap(), "v.part");
+        assert!(
+            part.file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with(".v.mp4.")
+        );
+        assert_eq!(std::fs::read(dir.join("v.part")).unwrap(), b"keep");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn saved_names_hide_no_tricks() {
+        assert_eq!(safe_filename("photo\u{202E}gpj.exe"), "photogpj.exe");
+        assert_eq!(safe_filename("a\u{200B}b\u{2066}.jpg"), "ab.jpg");
+        assert_eq!(media_save_name("clip.mp4", Some("mp4")), "clip.mp4");
+        assert_eq!(media_save_name("IMG_1.JPEG", Some("jpg")), "IMG_1.JPEG");
+        assert_eq!(media_save_name("clip", Some("mp4")), "clip.mp4");
+        assert_eq!(
+            media_save_name("holiday.mp4.exe", Some("mp4")),
+            "holiday.mp4.exe.mp4"
+        );
+        assert_eq!(media_save_name("notes.txt", None), "notes.txt");
     }
 
     #[test]
