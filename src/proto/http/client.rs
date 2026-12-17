@@ -563,6 +563,13 @@ pub(crate) fn check_redirect(next: &Url, via: usize, headers: &HeaderMap) -> Res
     if via > MAX_REDIRECTS {
         return Err(HttpError::TooManyRedirects);
     }
+    // The session cookies follow a redirect to the same site: never in clear text.
+    if next.scheme() != "https" {
+        return Err(HttpError::RequestFailed(format!(
+            "refused a redirect to a non-https address ({})",
+            next.scheme()
+        )));
+    }
     let path = next.path();
     let (challenge, checkpoint) = account_verification_path(path);
     let host = next.host_str().unwrap_or("");
@@ -737,6 +744,10 @@ mod tests {
         let none = HeaderMap::new();
         let u = |s: &str| Url::parse(s).unwrap();
         assert!(check_redirect(&u("https://www.facebook.com/messages/"), 1, &none).is_ok());
+        assert!(matches!(
+            check_redirect(&u("http://www.facebook.com/messages/"), 1, &none),
+            Err(HttpError::RequestFailed(_))
+        ));
         assert!(matches!(
             check_redirect(&u("https://www.facebook.com/login.php?next=x"), 1, &none),
             Err(HttpError::TokenInvalidated(_))

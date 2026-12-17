@@ -106,7 +106,22 @@ pub struct ThreadView {
     last_keystroke: Option<Instant>,
     /// A message waiting for the "unsend for everyone?" confirmation.
     confirm_unsend: Option<String>,
+    /// Height of each message row when it was last laid out, with the width and
+    /// the [`MessageRow::fingerprint`] it was laid out for. Rows far outside the
+    /// view take that much space without being laid out again every frame.
+    row_heights: std::collections::HashMap<String, RowHeight>,
 }
+
+#[derive(Clone, Copy)]
+struct RowHeight {
+    width: f32,
+    fingerprint: u64,
+    height: f32,
+}
+
+/// Rows this far outside the view are still laid out, so a row is fresh by the
+/// time it scrolls in.
+const CULL_MARGIN: f32 = 600.0;
 
 impl ThreadView {
     pub fn on_open(&mut self) {
@@ -1145,8 +1160,42 @@ impl App {
                     my_reaction: my_reaction(m),
                 };
                 let top = ui.cursor().top();
-                if let Some(action) = row.show(ui, &p, media, voice) {
-                    actions.push(action);
+                // Far outside the view and unchanged since it was last laid out: only
+                // take its space (a long chat would otherwise be laid out in full on
+                // every frame, 20 times a second while someone types).
+                let fingerprint = row.fingerprint();
+                let known = view
+                    .row_heights
+                    .get(&m.id)
+                    .copied()
+                    .filter(|h| h.width == width && h.fingerprint == fingerprint);
+                let must_lay_out = row.current_match
+                    || row.flash.is_some()
+                    || row.editing
+                    || view.scroll_to.as_deref() == Some(m.id.as_str());
+                let culled = known.is_some_and(|h| {
+                    let probe = Rect::from_x_y_ranges(0.0..=width, top..=top + h.height)
+                        .translate(vec2(ui.min_rect().left(), 0.0))
+                        .expand2(vec2(0.0, CULL_MARGIN));
+                    !must_lay_out && !ui.is_rect_visible(probe)
+                });
+                if let (true, Some(h)) = (culled, known) {
+                    ui.add_space(h.height);
+                } else {
+                    // Ids inside the row come from the message, so rows skipped
+                    // above do not shift them (text selection, menus).
+                    let shown = ui.push_id(&m.id, |ui| row.show(ui, &p, media, voice)).inner;
+                    if let Some(action) = shown {
+                        actions.push(action);
+                    }
+                    view.row_heights.insert(
+                        m.id.clone(),
+                        RowHeight {
+                            width,
+                            fingerprint,
+                            height: ui.cursor().top() - top,
+                        },
+                    );
                 }
                 if view.scroll_to.as_deref() == Some(m.id.as_str()) {
                     let rect = Rect::from_x_y_ranges(0.0..=width, top..=ui.cursor().top());
@@ -1400,6 +1449,45 @@ struct MessageRow<'a> {
 }
 
 impl MessageRow<'_> {
+    /// Everything that can change the row's height. Search highlights, the
+    /// flash and hover only repaint, and those rows are laid out anyway.
+    fn fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let m = self.msg;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (
+            &m.text,
+            &m.sender_name,
+            m.outgoing,
+            m.pending,
+            m.failed,
+            m.edited,
+            m.unsent,
+        )
+            .hash(&mut h);
+        (self.is_group, self.first_in_group, self.last_in_group).hash(&mut h);
+        (self.error, self.progress.is_some(), &self.my_reaction).hash(&mut h);
+        for a in &m.attachments {
+            (
+                &a.title,
+                a.url.is_some(),
+                a.preview_url.is_some(),
+                a.width,
+                a.height,
+            )
+                .hash(&mut h);
+            a.local_path.hash(&mut h);
+        }
+        for r in &m.reactions {
+            (r.actor_id, &r.emoji).hash(&mut h);
+        }
+        m.reply_to
+            .as_ref()
+            .map(|r| (&r.message_id, &r.sender_name, &r.text))
+            .hash(&mut h);
+        h.finish()
+    }
+
     /// One photo/video/sticker tile: paint it and handle clicks.
     fn tile(
         &self,

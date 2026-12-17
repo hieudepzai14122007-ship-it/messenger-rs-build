@@ -3,6 +3,12 @@
 //! (random install id) and `e2ee/` (the encrypted-chat device keys and the
 //! messages of encrypted chats, which the server does not keep). The log file
 //! next to them is opened by `main.rs`.
+//!
+//! The `e2ee/` files are also encrypted (AES-256-GCM) with a key kept in the
+//! system keychain (macOS Keychain, Windows Credential Manager, the Secret
+//! Service on Linux), so a copy of the folder alone (a backup, another program
+//! reading files) does not give away the chat keys or messages. Where there is
+//! no keychain they are written as before, readable only by the user.
 
 use std::fs;
 use std::io::Write;
@@ -17,7 +23,24 @@ pub(super) fn data_dir() -> Result<PathBuf> {
         .context("no data folder on this system")?
         .join("messenger-native");
     fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    make_private_dir(&dir);
     Ok(dir)
+}
+
+/// Make a folder only the current user can open (0700 on Unix), so the log,
+/// the downloaded photos and the voice clips inside it are private too. On
+/// Windows the per-user AppData folder already is.
+pub fn make_private_dir(dir: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let private = fs::metadata(dir).is_ok_and(|m| m.permissions().mode() & 0o077 == 0);
+        if !private && let Err(e) = fs::set_permissions(dir, fs::Permissions::from_mode(0o700)) {
+            tracing::warn!(error = %e, dir = %dir.display(), "could not make the folder private");
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
 }
 
 /// Write a file only the current user can read (0600 on Unix; on Windows the
@@ -93,6 +116,140 @@ fn e2ee_lock() -> std::sync::MutexGuard<'static, u64> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Start of a file encrypted by [`seal`]; anything else is plain JSON (files
+/// from before, or written where there is no keychain).
+const SEALED_MAGIC: &[u8] = b"MNSEAL1\0";
+const KEYCHAIN_SERVICE: &str = "messenger-native";
+const KEYCHAIN_ACCOUNT: &str = "encrypted-chat-storage-key";
+
+/// The key for the `e2ee/` files, read from (or, the first time, put in) the
+/// system keychain once per run. `None`: no usable keychain.
+///
+/// Call it off the async runtime: the keychain is asked synchronously. The key
+/// is never deleted, not even on log out: a write made with a cached key must
+/// stay readable.
+fn storage_key() -> Option<[u8; 32]> {
+    static KEY: std::sync::OnceLock<Option<[u8; 32]>> = std::sync::OnceLock::new();
+    *KEY.get_or_init(load_or_create_storage_key)
+}
+
+fn load_or_create_storage_key() -> Option<[u8; 32]> {
+    // Tests never touch the keychain of the person running them.
+    if cfg!(test) {
+        return None;
+    }
+    let entry = match keyring::Entry::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT) {
+        Ok(entry) => entry,
+        Err(e) => {
+            tracing::warn!(error = %e, "no system keychain: encrypted-chat files stay unencrypted on disk");
+            return None;
+        }
+    };
+    match entry.get_secret() {
+        Ok(secret) => match <[u8; 32]>::try_from(secret.as_slice()) {
+            Ok(key) => Some(key),
+            Err(_) => {
+                tracing::warn!("the keychain entry for the encrypted-chat files is not a key");
+                None
+            }
+        },
+        Err(keyring::Error::NoEntry) => {
+            let mut key = [0u8; 32];
+            rand::fill(&mut key);
+            // Only trust the key once the keychain gives it back.
+            let stored = entry
+                .set_secret(&key)
+                .and_then(|()| entry.get_secret())
+                .map(|back| back == key);
+            match stored {
+                Ok(true) => Some(key),
+                Ok(false) => {
+                    tracing::warn!("the keychain did not keep the encrypted-chat files key");
+                    None
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "could not put the encrypted-chat files key in the keychain");
+                    None
+                }
+            }
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "could not read the encrypted-chat files key from the keychain");
+            None
+        }
+    }
+}
+
+/// `data` encrypted for the file `name` when there is a key, else as is.
+fn seal(key: Option<&[u8; 32]>, name: &str, data: &[u8]) -> Vec<u8> {
+    use aes_gcm::aead::{Aead, KeyInit, Payload};
+    let Some(key) = key else {
+        return data.to_vec();
+    };
+    let mut nonce = [0u8; 12];
+    rand::fill(&mut nonce);
+    let ciphertext = aes_gcm::Aes256Gcm::new(key.into())
+        .encrypt(
+            &nonce.into(),
+            Payload {
+                msg: data,
+                aad: name.as_bytes(),
+            },
+        )
+        .expect("AES-GCM encryption of a file cannot fail");
+    [SEALED_MAGIC, &nonce, &ciphertext].concat()
+}
+
+/// The text of a file written by [`seal`]. A sealed file without its key is an
+/// error, never "empty": the caller must not take it for a missing file and
+/// start over, which would delete the chats.
+fn unseal(key: Option<&[u8; 32]>, name: &str, data: Vec<u8>) -> Result<String> {
+    use aes_gcm::aead::{Aead, KeyInit, Payload};
+    let Some(body) = data.strip_prefix(SEALED_MAGIC) else {
+        return String::from_utf8(data).context("the file is not text");
+    };
+    let key = key.context(
+        "the encrypted chats are locked with a key in the system keychain, which \
+         could not be read; unlock the keychain and restart, or log out to start over",
+    )?;
+    anyhow::ensure!(body.len() > 12, "the file is cut short");
+    let (nonce, ciphertext) = body.split_at(12);
+    let nonce: [u8; 12] = nonce.try_into().expect("12 bytes");
+    let plain = aes_gcm::Aes256Gcm::new(key.into())
+        .decrypt(
+            &nonce.into(),
+            Payload {
+                msg: ciphertext,
+                aad: name.as_bytes(),
+            },
+        )
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "the encrypted chats do not open with the key in the system keychain; \
+                 log out to start over"
+            )
+        })?;
+    String::from_utf8(plain).context("the file is not text")
+}
+
+fn read_sealed(path: &PathBuf, name: &str) -> Result<Option<String>> {
+    match fs::read(path) {
+        Ok(data) => unseal(storage_key().as_ref(), name, data)
+            .with_context(|| format!("reading {}", path.display()))
+            .map(Some),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(anyhow::Error::new(e).context(format!("reading {}", path.display()))),
+    }
+}
+
+fn write_sealed(path: &PathBuf, name: &str, text: &str) -> Result<()> {
+    write_private(path, &seal(storage_key().as_ref(), name, text.as_bytes()))
+}
+
+fn history_name(thread: i64) -> String {
+    format!("history/{thread}")
+}
+
 /// The current generation of the encrypted-chat files.
 pub fn e2ee_generation() -> u64 {
     *e2ee_lock()
@@ -110,17 +267,9 @@ fn e2ee_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
-fn read_optional(path: &PathBuf) -> Result<Option<String>> {
-    match fs::read_to_string(path) {
-        Ok(s) => Ok(Some(s)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(anyhow::Error::new(e).context(format!("reading {}", path.display()))),
-    }
-}
-
 /// This computer's encrypted-chat device (keys and sessions), as JSON.
 pub fn load_e2ee_device() -> Result<Option<String>> {
-    read_optional(&e2ee_dir()?.join("device.json"))
+    read_sealed(&e2ee_dir()?.join("device.json"), "device")
 }
 
 /// Write the device, unless the files were deleted since `generation`.
@@ -129,7 +278,7 @@ pub fn save_e2ee_device(generation: u64, json: &str) -> Result<()> {
     if *current != generation {
         return Ok(());
     }
-    write_private(&e2ee_dir()?.join("device.json"), json.as_bytes())
+    write_sealed(&e2ee_dir()?.join("device.json"), "device", json)
 }
 
 /// The kept messages of every encrypted chat, as JSON per chat.
@@ -146,7 +295,7 @@ pub fn load_e2ee_history() -> Result<Vec<(i64, String)>> {
         else {
             continue;
         };
-        if let Some(json) = read_optional(&path)? {
+        if let Some(json) = read_sealed(&path, &history_name(thread))? {
             out.push((thread, json));
         }
     }
@@ -160,7 +309,7 @@ pub fn save_e2ee_history(generation: u64, thread: i64, json: &str) -> Result<()>
         return Ok(());
     }
     let path = e2ee_dir()?.join("history").join(format!("{thread}.json"));
-    write_private(&path, json.as_bytes())
+    write_sealed(&path, &history_name(thread), json)
 }
 
 /// Forget the encrypted-chat device and every kept encrypted message.
@@ -170,5 +319,37 @@ pub fn delete_e2ee() -> Result<()> {
     match fs::remove_dir_all(data_dir()?.join("e2ee")) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sealed_files_round_trip_and_stay_bound_to_their_name() {
+        let key = [7u8; 32];
+        let sealed = seal(Some(&key), "device", b"{\"a\":1}");
+        assert!(sealed.starts_with(SEALED_MAGIC));
+        assert!(!sealed.windows(5).any(|w| w == b"\"a\":1"));
+        assert_eq!(
+            unseal(Some(&key), "device", sealed.clone()).unwrap(),
+            "{\"a\":1}"
+        );
+        // Another file's name, another key, no key, a cut: all refused, never empty.
+        assert!(unseal(Some(&key), "history/5", sealed.clone()).is_err());
+        assert!(unseal(Some(&[8; 32]), "device", sealed.clone()).is_err());
+        assert!(unseal(None, "device", sealed.clone()).is_err());
+        assert!(unseal(Some(&key), "device", sealed[..sealed.len() - 1].to_vec()).is_err());
+    }
+
+    #[test]
+    fn plain_files_still_open_and_no_key_writes_plain() {
+        assert_eq!(
+            unseal(Some(&[1; 32]), "device", b"{}".to_vec()).unwrap(),
+            "{}"
+        );
+        assert_eq!(unseal(None, "device", b"{}".to_vec()).unwrap(), "{}");
+        assert_eq!(seal(None, "device", b"{}"), b"{}");
     }
 }
