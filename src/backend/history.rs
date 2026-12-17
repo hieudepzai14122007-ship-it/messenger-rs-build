@@ -13,10 +13,10 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use super::encrypted::{Action, Origin, UNDECRYPTABLE_TEXT, message_action};
-use super::{Backend, Internal, store};
+use super::{Backend, Internal, backoff, store};
 use crate::e2ee::convert::Content;
 use crate::e2ee::history::archive::{self, Restored};
-use crate::e2ee::history::device::{self, Device};
+use crate::e2ee::history::device::{self, Device, Epoch};
 use crate::e2ee::history::vesta::{self, Backup};
 use crate::e2ee::history::{HistoryError, is_valid_pin};
 use crate::e2ee::signal::KeyPair;
@@ -27,6 +27,12 @@ use crate::proto::http::HttpClient;
 const PAGE_SIZE: usize = 30;
 /// Asking "before now" leaves this much room for a clock running behind.
 const CLOCK_SLACK_MS: i64 = 60_000;
+/// Looking for the backup is tried this many times before waiting for the
+/// next chat to be opened.
+const CHECK_ATTEMPTS: u32 = 5;
+/// A chat stops asking for older pages after this many failures in a row
+/// (until it is opened again).
+const PAGE_FAILURES: u32 = 3;
 
 /// What the account and session give to read the backup.
 #[derive(Clone)]
@@ -45,6 +51,8 @@ struct Cursor {
     loading: bool,
     /// The UI asked for older messages and waits for `OlderLoaded`.
     older_waiting: bool,
+    /// Pages that failed in a row.
+    failures: u32,
 }
 
 /// The backup device as saved: whose it is, so another account's is not used.
@@ -65,6 +73,9 @@ pub(super) struct History {
     backup: Option<Backup>,
     device: Option<Device>,
     restoring: bool,
+    /// Looking for the backup is in progress / failed (tried again later).
+    checking: bool,
+    check_failed: bool,
     threads: HashMap<ThreadKey, Cursor>,
     /// The encrypted chat opened last: its history is loaded once restored.
     open: Option<ThreadKey>,
@@ -76,6 +87,8 @@ pub(super) enum Update {
     Checked {
         device: Option<Device>,
         backup: Option<Backup>,
+        /// The lookup failed (not "no backup"): try again later.
+        failed: bool,
     },
     Restored(Result<Device, HistoryError>),
     Page {
@@ -87,8 +100,8 @@ pub(super) enum Update {
 pub(super) struct Page {
     messages: Vec<Restored>,
     older: Option<i64>,
-    /// The device with the epochs the page brought, when it brought any.
-    device: Option<Device>,
+    /// Epochs the page brought that the device did not have.
+    epochs: Vec<Epoch>,
 }
 
 fn send(out: &mpsc::UnboundedSender<Internal>, session: u64, update: Update) {
@@ -165,17 +178,28 @@ async fn fetch_page(
         PAGE_SIZE,
     )
     .await?;
-    // Epochs the page brings may be needed for its own messages.
-    let updated = match &range.epochs {
-        Some(set) => Some(device.with_epochs(set)?),
-        None => None,
+    // Epochs the page brings may be needed for its own messages. An edge
+    // that does not check out is left out; the rest still apply.
+    let reader = match &range.epochs {
+        Some(set) => {
+            let (updated, errors) = device.with_epochs(set);
+            for e in errors {
+                tracing::warn!(thread, error = %e, "a backup epoch did not check out");
+            }
+            updated
+        }
+        None => device.clone(),
     };
-    let reader = updated.as_ref().unwrap_or(&device);
-    let messages = range.decrypt(reader, &thread_id, account.fbid, is_group);
+    let messages = range.decrypt(&reader, &thread_id, account.fbid, is_group);
+    let epochs = reader
+        .epochs
+        .into_values()
+        .filter(|e| !device.epochs.contains_key(&e.id))
+        .collect();
     Ok(Page {
         messages,
         older: range.older(),
-        device: updated.filter(|d| *d != device),
+        epochs,
     })
 }
 
@@ -246,6 +270,22 @@ impl Backend {
             ..Default::default()
         };
         self.emit(UiEvent::History(HistoryState::Unavailable));
+        self.check_backup();
+    }
+
+    /// Look for a saved backup device, else ask Messenger for the backup;
+    /// a failed lookup is tried again a few times, then when a chat is opened.
+    fn check_backup(&mut self) {
+        let (Some(account), Some(http)) = (self.history.account.clone(), self.history.http.clone())
+        else {
+            return;
+        };
+        if self.history.checking {
+            return;
+        }
+        self.history.checking = true;
+        self.history.check_failed = false;
+        let session = self.history.session;
         let out = self.internal_tx.clone();
         tokio::spawn(async move {
             let fbid = account.fbid;
@@ -254,31 +294,38 @@ impl Backend {
                 .ok()
                 .flatten();
             if saved.is_some() {
-                return send(
-                    &out,
-                    session,
-                    Update::Checked {
-                        device: saved,
-                        backup: None,
-                    },
-                );
+                let update = Update::Checked {
+                    device: saved,
+                    backup: None,
+                    failed: false,
+                };
+                return send(&out, session, update);
             }
-            let backup = match vesta::get_backup(&http).await {
-                Ok(b) => Some(b),
-                Err(HistoryError::NoBackup) => None,
-                Err(e) => {
-                    tracing::info!(error = %e, "could not look for an encrypted chat backup");
-                    None
+            let mut attempt = 0;
+            let (backup, failed) = loop {
+                attempt += 1;
+                match vesta::get_backup(&http).await {
+                    Ok(b) => break (Some(b), false),
+                    Err(HistoryError::NoBackup) => break (None, false),
+                    Err(e @ HistoryError::LoggedOut) => {
+                        tracing::info!(error = %e, "could not look for an encrypted chat backup");
+                        break (None, true);
+                    }
+                    Err(e) => {
+                        tracing::info!(attempt, error = %e, "could not look for an encrypted chat backup");
+                        if attempt >= CHECK_ATTEMPTS || out.is_closed() {
+                            break (None, true);
+                        }
+                        tokio::time::sleep(backoff(attempt)).await;
+                    }
                 }
             };
-            send(
-                &out,
-                session,
-                Update::Checked {
-                    device: None,
-                    backup,
-                },
-            );
+            let update = Update::Checked {
+                device: None,
+                backup,
+                failed,
+            };
+            send(&out, session, update);
         });
     }
 
@@ -327,11 +374,13 @@ impl Backend {
     /// An encrypted chat was opened: load its newest backed-up messages once.
     pub(super) fn history_opened(&mut self, thread: ThreadKey) {
         self.history.open = Some(thread);
-        let first = self
-            .history
-            .threads
-            .get(&thread)
-            .is_none_or(|c| c.next.is_none() && !c.loading);
+        if self.history.check_failed {
+            self.check_backup();
+        }
+        let cursor = self.history.threads.entry(thread).or_default();
+        // Opening the chat again gives a failing chat another chance.
+        cursor.failures = 0;
+        let first = cursor.next.is_none() && !cursor.loading;
         if first {
             self.fetch_history(thread, None);
         }
@@ -345,6 +394,7 @@ impl Backend {
         }
         let cursor = self.history.threads.entry(thread).or_default();
         match cursor.next {
+            _ if cursor.failures >= PAGE_FAILURES => false,
             _ if cursor.loading => {
                 cursor.older_waiting = true;
                 true
@@ -392,7 +442,13 @@ impl Backend {
             return;
         }
         match update {
-            Update::Checked { device, backup } => {
+            Update::Checked {
+                device,
+                backup,
+                failed,
+            } => {
+                self.history.checking = false;
+                self.history.check_failed = failed;
                 if let Some(device) = device {
                     self.history.device = Some(device);
                     self.set_history_state(HistoryState::Ready);
@@ -441,13 +497,22 @@ impl Backend {
                     .into(),
             )),
             HistoryError::Recovery {
-                attempts_remaining, ..
-            } => {
+                code,
+                attempts_remaining,
+            } if code == vesta::WRONG_PIN => {
                 // Shown again even when the attempts left did not change.
                 self.history.state = HistoryState::Restoring;
                 self.set_history_state(HistoryState::WrongPin {
                     attempts_left: attempts_remaining,
                 });
+            }
+            // The HSM refused for another reason (busy, rate limited…): not a
+            // wrong PIN, so the user is not pushed to try other PINs.
+            HistoryError::Recovery { code, .. } => {
+                self.set_history_state(HistoryState::AskPin);
+                self.emit(UiEvent::Notice(format!(
+                    "Messenger could not check the PIN right now ({code}). Try again later."
+                )));
             }
             HistoryError::NoBackup => {
                 self.history.backup = None;
@@ -481,9 +546,12 @@ impl Backend {
                         self.backup_reset();
                         false
                     }
+                    // Maybe only for now (network, server): the UI may ask
+                    // again, until too many pages failed in a row.
                     other => {
                         tracing::warn!(thread, error = %other, "loading backed-up messages failed");
-                        false
+                        cursor.failures += 1;
+                        cursor.failures < PAGE_FAILURES
                     }
                 };
                 if waiting {
@@ -493,11 +561,18 @@ impl Backend {
             }
         };
         cursor.next = Some(page.older);
-        if let Some(device) = page.device {
-            if let Some(account) = &self.history.account {
-                save(account.fbid, &device);
+        cursor.failures = 0;
+        // Merged into the device as it is now: pages of other chats may have
+        // added epochs since this one was asked for.
+        if !page.epochs.is_empty()
+            && let Some(device) = &mut self.history.device
+        {
+            for epoch in page.epochs {
+                device.epochs.entry(epoch.id.clone()).or_insert(epoch);
             }
-            self.history.device = Some(device);
+            if let Some(account) = &self.history.account {
+                save(account.fbid, device);
+            }
         }
         let count = page.messages.len();
         self.show_restored(thread, page.messages);
@@ -521,18 +596,19 @@ impl Backend {
         let was_unread = self.mapper.thread(thread).is_some_and(|t| t.unread);
         let me = self.mapper.me();
         for r in messages {
+            // A message this computer already has stays as it is, with its
+            // reactions and edits: those arrived live too, and the backup can
+            // be behind them. A placeholder for one it could not decrypt is
+            // replaced.
+            let known = |id: &str| {
+                self.mapper
+                    .message(thread, id)
+                    .is_some_and(|m| m.text != UNDECRYPTABLE_TEXT)
+            };
+            if known(&r.message.message_id) || r.message.other_id.as_deref().is_some_and(known) {
+                continue;
+            }
             for action in restored_actions(r, thread, is_group, me) {
-                if let Action::Show { message, .. } = &action {
-                    // Messages this computer already has stay as they are; a
-                    // placeholder for one it could not decrypt is replaced.
-                    let known = self
-                        .mapper
-                        .message(thread, &message.id)
-                        .is_some_and(|m| m.text != UNDECRYPTABLE_TEXT);
-                    if known {
-                        continue;
-                    }
-                }
                 self.apply_action(action);
             }
         }
@@ -577,6 +653,7 @@ mod tests {
     fn item(id: &str, sender: i64, ts: i64, content: Content) -> Item {
         Item {
             message_id: id.into(),
+            other_id: None,
             sender_id: sender,
             timestamp_ms: ts,
             incoming: Incoming {

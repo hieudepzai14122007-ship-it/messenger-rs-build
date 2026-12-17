@@ -210,6 +210,11 @@ impl App {
             }
             UiEvent::History(state) => {
                 tracing::debug!(?state, "encrypted chat history");
+                if state == HistoryState::Ready && self.history != HistoryState::Ready {
+                    for view in self.views.values_mut() {
+                        view.older_available();
+                    }
+                }
                 self.history = state;
             }
             UiEvent::Notice(text) => {

@@ -326,10 +326,25 @@ fn decrypt_payload(
 
 // ---- What the app gets ----
 
+/// MX `minosDMThreadID`: the two user ids sorted as *strings* (Go's
+/// `slices.Sort` on their decimal text), joined by a colon. The order is part
+/// of the key and AAD of every Minos message in the chat, so it must stay
+/// exactly MX's, even where it differs from numeric order.
+fn minos_dm_thread_id(a: &str, b: &str) -> String {
+    if a <= b {
+        format!("{a}:{b}")
+    } else {
+        format!("{b}:{a}")
+    }
+}
+
 /// One decrypted item: a message, or a reaction, edit or unsend of one.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Item {
     pub message_id: String,
+    /// Another id the same message may be known by: the `Message-ID` of an
+    /// Echo document, where `message_id` is its offline threading id (as MX).
+    pub other_id: Option<String>,
     /// The sender's Facebook id.
     pub sender_id: i64,
     pub timestamp_ms: i64,
@@ -375,6 +390,7 @@ fn item_of(bytes: &[u8], timestamp_ms: i64) -> Result<Option<Item>, HistoryError
     })?;
     Ok(Some(Item {
         message_id,
+        other_id: None,
         sender_id,
         timestamp_ms,
         incoming,
@@ -522,12 +538,7 @@ impl MessageRange {
         let minos_thread = if is_group {
             thread_id.to_string()
         } else {
-            let me = self_id.to_string();
-            if me.as_str() < thread_id {
-                format!("{me}:{thread_id}")
-            } else {
-                format!("{thread_id}:{me}")
-            }
+            minos_dm_thread_id(&self_id.to_string(), thread_id)
         };
         let mut minos = MinosContext {
             device,
@@ -865,8 +876,10 @@ fn decode_echo(data: &[u8], id: &str) -> Result<Option<Restored>, HistoryError> 
             )));
         }
     });
+    let message_id = f.text("Message-ID");
     let main = Item {
         message_id: id.to_string(),
+        other_id: (message_id != id).then_some(message_id),
         sender_id,
         timestamp_ms,
         incoming,
@@ -890,6 +903,7 @@ fn decode_echo(data: &[u8], id: &str) -> Result<Option<Restored>, HistoryError> 
         let _ = value;
         supplementals.push(Item {
             message_id: edit_id.to_string(),
+            other_id: None,
             sender_id,
             timestamp_ms: ts,
             incoming: Incoming {
@@ -917,6 +931,7 @@ fn decode_echo(data: &[u8], id: &str) -> Result<Option<Restored>, HistoryError> 
             };
             supplementals.push(Item {
                 message_id: ids[i].0.clone(),
+                other_id: None,
                 sender_id: actor,
                 timestamp_ms: ts,
                 incoming: Incoming {
@@ -1155,6 +1170,25 @@ mod tests {
         assert!(
             matches!(r.message.incoming.content, Some(Content::Media { kind: AttachmentKind::Image, ref caption, .. }) if caption == "hi")
         );
+    }
+
+    #[test]
+    fn minos_dm_thread_ids_sort_as_text_like_mx() {
+        // Numerically 99999999 < 100004000000000, but MX sorts the decimal text.
+        assert_eq!(
+            minos_dm_thread_id("99999999", "100004000000000"),
+            "100004000000000:99999999"
+        );
+        assert_eq!(minos_dm_thread_id("2", "1"), "1:2");
+    }
+
+    #[test]
+    fn echo_messages_also_carry_their_message_id() {
+        let doc = "Sort-Order: 5\r\nMessage-ID: mid.$abc\r\nThread-ID: 2\r\n\
+                   X-Offline-Threading-ID: e1\r\nFrom: <2@facebook.com>\r\nText: hi\r\n";
+        let r = decode_echo(doc.as_bytes(), "e1").unwrap().unwrap();
+        assert_eq!(r.message.message_id, "e1");
+        assert_eq!(r.message.other_id.as_deref(), Some("mid.$abc"));
     }
 
     #[test]

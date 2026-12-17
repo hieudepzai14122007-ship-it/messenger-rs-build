@@ -170,6 +170,13 @@ impl ThreadView {
         }
     }
 
+    /// Older messages may exist again (the encrypted chat backup was just
+    /// unlocked): scrolling up asks for them even if this chat had run out.
+    pub fn older_available(&mut self) {
+        self.exhausted = false;
+        self.last_older = None;
+    }
+
     pub fn older_loaded(&mut self, has_more: bool) {
         self.loading_older_since = None;
         self.exhausted = !has_more;

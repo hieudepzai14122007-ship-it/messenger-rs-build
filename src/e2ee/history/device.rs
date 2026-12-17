@@ -634,14 +634,29 @@ pub struct EpochDerivationSet {
 }
 
 impl Device {
-    /// MX `WithEpochs`: the device with the epochs `set` leads to added; the
-    /// device is unchanged if any edge does not check out.
-    pub fn with_epochs(&self, set: &EpochDerivationSet) -> Result<Device, HistoryError> {
+    /// MX `WithEpochs`: the device with the epochs `set` leads to added.
+    ///
+    /// Every edge is checked as in MX, but unlike MX one bad edge does not
+    /// throw away the others: edges are applied in rounds until none adds
+    /// anything (so a chain listed out of order still works), and the errors
+    /// of the edges that never applied are returned beside the device.
+    pub fn with_epochs(&self, set: &EpochDerivationSet) -> (Device, Vec<HistoryError>) {
         let mut updated = self.clone();
-        for edge in set.edges.iter().flatten() {
-            updated.apply_edge(edge)?;
+        let mut pending: Vec<&EpochEdge> = set.edges.iter().flatten().collect();
+        loop {
+            let mut errors = Vec::new();
+            let before = pending.len();
+            pending.retain(|edge| match updated.apply_edge(edge) {
+                Ok(()) => false,
+                Err(e) => {
+                    errors.push(e);
+                    true
+                }
+            });
+            if pending.is_empty() || pending.len() == before {
+                return (updated, errors);
+            }
         }
-        Ok(updated)
     }
 
     fn apply_edge(&mut self, edge: &EpochEdge) -> Result<(), HistoryError> {
@@ -881,14 +896,40 @@ pub(super) mod tests {
              "to_epoch_fingerprint": fingerprint(&older.root_key, "MEBEpochRootKey")},
         ]}))
         .unwrap();
-        let updated = device.with_epochs(&set).unwrap();
+        let (updated, errors) = device.with_epochs(&set);
+        assert!(errors.is_empty());
         assert_eq!(updated.epochs["1003"].root_key, next_root);
         assert_eq!(updated.epochs["1001"], older);
-        // A wrong fingerprint changes nothing.
+        // A wrong fingerprint leaves that epoch out; the good edge still applies.
         let mut bad = set.clone();
         bad.edges.as_mut().unwrap()[1].to_fingerprint = "x".into();
-        assert!(device.with_epochs(&bad).is_err());
+        let (partial, errors) = device.with_epochs(&bad);
+        assert_eq!(errors.len(), 1);
+        assert!(partial.epochs.contains_key("1003"));
+        assert!(!partial.epochs.contains_key("1001"));
+        // An edge listed before the one it starts from still applies.
+        let back_from_1003 =
+            derive_epoch_key(&updated.epochs["1003"], "epoch_data_storage", 32).unwrap();
+        let newest_back = epoch("1000", "4", 21);
+        let mut chained = set.clone();
+        chained.edges.as_mut().unwrap().insert(
+            0,
+            serde_json::from_value(json!({
+                "from_epoch": {"epoch_id": "1003", "epoch_anon_id": STANDARD.encode("7")},
+                "to_epoch": {"epoch_id": "1000", "epoch_anon_id": STANDARD.encode("6")},
+                "backward_edge": STANDARD.encode(sealed_b64(&back_from_1003, &newest_back.root_key, "epoch_data_metadata")),
+                "from_epoch_fingerprint": fingerprint(&next_root, "MEBEpochRootKey"),
+                "to_epoch_fingerprint": fingerprint(&newest_back.root_key, "MEBEpochRootKey"),
+            }))
+            .unwrap(),
+        );
+        let (all, errors) = device.with_epochs(&chained);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(all.epochs["1000"].root_key, newest_back.root_key);
+        // Without the epoch they start from, nothing applies.
         device.epochs.clear();
-        assert!(device.with_epochs(&set).is_err());
+        let (same, errors) = device.with_epochs(&set);
+        assert_eq!(errors.len(), 2);
+        assert!(same.epochs.is_empty());
     }
 }

@@ -150,6 +150,11 @@ struct BackupKeyData {
     k_nonce: Option<Vec<u8>>,
 }
 
+/// The [`HistoryError::Recovery`] code of a PIN this computer found wrong
+/// itself (its OPAQUE envelope did not open). Other codes are the HSM's own
+/// refusals and do not mean the PIN is wrong.
+pub const WRONG_PIN: &str = "incorrect recovery PIN";
+
 /// MX `GetBackup`. [`HistoryError::NoBackup`] when the account has none.
 pub async fn get_backup(http: &HttpClient) -> Result<Backup, HistoryError> {
     let backup: Option<Backup> =
@@ -225,7 +230,7 @@ pub async fn recover_pin(
         Ok(r) => r,
         Err(HistoryError::WrongPin) => {
             return Err(HistoryError::Recovery {
-                code: "incorrect recovery PIN".into(),
+                code: WRONG_PIN.into(),
                 attempts_remaining: init.attempts_remaining.map(|n| (n - 1).max(0)),
             });
         }
