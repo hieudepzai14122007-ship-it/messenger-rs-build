@@ -20,6 +20,8 @@ use crate::model::{
 
 /// Most files sent at once (picker or drop).
 const MAX_FILES_AT_ONCE: usize = 10;
+/// Photo types offered for encrypted chats, which take photos only for now.
+const PHOTO_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "gif", "webp"];
 /// File types offered first in the picker.
 const MEDIA_EXTENSIONS: &[&str] = &[
     "jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "mp4", "mov", "m4v", "webm", "mkv", "3gp",
@@ -317,10 +319,11 @@ impl App {
         };
         let p = theme::palette(ui.ctx());
         let area = ui.max_rect();
+        // Encrypted chats take photos only (other files are refused with a
+        // notice), and no typing indicator yet.
+        self.drop_files_ui(ui, key, area);
+        self.paste_ui(ui, key);
         if !thread.encrypted {
-            // Files and typing indicators are not sent to encrypted chats yet.
-            self.drop_files_ui(ui, key, area);
-            self.paste_ui(ui, key);
             self.typing_tick(ui.ctx(), key);
         }
         if ui.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::F)))
@@ -432,19 +435,21 @@ impl App {
             // The row's full height up front, so the first button is centred like the last.
             ui.set_min_height(row_height);
             let gap = ui.spacing().item_spacing.x;
-            // Photos, files and voice messages go to unencrypted chats only (for now).
+            // Encrypted chats take photos; videos, files and voice messages go
+            // to unencrypted chats only (for now).
+            let attach = egui::Button::new(RichText::new("📎").size(17.0).color(p.accent))
+                .fill(p.field_bg)
+                .corner_radius(CornerRadius::same(18))
+                .min_size(attach_size);
+            let hint = if thread.encrypted {
+                "Send photos (or drop them here)"
+            } else {
+                "Send photos or videos (or drop them here)"
+            };
+            if ui.add(attach).on_hover_text(hint).clicked() {
+                pick = true;
+            }
             if !thread.encrypted {
-                let attach = egui::Button::new(RichText::new("📎").size(17.0).color(p.accent))
-                    .fill(p.field_bg)
-                    .corner_radius(CornerRadius::same(18))
-                    .min_size(attach_size);
-                if ui
-                    .add(attach)
-                    .on_hover_text("Send photos or videos (or drop them here)")
-                    .clicked()
-                {
-                    pick = true;
-                }
                 let mic = voice::round_button(ui, p.field_bg, "Record a voice message");
                 voice::mic_icon(ui.painter(), mic.rect.center(), 17.0, p.accent);
                 if mic.clicked() {
@@ -963,11 +968,18 @@ impl App {
     }
 
     fn pick_files(&mut self, key: ThreadKey) {
-        let files = rfd::FileDialog::new()
-            .set_title("Send photos or videos")
-            .add_filter("Photos and videos", MEDIA_EXTENSIONS)
-            .add_filter("All files", &["*"])
-            .pick_files();
+        let encrypted = self.store.thread(key).is_some_and(|t| t.encrypted);
+        let dialog = if encrypted {
+            rfd::FileDialog::new()
+                .set_title("Send photos")
+                .add_filter("Photos", PHOTO_EXTENSIONS)
+        } else {
+            rfd::FileDialog::new()
+                .set_title("Send photos or videos")
+                .add_filter("Photos and videos", MEDIA_EXTENSIONS)
+                .add_filter("All files", &["*"])
+        };
+        let files = dialog.pick_files();
         if let Some(files) = files {
             self.send_files(key, files);
         }

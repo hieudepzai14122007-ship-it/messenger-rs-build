@@ -20,6 +20,7 @@ client uses.
 | 2b | Record, send and play voice messages | built, not yet tried with a real account |
 | 2c | Replies, reactions, paste images, seen and typing, unsend and edit, search in a chat | built, not yet tried with a real account |
 | 3 | End-to-end encrypted chats: read and send text, replies, reactions, edits, unsends, seen | built, not yet tried with a real account |
+| 3c | Send photos to encrypted chats | built, not yet tried with a real account |
 | 3b | Older messages of encrypted chats, restored from the Messenger PIN backup | built, not yet tried with a real account |
 
 Most 1:1 chats on Messenger have been end-to-end encrypted since late 2023. See
@@ -77,8 +78,9 @@ Logging out of Facebook in the browser also ends the session.
   send shows a plain tile until Messenger returns its thumbnail.
 - Photos and videos you open are downloaded to a `media` folder next to
   `session.json`. *Log out* deletes that folder too.
-- Photos, videos and files cannot be sent to end-to-end encrypted chats yet, and
-  the ones people send there are shown by name only (see [Encrypted chats](#encrypted-chats)).
+- End-to-end encrypted chats take photos (📎, drag and drop, or paste) but not
+  videos or other files yet, and the media people send there is shown by name only
+  (see [Encrypted chats](#encrypted-chats)).
 
 On Linux the file picker uses the desktop portal (`xdg-desktop-portal`), or
 `zenity` when there is no portal. Dropping files onto the window works on X11 but
@@ -205,10 +207,14 @@ Things to know:
   unlock it or log out. *Log out*
   deletes that folder: the keys are gone and old encrypted messages can't be read
   here again. Logging in with another account also starts over.
+- **Photos can be sent** to encrypted one-to-one chats: with 📎 (it offers photos
+  only there), by dragging them onto the chat, or by pasting. Each photo is
+  encrypted on this computer with a new key before it is uploaded to Meta's media
+  servers; the key goes only inside the end-to-end encrypted message. Videos, voice
+  messages, files and stickers can't be sent to encrypted chats yet.
 - Photos, videos, voice messages and files that people send in encrypted chats are
-  shown by name only (they can't be downloaded here yet), and none can be sent to an
-  encrypted chat from this app yet (stickers too). Polls and other Messenger-only
-  messages show a short notice.
+  shown by name only (they can't be downloaded here yet). Polls and other
+  Messenger-only messages show a short notice.
 - Sending to encrypted *group* chats is not supported yet; reading them is.
 - The typing indicator is not sent or shown in encrypted chats.
 - While the encrypted-chat connection is down, encrypted chats show a banner and the

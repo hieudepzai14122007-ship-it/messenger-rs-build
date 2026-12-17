@@ -731,9 +731,19 @@ impl Backend {
             );
         }
         if self.is_encrypted(thread) {
+            if ftype.kind == AttachmentKind::Image && voice.is_none() {
+                let photo = encrypted::Photo {
+                    path,
+                    mime: ftype.mime,
+                    width,
+                    height,
+                };
+                return self.send_encrypted_photo(thread, otid, photo, reply_to);
+            }
             return refuse(
                 self,
-                "Photos, videos and files can't be sent to encrypted chats from this app yet."
+                "Only photos can be sent to encrypted chats from this app yet \
+                 (not videos, voice messages or other files)."
                     .into(),
             );
         }
