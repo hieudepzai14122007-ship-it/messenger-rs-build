@@ -20,7 +20,9 @@ use std::time::{Duration, Instant};
 
 use egui::{Align2, FontId, RichText};
 
-use crate::model::{AttachmentSummary, ConnState, EncryptionState, ThreadKey, UiCommand, UiEvent};
+use crate::model::{
+    AttachmentSummary, ConnState, EncryptionState, HistoryState, ThreadKey, UiCommand, UiEvent,
+};
 use conversation::ThreadView;
 use login::LoginForm;
 use store::Store;
@@ -50,6 +52,10 @@ pub struct App {
     viewer: Option<AttachmentSummary>,
     /// How encrypted chats are doing.
     encryption: EncryptionState,
+    /// Restoring older encrypted messages with the Messenger PIN.
+    history: HistoryState,
+    /// The PIN being typed (cleared once sent).
+    pin: String,
 }
 
 impl App {
@@ -78,6 +84,8 @@ impl App {
             voice: voice::Voice::default(),
             viewer: None,
             encryption: EncryptionState::Off,
+            history: HistoryState::Unavailable,
+            pin: String::new(),
         }
     }
 
@@ -110,6 +118,8 @@ impl App {
 
     fn reset_session(&mut self) {
         self.encryption = EncryptionState::Off;
+        self.history = HistoryState::Unavailable;
+        self.pin.clear();
         self.store.clear();
         self.views.clear();
         self.selected = None;
@@ -197,6 +207,10 @@ impl App {
             UiEvent::Encryption(state) => {
                 tracing::debug!(?state, "encrypted chats");
                 self.encryption = state;
+            }
+            UiEvent::History(state) => {
+                tracing::debug!(?state, "encrypted chat history");
+                self.history = state;
             }
             UiEvent::Notice(text) => {
                 tracing::info!(notice = %text);

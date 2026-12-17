@@ -281,6 +281,30 @@ pub fn save_e2ee_device(generation: u64, json: &str) -> Result<()> {
     write_sealed(&e2ee_dir()?.join("device.json"), "device", json)
 }
 
+/// This computer's device in the encrypted chat backup (restored with the
+/// Messenger PIN), as JSON.
+pub fn load_e2ee_backup() -> Result<Option<String>> {
+    read_sealed(&e2ee_dir()?.join("backup.json"), "backup")
+}
+
+/// Write the backup device, unless the files were deleted since `generation`.
+pub fn save_e2ee_backup(generation: u64, json: &str) -> Result<()> {
+    let current = e2ee_lock();
+    if *current != generation {
+        return Ok(());
+    }
+    write_sealed(&e2ee_dir()?.join("backup.json"), "backup", json)
+}
+
+/// Forget the backup device (the backup was reset or deleted).
+pub fn delete_e2ee_backup() -> Result<()> {
+    let _current = e2ee_lock();
+    match fs::remove_file(e2ee_dir()?.join("backup.json")) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
 /// The kept messages of every encrypted chat, as JSON per chat.
 pub fn load_e2ee_history() -> Result<Vec<(i64, String)>> {
     let dir = e2ee_dir()?.join("history");

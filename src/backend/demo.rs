@@ -425,6 +425,11 @@ impl Demo {
                     if save { "save" } else { "open" }
                 )));
             }
+            UiCommand::RestoreHistory { .. } => {
+                self.emit(UiEvent::Notice(
+                    "Demo mode: there is no encrypted chat backup to restore.".into(),
+                ));
+            }
             UiCommand::Retry => {
                 if self.logged_in && !self.connected {
                     self.timers
