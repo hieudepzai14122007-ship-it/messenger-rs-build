@@ -20,8 +20,6 @@ use crate::model::{
 
 /// Most files sent at once (picker or drop).
 const MAX_FILES_AT_ONCE: usize = 10;
-/// Photo types offered for encrypted chats, which take photos only for now.
-const PHOTO_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "gif", "webp"];
 /// File types offered first in the picker.
 const MEDIA_EXTENSIONS: &[&str] = &[
     "jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "mp4", "mov", "m4v", "webm", "mkv", "3gp",
@@ -225,6 +223,8 @@ enum Action {
 struct Chip {
     label: String,
     url: Option<String>,
+    /// A file of an encrypted chat: clicking saves it to Downloads under this name.
+    save_as: Option<String>,
 }
 
 fn kind_label(kind: AttachmentKind) -> &'static str {
@@ -319,8 +319,7 @@ impl App {
         };
         let p = theme::palette(ui.ctx());
         let area = ui.max_rect();
-        // Encrypted chats take photos only (other files are refused with a
-        // notice), and no typing indicator yet.
+        // Encrypted chats have no typing indicator yet.
         self.drop_files_ui(ui, key, area);
         self.paste_ui(ui, key);
         if !thread.encrypted {
@@ -435,26 +434,18 @@ impl App {
             // The row's full height up front, so the first button is centred like the last.
             ui.set_min_height(row_height);
             let gap = ui.spacing().item_spacing.x;
-            // Encrypted chats take photos; videos, files and voice messages go
-            // to unencrypted chats only (for now).
             let attach = egui::Button::new(RichText::new("📎").size(17.0).color(p.accent))
                 .fill(p.field_bg)
                 .corner_radius(CornerRadius::same(18))
                 .min_size(attach_size);
-            let hint = if thread.encrypted {
-                "Send photos (or drop them here)"
-            } else {
-                "Send photos or videos (or drop them here)"
-            };
+            let hint = "Send photos or videos (or drop them here)";
             if ui.add(attach).on_hover_text(hint).clicked() {
                 pick = true;
             }
-            if !thread.encrypted {
-                let mic = voice::round_button(ui, p.field_bg, "Record a voice message");
-                voice::mic_icon(ui.painter(), mic.rect.center(), 17.0, p.accent);
-                if mic.clicked() {
-                    record = true;
-                }
+            let mic = voice::round_button(ui, p.field_bg, "Record a voice message");
+            voice::mic_icon(ui.painter(), mic.rect.center(), 17.0, p.accent);
+            if mic.clicked() {
+                record = true;
             }
             let text_width = (ui.available_width() - button_size.x - gap).max(80.0);
             ui.allocate_ui(vec2(text_width, row_height), |ui| {
@@ -968,18 +959,11 @@ impl App {
     }
 
     fn pick_files(&mut self, key: ThreadKey) {
-        let encrypted = self.store.thread(key).is_some_and(|t| t.encrypted);
-        let dialog = if encrypted {
-            rfd::FileDialog::new()
-                .set_title("Send photos")
-                .add_filter("Photos", PHOTO_EXTENSIONS)
-        } else {
-            rfd::FileDialog::new()
-                .set_title("Send photos or videos")
-                .add_filter("Photos and videos", MEDIA_EXTENSIONS)
-                .add_filter("All files", &["*"])
-        };
-        let files = dialog.pick_files();
+        let files = rfd::FileDialog::new()
+            .set_title("Send photos or videos")
+            .add_filter("Photos and videos", MEDIA_EXTENSIONS)
+            .add_filter("All files", &["*"])
+            .pick_files();
         if let Some(files) = files {
             self.send_files(key, files);
         }
@@ -1997,6 +1981,11 @@ impl MessageRow<'_> {
             .map(|a| Chip {
                 label: format!("[{}] {}", kind_label(a.kind), a.title),
                 url: a.url.clone(),
+                save_as: a
+                    .url
+                    .as_deref()
+                    .is_some_and(|u| u.starts_with(crate::e2ee::media::URL_SCHEME))
+                    .then(|| a.title.clone()),
             })
             .chain(text::find_urls(&m.text).into_iter().map(|u| Chip {
                 label: format!(
@@ -2005,6 +1994,7 @@ impl MessageRow<'_> {
                             .trim_start_matches("http://")
                     ),
                 url: Some(u.to_string()),
+                save_as: None,
             }))
             .collect();
         let chip_pad = vec2(10.0, 5.0);
@@ -2202,7 +2192,18 @@ impl MessageRow<'_> {
                         Stroke::new(1.0, text_color),
                     );
                 }
-                if let Some(url) = &chip.url {
+                if let (Some(url), Some(name)) = (&chip.url, &chip.save_as) {
+                    let response = response
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Save to Downloads");
+                    if response.clicked() {
+                        action = Some(Action::Media {
+                            url: url.clone(),
+                            filename: name.clone(),
+                            save: true,
+                        });
+                    }
+                } else if let Some(url) = &chip.url {
                     let response = response
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .on_hover_text(url);

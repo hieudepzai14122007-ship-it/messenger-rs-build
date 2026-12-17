@@ -524,32 +524,105 @@ fn media_title(kind: AttachmentKind, voice: bool) -> &'static str {
     }
 }
 
-/// A photo to send to an encrypted chat.
-pub(super) struct Photo {
-    pub path: std::path::PathBuf,
-    pub mime: &'static str,
-    pub width: u32,
-    pub height: u32,
+/// The attachment of a received photo, video, voice message, file or
+/// sticker. Its links are `e2ee-media:` references: the file is downloaded
+/// and decrypted when it is shown or opened.
+pub(super) fn media_attachment(
+    kind: AttachmentKind,
+    voice: bool,
+    file_name: Option<String>,
+    transport: &[u8],
+) -> AttachmentSummary {
+    let Some(m) = media::read_transport(kind, transport) else {
+        // Nothing to download: a named placeholder.
+        let kind = if voice { AttachmentKind::Audio } else { kind };
+        let title = file_name.unwrap_or_else(|| media_title(kind, voice).to_string());
+        return AttachmentSummary::new(kind, title, None);
+    };
+    // Messenger sends some photos (and GIFs) as videos with an image type.
+    let kind = if kind == AttachmentKind::Video && m.file.mime.starts_with("image/") {
+        AttachmentKind::Image
+    } else {
+        kind
+    };
+    let title = file_name.unwrap_or_else(|| media_title(kind, voice).to_string());
+    let url = m.file.to_url();
+    let preview_url = match kind {
+        AttachmentKind::Image | AttachmentKind::Sticker => Some(url.clone()),
+        AttachmentKind::Video => m.thumbnail.as_ref().map(media::MediaRef::to_url),
+        _ => None,
+    };
+    AttachmentSummary {
+        preview_url,
+        width: m.width.min(20_000),
+        height: m.height.min(20_000),
+        duration_ms: i64::from(m.seconds) * 1000,
+        ..AttachmentSummary::new(kind, title, Some(url))
+    }
 }
 
-/// Encrypt, upload and send a photo (whatsmeow `Upload`, then the
-/// `ImageMessage` mautrix-meta builds).
-async fn send_photo(
+/// A file to send to an encrypted chat.
+pub(super) struct OutgoingFile {
+    pub path: std::path::PathBuf,
+    /// Photo, video, voice message (`Audio`) or any other file (`File`).
+    pub kind: AttachmentKind,
+    pub mime: &'static str,
+    /// Name shown for documents.
+    pub file_name: String,
+    /// Photos: their size, read before sending.
+    pub width: u32,
+    pub height: u32,
+    /// Voice messages: their length.
+    pub duration_ms: i64,
+}
+
+/// A sent file: the message, and the link to its uploaded copy (so it can
+/// be opened like a received one).
+pub(super) struct SentMedia {
+    pub sent: Sent,
+    pub url: Option<String>,
+}
+
+fn what(kind: AttachmentKind) -> &'static str {
+    match kind {
+        AttachmentKind::Image => "photo",
+        AttachmentKind::Video => "video",
+        AttachmentKind::Audio => "voice message",
+        _ => "file",
+    }
+}
+
+/// Encrypt, upload and send a file (whatsmeow `Upload`, then the message
+/// mautrix-meta builds for its kind).
+async fn send_media(
     client: &Client,
     http: &HttpClient,
     chat: &Jid,
-    photo: &Photo,
+    file: &OutgoingFile,
     reply_to: Option<&MessageRef>,
-) -> Result<Sent, String> {
+) -> Result<SentMedia, String> {
+    use crate::e2ee::convert::OutgoingMedia;
     if chat.server != MESSENGER_SERVER {
         return Err("Sending to encrypted group chats is not supported yet.".into());
     }
-    let data = tokio::fs::read(&photo.path)
+    let noun = what(file.kind);
+    let data = tokio::fs::read(&file.path)
         .await
-        .map_err(|e| format!("Could not read the photo: {e}"))?;
-    let encrypted = tokio::task::spawn_blocking(move || {
-        let data = media::trim_png_trailer(&data);
-        media::encrypt(data, media::MediaKind::Image)
+        .map_err(|e| format!("Could not read the {noun}: {e}"))?;
+    let (kind, media_kind) = match file.kind {
+        AttachmentKind::Image => (OutgoingMedia::Image, media::MediaKind::Image),
+        AttachmentKind::Video => (OutgoingMedia::Video, media::MediaKind::Video),
+        AttachmentKind::Audio => (OutgoingMedia::Voice, media::MediaKind::Audio),
+        _ => (OutgoingMedia::Document, media::MediaKind::Document),
+    };
+    let (encrypted, video_info) = tokio::task::spawn_blocking(move || {
+        let video_info = (kind == OutgoingMedia::Video).then(|| media::mp4_info(&data));
+        let data = if kind == OutgoingMedia::Image {
+            media::trim_png_trailer(&data)
+        } else {
+            &data[..]
+        };
+        (media::encrypt(data, media_kind), video_info)
     })
     .await
     .map_err(|e| e.to_string())?;
@@ -562,22 +635,55 @@ async fn send_photo(
         &encrypted,
     )
     .await
-    .map_err(|e| format!("Could not upload the photo: {e}"))?;
-    tracing::info!(size = encrypted.file_length, "encrypted photo uploaded");
-    let transport = media::image_transport(
-        &encrypted,
-        &uploaded,
-        photo.mime,
-        photo.width,
-        photo.height,
-        now_secs(),
+    .map_err(|e| format!("Could not upload the {noun}: {e}"))?;
+    tracing::info!(
+        size = encrypted.file_length,
+        kind = noun,
+        "encrypted media uploaded"
     );
-    let draft = Draft::Image {
+    let now = now_secs();
+    let transport = match kind {
+        OutgoingMedia::Image => media::image_transport(
+            &encrypted,
+            &uploaded,
+            file.mime,
+            file.width,
+            file.height,
+            now,
+        ),
+        OutgoingMedia::Video => {
+            let (size, seconds) = video_info.unwrap_or_default();
+            media::video_transport(&encrypted, &uploaded, file.mime, size, seconds, now)
+        }
+        OutgoingMedia::Voice => {
+            let seconds = u32::try_from((file.duration_ms + 999) / 1000).unwrap_or(0);
+            media::audio_transport(&encrypted, &uploaded, file.mime, seconds, now)
+        }
+        OutgoingMedia::Document => media::document_transport(&encrypted, &uploaded, file.mime, now),
+    };
+    let draft = Draft::Media {
+        kind,
         transport: &transport,
         caption: "",
+        file_name: &file.file_name,
         reply_to,
     };
-    client.send(chat, &draft).await.map_err(|e| e.to_string())
+    let sent = client.send(chat, &draft).await.map_err(|e| e.to_string())?;
+    let read_as = match kind {
+        OutgoingMedia::Document => AttachmentKind::File,
+        _ => file.kind,
+    };
+    let url = match media::read_transport(read_as, &transport) {
+        Some(m) => {
+            // The file is here already: no need to download it to open it.
+            let path = file.path.clone();
+            let r = m.file.clone();
+            let _ = tokio::task::spawn_blocking(move || super::media::keep_sent(&path, &r)).await;
+            Some(m.file.to_url())
+        }
+        None => None,
+    };
+    Ok(SentMedia { sent, url })
 }
 
 /// What an incoming encrypted message does.
@@ -673,17 +779,15 @@ pub(super) fn message_action(origin: Origin, incoming: Incoming) -> Option<Actio
             voice,
             caption,
             file_name,
-            ..
+            transport,
         } => {
             message.text = caption;
-            let kind = if voice { AttachmentKind::Audio } else { kind };
-            let title = file_name
-                .filter(|n| !n.is_empty())
-                .unwrap_or_else(|| media_title(kind, voice).to_string());
-            // Encrypted media is not downloaded yet: a named placeholder.
-            message
-                .attachments
-                .push(AttachmentSummary::new(kind, title, None));
+            message.attachments.push(media_attachment(
+                kind,
+                voice,
+                file_name.filter(|n| !n.is_empty()),
+                &transport,
+            ));
         }
         Content::Link { text, url, title } => {
             message.text = if text.is_empty() { url.clone() } else { text };
@@ -790,6 +894,17 @@ impl Backend {
         match update {
             Update::State(state) => self.emit(UiEvent::Encryption(state)),
             Update::Client(client) => {
+                // Media of encrypted chats downloads through the connected client.
+                let origin = self
+                    .session
+                    .as_ref()
+                    .and_then(|s| s.http.as_ref())
+                    .map(|h| h.endpoints().base.clone());
+                let source = client
+                    .clone()
+                    .zip(origin)
+                    .map(|(client, origin)| super::media::E2eeSource { client, origin });
+                self.media.set_e2ee(source);
                 if let Some(e) = self.session.as_mut().and_then(|s| s.encrypted.as_mut()) {
                     e.client = client;
                 }
@@ -1096,17 +1211,18 @@ impl Backend {
                 thread,
                 otid,
                 result,
+                media_url: None,
             });
         });
     }
 
-    /// Send a photo to an encrypted chat: encrypted on this computer, uploaded,
+    /// Send a file to an encrypted chat: encrypted on this computer, uploaded,
     /// then sent with its key (its pending copy is shown).
-    pub(super) fn send_encrypted_photo(
+    pub(super) fn send_encrypted_file(
         &mut self,
         thread: ThreadKey,
         otid: String,
-        photo: Photo,
+        file: OutgoingFile,
         reply_to: Option<String>,
     ) {
         let (Some(client), Some(http)) = (self.e2ee_client(), self.http().cloned()) else {
@@ -1121,16 +1237,21 @@ impl Backend {
         let reply = reply_to.and_then(|id| self.mapper.message(thread, &id).map(target_of));
         let tx = self.internal_tx.clone();
         tokio::spawn(async move {
-            let result = send_photo(&client, &http, &chat, &photo, reply.as_ref())
+            let result = send_media(&client, &http, &chat, &file, reply.as_ref())
                 .await
                 .map_err(|e| {
-                    tracing::warn!(thread, error = %e, "sending an encrypted photo failed");
+                    tracing::warn!(thread, error = %e, "sending an encrypted file failed");
                     e
                 });
+            let (result, media_url) = match result {
+                Ok(m) => (Ok(m.sent), m.url),
+                Err(e) => (Err(e), None),
+            };
             let _ = tx.send(Internal::EncryptedSent {
                 thread,
                 otid,
                 result,
+                media_url,
             });
         });
     }
@@ -1141,6 +1262,7 @@ impl Backend {
         thread: ThreadKey,
         otid: String,
         result: Result<Sent, String>,
+        media_url: Option<String>,
     ) {
         let sent = match result {
             Ok(sent) => sent,
@@ -1154,13 +1276,17 @@ impl Backend {
         };
         // There is no server copy to wait for: the pending message becomes it.
         if let Some(pending) = self.mapper.message(thread, &otid).cloned() {
-            let message = ChatMessage {
+            let mut message = ChatMessage {
                 id: sent.id.clone(),
                 otid: Some(otid.clone()),
                 pending: false,
                 failed: false,
                 ..pending
             };
+            // The uploaded copy: opens (and is kept) like a received file.
+            if let (Some(url), Some(a)) = (media_url, message.attachments.first_mut()) {
+                a.url = Some(url);
+            }
             self.emit(UiEvent::SendResult {
                 thread,
                 otid,
@@ -1360,6 +1486,40 @@ mod tests {
         assert_eq!(message.thread, 300);
         assert_eq!(message.sender_id, ME);
         assert!(message.outgoing);
+    }
+
+    #[test]
+    fn received_media_links_to_its_file() {
+        let up = media::Uploaded {
+            direct_path: "/v/t62/f.enc?ccb=1".into(),
+            object_id: "1".into(),
+        };
+        // A photo: shown from its file, with its size.
+        let enc = media::encrypt(b"jpeg", media::MediaKind::Image);
+        let t = media::image_transport(&enc, &up, "image/jpeg", 800, 600, 1);
+        let a = media_attachment(AttachmentKind::Image, false, None, &t);
+        let url = a.url.clone().unwrap();
+        let r = media::MediaRef::from_url(&url).unwrap();
+        assert_eq!(r.kind, media::MediaKind::Image);
+        assert_eq!(a.preview_url.as_deref(), Some(url.as_str()));
+        assert_eq!((a.title.as_str(), a.width, a.height), ("Photo", 800, 600));
+
+        // A voice message: its length, played from its file.
+        let enc = media::encrypt(b"ogg", media::MediaKind::Audio);
+        let t = media::audio_transport(&enc, &up, "audio/ogg", 7, 1);
+        let a = media_attachment(AttachmentKind::Audio, true, None, &t);
+        assert_eq!((a.kind, a.duration_ms), (AttachmentKind::Audio, 7000));
+        assert!(a.url.is_some() && a.preview_url.is_none());
+
+        // A file keeps its name; a video with an image type is a photo.
+        let enc = media::encrypt(b"%PDF", media::MediaKind::Document);
+        let t = media::document_transport(&enc, &up, "application/pdf", 1);
+        let a = media_attachment(AttachmentKind::File, false, Some("cv.pdf".into()), &t);
+        assert_eq!((a.kind, a.title.as_str()), (AttachmentKind::File, "cv.pdf"));
+        let enc = media::encrypt(b"gif", media::MediaKind::Video);
+        let t = media::video_transport(&enc, &up, "image/gif", (0, 0), 0, 1);
+        let a = media_attachment(AttachmentKind::Video, false, None, &t);
+        assert_eq!(a.kind, AttachmentKind::Image);
     }
 
     #[test]

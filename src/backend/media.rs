@@ -13,6 +13,7 @@ use image::{DynamicImage, ImageDecoder, ImageReader};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Semaphore;
 
+use crate::e2ee::media::MediaRef;
 use crate::model::{AttachmentKind, DecodedAudio, DecodedImage, ImageKey, MediaSource, UiEvent};
 
 /// Messenger refuses attachments above 25 MB.
@@ -25,6 +26,8 @@ const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_AUDIO_BYTES: u64 = 30 * 1024 * 1024;
 /// Images downloaded and decoded at the same time.
 const PARALLEL_IMAGES: usize = 4;
+/// Media of encrypted chats is decrypted in memory: files above this are refused.
+const MAX_E2EE_BYTES: u64 = 200 * 1024 * 1024;
 
 /// The MIME type and attachment kind of a file we are about to send.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -376,6 +379,37 @@ fn part_path(target: &Path) -> PathBuf {
     target.with_file_name(format!(".{name}.{:08x}.part", rand::random::<u32>()))
 }
 
+/// Decrypted media of encrypted chats, kept to be shown and opened again.
+fn e2ee_dir() -> Result<PathBuf> {
+    Ok(cache_dir()?.join("e2ee"))
+}
+
+/// Put a file we sent to an encrypted chat in the cache of decrypted media,
+/// so opening it later does not download it again. Best effort.
+pub fn keep_sent(path: &Path, r: &MediaRef) {
+    let result = (|| -> Result<()> {
+        let dir = e2ee_dir()?;
+        std::fs::create_dir_all(&dir)?;
+        let ext = media_extension(&r.mime).unwrap_or("bin");
+        std::fs::copy(path, dir.join(format!("{}.{ext}", r.cache_name())))?;
+        Ok(())
+    })();
+    if let Err(e) = result {
+        tracing::debug!(
+            error = format!("{e:#}"),
+            "could not keep a copy of a sent file"
+        );
+    }
+}
+
+/// What downloading the media of encrypted chats needs: the connected
+/// encrypted-chat client (for the media hosts) and the Messenger site.
+#[derive(Clone)]
+pub struct E2eeSource {
+    pub client: crate::e2ee::client::Client,
+    pub origin: String,
+}
+
 /// Downloads and decodes media for the UI. Cheap to clone.
 #[derive(Clone)]
 pub struct Media {
@@ -385,6 +419,7 @@ pub struct Media {
     inflight: Arc<Mutex<HashSet<ImageKey>>>,
     audio_inflight: Arc<Mutex<HashSet<MediaSource>>>,
     slots: Arc<Semaphore>,
+    e2ee: Arc<Mutex<Option<E2eeSource>>>,
 }
 
 impl Media {
@@ -403,7 +438,62 @@ impl Media {
             inflight: Arc::new(Mutex::new(HashSet::new())),
             audio_inflight: Arc::new(Mutex::new(HashSet::new())),
             slots: Arc::new(Semaphore::new(PARALLEL_IMAGES)),
+            e2ee: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Set (or, when encrypted chats disconnect, clear) what downloads their media.
+    pub fn set_e2ee(&self, source: Option<E2eeSource>) {
+        *self.e2ee.lock().unwrap() = source;
+    }
+
+    /// The decrypted file of an encrypted chat's attachment, downloaded and
+    /// decrypted into the cache unless it is there already.
+    async fn e2ee_file(&self, r: &MediaRef) -> Result<PathBuf> {
+        let dir = e2ee_dir()?;
+        let ext = media_extension(&r.mime).unwrap_or("bin");
+        let path = dir.join(format!("{}.{ext}", r.cache_name()));
+        if tokio::fs::try_exists(&path).await.unwrap_or(false) {
+            return Ok(path);
+        }
+        let source = self
+            .e2ee
+            .lock()
+            .unwrap()
+            .clone()
+            .context("encrypted chats are not connected")?;
+        let conn = source
+            .client
+            .media_conn()
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))
+            .context("asking for the media servers")?;
+        let data = crate::e2ee::media::download(
+            &self.http,
+            &conn,
+            &source.origin,
+            crate::proto::http::useragent::USER_AGENT,
+            r,
+            MAX_E2EE_BYTES,
+        )
+        .await?;
+        tokio::fs::create_dir_all(&dir).await?;
+        let part = part_path(&path);
+        tokio::fs::write(&part, &data).await?;
+        if let Err(e) = tokio::fs::rename(&part, &path).await {
+            let _ = tokio::fs::remove_file(&part).await;
+            return Err(e.into());
+        }
+        Ok(path)
+    }
+
+    /// Read a file to show it, if it is not over `limit` bytes.
+    async fn read_limited(path: &Path, limit: u64, what: &str) -> Result<Vec<u8>> {
+        let len = tokio::fs::metadata(path).await?.len();
+        if len > limit {
+            bail!("{what} too large to show here");
+        }
+        tokio::fs::read(path).await.context("reading the file")
     }
 
     fn emit(&self, ev: UiEvent) {
@@ -435,14 +525,14 @@ impl Media {
 
     async fn fetch_and_decode(&self, key: &ImageKey) -> Result<DecodedImage> {
         let bytes = match &key.source {
-            MediaSource::File(path) => {
-                let len = tokio::fs::metadata(path).await?.len();
-                if len > MAX_IMAGE_BYTES {
-                    bail!("image file too large to preview");
+            MediaSource::File(path) => Self::read_limited(path, MAX_IMAGE_BYTES, "image").await?,
+            MediaSource::Url(url) => match MediaRef::from_url(url) {
+                Some(r) => {
+                    let path = self.e2ee_file(&r).await?;
+                    Self::read_limited(&path, MAX_IMAGE_BYTES, "image").await?
                 }
-                tokio::fs::read(path).await.context("reading the file")?
-            }
-            MediaSource::Url(url) => self.download(url, MAX_IMAGE_BYTES).await?.1,
+                None => self.download(url, MAX_IMAGE_BYTES).await?.1,
+            },
         };
         let max_side = key.max_side;
         tokio::task::spawn_blocking(move || decode(&bytes, max_side)).await?
@@ -470,14 +560,14 @@ impl Media {
 
     async fn fetch_audio(&self, source: &MediaSource) -> Result<DecodedAudio> {
         let bytes = match source {
-            MediaSource::File(path) => {
-                let len = tokio::fs::metadata(path).await?.len();
-                if len > MAX_AUDIO_BYTES {
-                    bail!("audio file too large to play here");
+            MediaSource::File(path) => Self::read_limited(path, MAX_AUDIO_BYTES, "audio").await?,
+            MediaSource::Url(url) => match MediaRef::from_url(url) {
+                Some(r) => {
+                    let path = self.e2ee_file(&r).await?;
+                    Self::read_limited(&path, MAX_AUDIO_BYTES, "audio").await?
                 }
-                tokio::fs::read(path).await.context("reading the file")?
-            }
-            MediaSource::Url(url) => self.download(url, MAX_AUDIO_BYTES).await?.1,
+                None => self.download(url, MAX_AUDIO_BYTES).await?.1,
+            },
         };
         tokio::task::spawn_blocking(move || crate::audio::decode::decode(&bytes)).await?
     }
@@ -531,6 +621,9 @@ impl Media {
     }
 
     async fn download_to_disk(&self, url: &str, filename: &str, save: bool) -> Result<PathBuf> {
+        if let Some(r) = MediaRef::from_url(url) {
+            return self.e2ee_to_disk(&r, filename, save).await;
+        }
         check_url(url)?;
         let mut resp = self
             .http
@@ -610,6 +703,40 @@ impl Media {
                 let _ = tokio::fs::remove_file(&target).await;
             }
             return Err(e);
+        }
+        Ok(target)
+    }
+}
+
+impl Media {
+    /// An encrypted chat's attachment: opened from the cache (photos, videos
+    /// and audio only, as for other chats), or copied to Downloads.
+    async fn e2ee_to_disk(&self, r: &MediaRef, filename: &str, save: bool) -> Result<PathBuf> {
+        let ext = media_extension(&r.mime);
+        if !save && ext.is_none() {
+            bail!("only photos, videos and audio open here: save the file instead");
+        }
+        let cached = self.e2ee_file(r).await?;
+        if !save {
+            return Ok(cached);
+        }
+        let dir = dirs::download_dir()
+            .or_else(dirs::home_dir)
+            .context("no Downloads folder")?;
+        let name = media_save_name(filename, ext);
+        let target = tokio::task::spawn_blocking(move || reserve_unique_path(&dir, &name))
+            .await?
+            .context("choosing a file name in Downloads")?;
+        let part = part_path(&target);
+        let copied = async {
+            tokio::fs::copy(&cached, &part).await?;
+            tokio::fs::rename(&part, &target).await
+        }
+        .await;
+        if let Err(e) = copied {
+            let _ = tokio::fs::remove_file(&part).await;
+            let _ = tokio::fs::remove_file(&target).await;
+            return Err(e).context("saving to Downloads");
         }
         Ok(target)
     }

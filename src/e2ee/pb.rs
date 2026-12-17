@@ -403,10 +403,111 @@ pub mod media {
     pub struct Thumbnail {
         #[prost(bytes = "vec", optional, tag = "1")]
         pub jpeg_thumbnail: Option<Vec<u8>>,
+        /// A thumbnail uploaded as a file of its own (videos).
+        #[prost(message, optional, tag = "2")]
+        pub downloadable: Option<DownloadableThumbnail>,
         #[prost(uint32, optional, tag = "3")]
         pub thumbnail_width: Option<u32>,
         #[prost(uint32, optional, tag = "4")]
         pub thumbnail_height: Option<u32>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct DownloadableThumbnail {
+        #[prost(bytes = "vec", optional, tag = "1")]
+        pub file_sha256: Option<Vec<u8>>,
+        #[prost(bytes = "vec", optional, tag = "2")]
+        pub file_enc_sha256: Option<Vec<u8>>,
+        #[prost(string, optional, tag = "3")]
+        pub direct_path: Option<String>,
+        #[prost(bytes = "vec", optional, tag = "4")]
+        pub media_key: Option<Vec<u8>>,
+        #[prost(int64, optional, tag = "5")]
+        pub media_key_timestamp: Option<i64>,
+        #[prost(string, optional, tag = "6")]
+        pub object_id: Option<String>,
+    }
+
+    /// The `integral` every media transport starts with (field 1: the
+    /// `WAMediaTransport`), for reading any of them.
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct AnyIntegral {
+        #[prost(message, optional, tag = "1")]
+        pub transport: Option<MediaTransport>,
+    }
+
+    /// `VideoTransport`, carried in a consumer `VideoMessage`.
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct VideoTransport {
+        #[prost(message, optional, tag = "1")]
+        pub integral: Option<AnyIntegral>,
+        #[prost(message, optional, tag = "2")]
+        pub ancillary: Option<VideoAncillary>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct VideoAncillary {
+        #[prost(uint32, optional, tag = "1")]
+        pub seconds: Option<u32>,
+        #[prost(bool, optional, tag = "3")]
+        pub gif_playback: Option<bool>,
+        #[prost(uint32, optional, tag = "4")]
+        pub height: Option<u32>,
+        #[prost(uint32, optional, tag = "5")]
+        pub width: Option<u32>,
+        #[prost(bytes = "vec", optional, tag = "6")]
+        pub sidecar: Option<Vec<u8>>,
+        #[prost(bool, optional, tag = "9")]
+        pub is_hd: Option<bool>,
+    }
+
+    /// `AudioTransport`, carried in a consumer `AudioMessage`.
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct AudioTransport {
+        #[prost(message, optional, tag = "1")]
+        pub integral: Option<AnyIntegral>,
+        #[prost(message, optional, tag = "2")]
+        pub ancillary: Option<AudioAncillary>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct AudioAncillary {
+        #[prost(uint32, optional, tag = "1")]
+        pub seconds: Option<u32>,
+        #[prost(bytes = "vec", optional, tag = "4")]
+        pub waveform: Option<Vec<u8>>,
+    }
+
+    /// `DocumentTransport`, carried in a consumer `DocumentMessage`.
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct DocumentTransport {
+        #[prost(message, optional, tag = "1")]
+        pub integral: Option<AnyIntegral>,
+        #[prost(message, optional, tag = "2")]
+        pub ancillary: Option<DocumentAncillary>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct DocumentAncillary {
+        #[prost(uint32, optional, tag = "1")]
+        pub page_count: Option<u32>,
+    }
+
+    /// `StickerTransport`, carried in a consumer `StickerMessage`.
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct StickerTransport {
+        #[prost(message, optional, tag = "1")]
+        pub integral: Option<AnyIntegral>,
+        #[prost(message, optional, tag = "2")]
+        pub ancillary: Option<StickerAncillary>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct StickerAncillary {
+        #[prost(uint32, optional, tag = "2")]
+        pub height: Option<u32>,
+        #[prost(uint32, optional, tag = "3")]
+        pub width: Option<u32>,
     }
 
     /// `ImageTransport`, carried (serialized) in a consumer `ImageMessage`.

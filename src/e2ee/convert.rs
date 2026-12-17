@@ -293,17 +293,32 @@ pub enum Draft<'a> {
     Revoke {
         target: &'a MessageRef,
     },
-    /// A photo already uploaded: `transport` is its serialized `ImageTransport`.
-    Image {
+    /// A file already uploaded: `transport` is its serialized transport
+    /// (`ImageTransport`, `VideoTransport`, `AudioTransport` or
+    /// `DocumentTransport`, by `kind`).
+    Media {
+        kind: OutgoingMedia,
         transport: &'a [u8],
         caption: &'a str,
+        /// Shown for documents.
+        file_name: &'a str,
         reply_to: Option<&'a MessageRef>,
     },
 }
 
-/// `ImageTransport` version in a consumer `ImageMessage` (whatsmeow
-/// `ImageTransportVersion`).
-const IMAGE_TRANSPORT_VERSION: i32 = 1;
+/// What kind of file a [`Draft::Media`] sends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutgoingMedia {
+    Image,
+    Video,
+    /// A voice message (the only audio Messenger takes).
+    Voice,
+    Document,
+}
+
+/// Version of every media transport in a consumer message (whatsmeow
+/// `ImageTransportVersion`, `VideoTransportVersion`…: all 1).
+const MEDIA_TRANSPORT_VERSION: i32 = 1;
 
 /// Build the application layers for `draft` in `chat` (a chat JID as text).
 /// `franking_key` is 32 random bytes; `now_ms` the sender's clock.
@@ -362,9 +377,11 @@ pub fn encode(draft: &Draft<'_>, chat: &str, franking_key: [u8; 32], now_ms: i64
             Some("1"),
             true,
         ),
-        Draft::Image {
+        Draft::Media {
+            kind,
             transport,
             caption,
+            file_name,
             reply_to,
         } => {
             quoted = reply_to.map(|r| app::QuotedMessage {
@@ -372,20 +389,49 @@ pub fn encode(draft: &Draft<'_>, chat: &str, franking_key: [u8; 32], now_ms: i64
                 participant: Some(r.sender.clone()),
                 ..Default::default()
             });
-            media_type = Some("image");
-            let image = consumer::ImageMessage {
-                image: Some(common::SubProtocol {
-                    payload: Some(transport.to_vec()),
-                    version: Some(IMAGE_TRANSPORT_VERSION),
-                }),
-                caption: (!caption.is_empty()).then(|| common::MessageText {
-                    text: Some((*caption).to_owned()),
-                    ..Default::default()
-                }),
+            let sub = Some(common::SubProtocol {
+                payload: Some(transport.to_vec()),
+                version: Some(MEDIA_TRANSPORT_VERSION),
+            });
+            let caption = (!caption.is_empty()).then(|| common::MessageText {
+                text: Some((*caption).to_owned()),
+                ..Default::default()
+            });
+            // whatsmeow `getAttrsFromFBConsumerMessage`.
+            let (content, mt) = match kind {
+                OutgoingMedia::Image => (
+                    ContentKind::ImageMessage(consumer::ImageMessage {
+                        image: sub,
+                        caption,
+                    }),
+                    "image",
+                ),
+                OutgoingMedia::Video => (
+                    ContentKind::VideoMessage(consumer::VideoMessage {
+                        video: sub,
+                        caption,
+                    }),
+                    "video",
+                ),
+                OutgoingMedia::Voice => (
+                    ContentKind::AudioMessage(consumer::AudioMessage {
+                        audio: sub,
+                        ptt: Some(true),
+                    }),
+                    "ptt",
+                ),
+                OutgoingMedia::Document => (
+                    ContentKind::DocumentMessage(consumer::DocumentMessage {
+                        document: sub,
+                        file_name: Some((*file_name).to_owned()),
+                    }),
+                    "document",
+                ),
             };
+            media_type = Some(mt);
             (
                 PayloadKind::Content(consumer::Content {
-                    content: Some(ContentKind::ImageMessage(image)),
+                    content: Some(content),
                 }),
                 "media",
                 None,
@@ -502,9 +548,11 @@ mod tests {
             sender: "100002@msgr".into(),
         };
         let transport = vec![1, 2, 3];
-        let (out, inc) = round_trip(Draft::Image {
+        let (out, inc) = round_trip(Draft::Media {
+            kind: OutgoingMedia::Image,
             transport: &transport,
             caption: "look (^_^)",
+            file_name: "",
             reply_to: Some(&target),
         });
         assert_eq!(out.stanza_type, "media");
@@ -528,6 +576,49 @@ mod tests {
         assert!(!voice);
         assert_eq!(caption, "look (^_^)");
         assert_eq!(got, transport);
+    }
+
+    #[test]
+    fn video_voice_and_documents_round_trip_with_their_media_type() {
+        let transport = vec![9, 8, 7];
+        let cases = [
+            (OutgoingMedia::Video, "video", AttachmentKind::Video, false),
+            (OutgoingMedia::Voice, "ptt", AttachmentKind::Audio, true),
+            (
+                OutgoingMedia::Document,
+                "document",
+                AttachmentKind::File,
+                false,
+            ),
+        ];
+        for (kind, media_type, want, want_voice) in cases {
+            let (out, inc) = round_trip(Draft::Media {
+                kind,
+                transport: &transport,
+                caption: "",
+                file_name: "report.pdf",
+                reply_to: None,
+            });
+            assert_eq!(
+                (out.stanza_type, out.media_type),
+                ("media", Some(media_type))
+            );
+            let Some(Content::Media {
+                kind: got,
+                voice,
+                transport: bytes,
+                file_name,
+                ..
+            }) = inc.content
+            else {
+                panic!("not media: {:?}", inc.content)
+            };
+            assert_eq!((got, voice), (want, want_voice));
+            assert_eq!(bytes, transport);
+            if want == AttachmentKind::File {
+                assert_eq!(file_name.as_deref(), Some("report.pdf"));
+            }
+        }
     }
 
     #[test]

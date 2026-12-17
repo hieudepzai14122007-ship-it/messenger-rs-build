@@ -149,6 +149,8 @@ enum Internal {
         thread: ThreadKey,
         otid: String,
         result: Result<crate::e2ee::client::Sent, String>,
+        /// For a file: the link to its uploaded copy.
+        media_url: Option<String>,
     },
     /// Time to write the changed encrypted chats to disk.
     SaveKept,
@@ -354,6 +356,7 @@ impl Backend {
                 }
                 self.stop_history();
                 self.forget_encrypted();
+                self.media.set_e2ee(None);
                 media::clear_cache();
                 self.mapper = Mapper::new(0);
                 self.emit(UiEvent::State(ConnState::LoggedOut));
@@ -754,21 +757,25 @@ impl Backend {
             );
         }
         if self.is_encrypted(thread) {
-            if ftype.kind == AttachmentKind::Image && voice.is_none() {
-                let photo = encrypted::Photo {
-                    path,
-                    mime: ftype.mime,
-                    width,
-                    height,
-                };
-                return self.send_encrypted_photo(thread, otid, photo, reply_to);
-            }
-            return refuse(
-                self,
-                "Only photos can be sent to encrypted chats from this app yet \
-                 (not videos, voice messages or other files)."
-                    .into(),
-            );
+            // Messenger takes voice messages but not audio files, and plays
+            // MP4 and QuickTime videos only: the rest go as documents.
+            let playable = matches!(ftype.mime, "video/mp4" | "video/quicktime" | "video/3gpp");
+            let (kind, mime) = match (&voice, ftype.kind) {
+                (Some(_), _) => (AttachmentKind::Audio, "audio/ogg; codecs=opus"),
+                (None, AttachmentKind::Image) => (ftype.kind, ftype.mime),
+                (None, AttachmentKind::Video) if playable => (ftype.kind, ftype.mime),
+                (None, _) => (AttachmentKind::File, ftype.mime),
+            };
+            let file = encrypted::OutgoingFile {
+                path,
+                kind,
+                mime,
+                file_name: filename,
+                width,
+                height,
+                duration_ms: voice.as_ref().map_or(0, |v| v.duration_ms),
+            };
+            return self.send_encrypted_file(thread, otid, file, reply_to);
         }
         let (Some(client), Some(http)) = (self.client().cloned(), self.http().cloned()) else {
             return refuse(self, "Not connected.".into());
@@ -902,7 +909,8 @@ impl Backend {
                 thread,
                 otid,
                 result,
-            } => self.encrypted_sent(thread, otid, result),
+                media_url,
+            } => self.encrypted_sent(thread, otid, result, media_url),
             Internal::SaveKept => self.save_kept(),
             Internal::History { session, update } => self.on_history(session, update),
             Internal::Expired => {
