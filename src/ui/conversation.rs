@@ -14,8 +14,8 @@ use super::store::Typist;
 use super::voice::{self, Voice};
 use super::{App, fonts, reactions, text, theme, widgets};
 use crate::model::{
-    AttachmentKind, AttachmentSummary, ChatMessage, EncryptionState, ImageKey, PastedImage,
-    ReadReceipt, ReplyTo, ThreadKey, ThreadSummary, UiCommand,
+    AttachmentKind, AttachmentSummary, ChatMessage, EncryptionState, HistoryState, ImageKey,
+    PastedImage, ReadReceipt, ReplyTo, ThreadKey, ThreadSummary, UiCommand,
 };
 
 /// Most files sent at once (picker or drop).
@@ -168,6 +168,13 @@ impl ThreadView {
             Some(s) => s.focus = true,
             None => self.search = Some(Search::opened()),
         }
+    }
+
+    /// Older messages may exist again (the encrypted chat backup was just
+    /// unlocked): scrolling up asks for them even if this chat had run out.
+    pub fn older_available(&mut self) {
+        self.exhausted = false;
+        self.last_older = None;
     }
 
     pub fn older_loaded(&mut self, has_more: bool) {
@@ -385,6 +392,7 @@ impl App {
         let p = theme::palette(ui.ctx());
         if thread.encrypted {
             self.encryption_banner(ui);
+            self.history_banner(ui);
         }
 
         let key = thread.key;
@@ -581,6 +589,87 @@ impl App {
                 });
             });
         ui.add_space(6.0);
+    }
+
+    /// Above the composer of an encrypted chat while the account's encrypted
+    /// backup can be restored: a field for the Messenger PIN.
+    fn history_banner(&mut self, ui: &mut egui::Ui) {
+        let p = theme::palette(ui.ctx());
+        let (text, error, asking) = match &self.history {
+            HistoryState::Unavailable | HistoryState::Ready => return,
+            HistoryState::AskPin => (
+                "Enter your Messenger PIN to see older messages from your encrypted chats.",
+                None,
+                true,
+            ),
+            HistoryState::WrongPin { attempts_left } => (
+                "Enter your Messenger PIN to see older messages from your encrypted chats.",
+                Some(match attempts_left {
+                    Some(1) => "Wrong PIN. 1 try left.".to_string(),
+                    Some(n) => format!("Wrong PIN. {n} tries left."),
+                    None => "Wrong PIN.".to_string(),
+                }),
+                true,
+            ),
+            HistoryState::Restoring => ("Restoring older encrypted messages…", None, false),
+            HistoryState::Failed(e) => (
+                "Older encrypted messages can't be restored.",
+                Some(e.clone()),
+                false,
+            ),
+        };
+        let mut submit = false;
+        Frame::new()
+            .fill(p.field_bg)
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(12, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(vec2(12.0, 14.0), Sense::hover());
+                    widgets::lock_icon(ui.painter(), r.center(), 11.0, p.text_weak);
+                    ui.add(egui::Label::new(super::weak(text, ui.ctx())).wrap());
+                    if matches!(self.history, HistoryState::Restoring) {
+                        ui.spinner();
+                    }
+                });
+                if let Some(error) = error {
+                    ui.add(egui::Label::new(RichText::new(error).color(p.error).small()).wrap());
+                }
+                if asking {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        let field = ui.add(
+                            TextEdit::singleline(&mut self.pin)
+                                .password(true)
+                                .hint_text("6-digit PIN")
+                                .char_limit(6)
+                                .desired_width(110.0),
+                        );
+                        self.pin.retain(|c| c.is_ascii_digit());
+                        let ready = self.pin.len() == 6;
+                        let button = egui::Button::new(
+                            RichText::new("Restore")
+                                .font(FontId::new(13.0, fonts::bold()))
+                                .color(p.on_accent),
+                        )
+                        .fill(if ready {
+                            p.accent
+                        } else {
+                            p.accent.gamma_multiply(0.45)
+                        })
+                        .corner_radius(CornerRadius::same(8));
+                        let clicked = ui.add_enabled(ready, button).clicked();
+                        let entered = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                        submit = ready && (clicked || entered);
+                    });
+                }
+            });
+        ui.add_space(6.0);
+        if submit {
+            let pin = std::mem::take(&mut self.pin);
+            self.send(UiCommand::RestoreHistory { pin });
+        }
     }
 
     /// "Replying to …" or "Editing message" above the composer, with a close button.

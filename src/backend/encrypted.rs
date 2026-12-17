@@ -43,7 +43,9 @@ pub(super) const UNDECRYPTABLE_TEXT: &str = "This encrypted message couldn't be 
 #[derive(Clone)]
 pub(super) struct Seed {
     fbid: String,
-    app_id: i64,
+    pub(super) app_id: i64,
+    /// The page's web session id: the encrypted backup names this computer by it.
+    pub(super) registration_id: String,
     cat: String,
     cat_expiry: i64,
     client_revision: u32,
@@ -65,6 +67,7 @@ impl Seed {
         Self {
             fbid: page.user_id.to_string(),
             app_id,
+            registration_id: init.session_id.clone(),
             cat: init.crypto_auth_token.clone(),
             cat_expiry: init.crypto_auth_token_expiration,
             client_revision: u32::try_from(revision).unwrap_or(0),
@@ -119,6 +122,16 @@ impl Encrypted {
     /// Reconnect now instead of waiting.
     pub(super) fn retry(&self) {
         self.retry.notify_one();
+    }
+
+    /// This computer's encrypted-chat identity key pair, once the keys are open.
+    pub(super) fn identity(&self) -> Option<crate::e2ee::signal::KeyPair> {
+        let (store, _) = self.device.get()?;
+        let keys = &store.lock().expect("device store lock").keys;
+        Some(crate::e2ee::signal::KeyPair {
+            private: keys.identity_private,
+            public: keys.identity_public,
+        })
     }
 }
 
@@ -551,12 +564,43 @@ pub(super) fn action_of(info: &MessageInfo, incoming: Incoming, me: i64) -> Opti
     } else {
         info.sender.user.parse().ok()?
     };
-    let mut message = ChatMessage {
+    let origin = Origin {
+        thread,
+        is_group,
         id: info.id.clone(),
+        actor,
+        from_me: info.from_me,
+        timestamp_ms: info.timestamp * 1000,
+    };
+    message_action(origin, incoming)
+}
+
+/// Who sent a message, where and when.
+pub(super) struct Origin {
+    pub thread: ThreadKey,
+    pub is_group: bool,
+    pub id: String,
+    pub actor: i64,
+    pub from_me: bool,
+    pub timestamp_ms: i64,
+}
+
+/// What a decrypted message does in its chat (live or from the backup).
+pub(super) fn message_action(origin: Origin, incoming: Incoming) -> Option<Action> {
+    let Origin {
+        thread,
+        is_group,
+        id,
+        actor,
+        from_me,
+        timestamp_ms,
+    } = origin;
+    let mut message = ChatMessage {
+        id,
         thread,
         sender_id: actor,
-        timestamp_ms: info.timestamp * 1000,
-        outgoing: info.from_me,
+        timestamp_ms,
+        outgoing: from_me,
         reply_to: incoming.reply_to.as_ref().map(|r| ReplyTo {
             message_id: r.id.clone(),
             sender_id: user_of(&r.sender),
@@ -646,6 +690,11 @@ pub(super) fn action_of(info: &MessageInfo, incoming: Incoming, me: i64) -> Opti
 // ---- The backend side ----
 
 impl Backend {
+    /// The encrypted-chat connection of the session, if started.
+    pub(super) fn encrypted_task(&self) -> Option<&Encrypted> {
+        self.session.as_ref().and_then(|s| s.encrypted.as_ref())
+    }
+
     /// The encrypted-chat client, when connected.
     fn e2ee_client(&self) -> Option<Client> {
         self.session

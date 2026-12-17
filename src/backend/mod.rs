@@ -3,6 +3,7 @@
 
 pub mod demo;
 mod encrypted;
+mod history;
 mod mapper;
 mod media;
 mod store;
@@ -148,6 +149,11 @@ enum Internal {
     },
     /// Time to write the changed encrypted chats to disk.
     SaveKept,
+    /// From restoring encrypted chat history (`session` drops stale answers).
+    History {
+        session: u64,
+        update: history::Update,
+    },
 }
 
 struct Backend {
@@ -161,6 +167,7 @@ struct Backend {
     mapper: Mapper,
     media: media::Media,
     kept: encrypted::Kept,
+    history: history::History,
 }
 
 struct Session {
@@ -189,6 +196,7 @@ impl Backend {
             mapper: Mapper::new(0),
             media,
             kept: encrypted::Kept::default(),
+            history: history::History::default(),
         }
     }
 
@@ -301,6 +309,7 @@ impl Backend {
                     self.mapper = Mapper::new(0);
                     self.kept = encrypted::Kept::default();
                     self.emit(UiEvent::Encryption(EncryptionState::Off));
+                    self.stop_history();
                     self.start_session(c);
                 }
                 Ok(_) => self.emit(UiEvent::State(ConnState::Failed(
@@ -320,6 +329,7 @@ impl Backend {
                 if let Err(e) = store::delete_cookies() {
                     tracing::warn!(error = %e, "could not delete the saved session");
                 }
+                self.stop_history();
                 self.forget_encrypted();
                 media::clear_cache();
                 self.mapper = Mapper::new(0);
@@ -405,6 +415,7 @@ impl Backend {
             }
             UiCommand::OpenThread { thread } => {
                 if self.is_encrypted(thread) {
+                    self.history_opened(thread);
                     return self.open_encrypted(thread);
                 }
                 let Some(client) = self.client().cloned() else {
@@ -429,6 +440,10 @@ impl Backend {
             }
             UiCommand::LoadOlder { thread } => {
                 if self.is_encrypted(thread) {
+                    // Older messages come from the backup, once restored.
+                    if self.history_older(thread) {
+                        return;
+                    }
                     // Everything this computer has is already shown.
                     return self.emit(UiEvent::OlderLoaded {
                         thread,
@@ -564,6 +579,7 @@ impl Backend {
                     }
                 });
             }
+            UiCommand::RestoreHistory { pin } => self.restore_history(pin),
             UiCommand::SendText {
                 thread,
                 text,
@@ -788,7 +804,13 @@ impl Backend {
                     let evs = self.mapper.apply(&page);
                     self.emit_all(evs);
                 }
-                self.start_encrypted(*encrypted, http);
+                let account = history::Account {
+                    fbid: me,
+                    app_id: encrypted.app_id.to_string(),
+                    registration_id: encrypted.registration_id.clone(),
+                };
+                self.start_encrypted(*encrypted, http.clone());
+                self.start_history(account, http);
             }
             Internal::SendDone {
                 thread,
@@ -845,10 +867,12 @@ impl Backend {
                 result,
             } => self.encrypted_sent(thread, otid, result),
             Internal::SaveKept => self.save_kept(),
+            Internal::History { session, update } => self.on_history(session, update),
             Internal::Expired => {
                 if let Some(s) = self.session.take() {
                     s.supervisor.abort();
                 }
+                self.stop_history();
                 self.save_kept();
                 self.emit(UiEvent::Encryption(EncryptionState::Off));
                 if let Err(e) = store::delete_cookies() {

@@ -24,5 +24,11 @@ The encrypted-chat code in src/e2ee/ is a Rust port of parts of:
   Copyright (C) the libsignal-protocol-go authors, licensed under the GNU
   General Public License v3.0: the Signal protocol in src/e2ee/signal/.
 
+Restoring encrypted chat history with the Messenger PIN (src/e2ee/history/ and
+src/backend/history.rs) is a Rust port of the `pkg/messagix/securehistory`
+package of mautrix-meta (AGPL-3.0, see above). Its OPAQUE login follows
+bytemare/opaque and bytemare/voprf (https://github.com/bytemare), Copyright (C)
+Daniel Bourdrez, licensed under the MIT License.
+
 This project is not affiliated with, endorsed by or connected to Meta Platforms,
 Inc. "Facebook" and "Messenger" are trademarks of Meta Platforms, Inc.

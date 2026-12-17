@@ -222,6 +222,26 @@ pub enum EncryptionState {
     Failed(String),
 }
 
+/// Restoring the older messages of encrypted chats from Messenger's encrypted
+/// backup, unlocked with the account's 6-digit PIN.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum HistoryState {
+    /// Not known yet, or the account has no backup: nothing to show.
+    #[default]
+    Unavailable,
+    /// The account has a backup: the PIN can unlock it.
+    AskPin,
+    /// The PIN was wrong; `attempts_left` when Messenger says.
+    WrongPin { attempts_left: Option<i64> },
+    /// Checking the PIN and setting this computer up to read the backup.
+    Restoring,
+    /// Older messages are read from the backup as chats are opened and scrolled.
+    Ready,
+    /// The PIN can no longer be tried (too many wrong tries), or restoring
+    /// failed for good; the reason is shown.
+    Failed(String),
+}
+
 /// UI -> backend.
 #[derive(Debug, Clone, PartialEq)]
 pub enum UiCommand {
@@ -302,6 +322,10 @@ pub enum UiCommand {
     },
     /// Reconnect now after a failure.
     Retry,
+    /// Unlock the encrypted chat backup with the Messenger PIN (6 digits).
+    RestoreHistory {
+        pin: String,
+    },
 }
 
 /// Backend -> UI.
@@ -365,6 +389,8 @@ pub enum UiEvent {
     },
     /// Encrypted chats started, stopped or failed.
     Encryption(EncryptionState),
+    /// Where restoring older encrypted messages stands.
+    History(HistoryState),
     /// Short message for the status bar.
     Notice(String),
 }

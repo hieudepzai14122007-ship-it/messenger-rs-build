@@ -207,6 +207,20 @@ pub fn decode(plaintext: &[u8]) -> Result<Incoming, ConvertError> {
         return Err(ConvertError::Version(version));
     }
     let application: app::MessageApplication = sub.decode()?;
+    let inner = application_content(application)?;
+    out.reply_to = inner.reply_to;
+    out.content = inner.content;
+    Ok(out)
+}
+
+/// Unwrap a serialized `MessageApplication`: how archived encrypted messages
+/// (the encrypted backup) carry them.
+pub fn decode_application(bytes: &[u8]) -> Result<Incoming, ConvertError> {
+    application_content(app::MessageApplication::decode(bytes)?)
+}
+
+fn application_content(application: app::MessageApplication) -> Result<Incoming, ConvertError> {
+    let mut out = Incoming::default();
     if let Some(q) = application
         .metadata
         .as_ref()

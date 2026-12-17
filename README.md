@@ -20,6 +20,7 @@ client uses.
 | 2b | Record, send and play voice messages | built, not yet tried with a real account |
 | 2c | Replies, reactions, paste images, seen and typing, unsend and edit, search in a chat | built, not yet tried with a real account |
 | 3 | End-to-end encrypted chats: read and send text, replies, reactions, edits, unsends, seen | built, not yet tried with a real account |
+| 3b | Older messages of encrypted chats, restored from the Messenger PIN backup | built, not yet tried with a real account |
 
 Most 1:1 chats on Messenger have been end-to-end encrypted since late 2023. See
 [Encrypted chats](#encrypted-chats) for what works in them and what does not yet.
@@ -179,12 +180,24 @@ your other devices).
 
 Things to know:
 
-- **Only messages that arrive after this computer was set up can be read.** The
-  server keeps no readable history of encrypted chats: older messages were encrypted
-  for your other devices only. A message that can't be decrypted shows a notice
-  instead (the sender's device is asked to send it again, which sometimes works).
+- **Older messages come from your Messenger PIN backup.** Messages that arrived
+  before this computer was set up were encrypted for your other devices only. If
+  your account has secure storage turned on (the 6-digit PIN Messenger asks for on
+  a new device), an encrypted chat shows a banner above the message box: enter the
+  PIN and the app joins the backup as a device of its own, then loads older
+  messages from it as you open chats and scroll up. The PIN is sent to Meta's
+  recovery servers only through the same PIN protocol Messenger's apps use (it never
+  leaves this computer in readable form) and is not stored. A wrong PIN shows how
+  many tries are left; too many wrong tries lock the backup, as in Messenger.
+  Restored messages are kept on this computer like the others. Photos and files in
+  them are shown by name only.
+- Without the PIN, only messages that arrive after this computer was set up can be
+  read. A message that can't be decrypted shows a notice instead (the sender's
+  device is asked to send it again, which sometimes works; restoring the backup
+  replaces it when the backup has it).
 - Encrypted messages are kept on this computer in the `e2ee` folder next to
-  `session.json` (readable only by you), along with this computer's keys. Those
+  `session.json` (readable only by you), along with this computer's keys and its
+  device in the PIN backup. Those
   files are also encrypted with a key kept in your system keychain (Keychain on
   macOS, Credential Manager on Windows, the Secret Service such as GNOME Keyring or
   KWallet on Linux); without a keychain they are stored unencrypted. If the keychain
@@ -210,7 +223,7 @@ log publicly).
 
 ## Building
 
-Rust 1.88 or newer.
+Rust 1.89 or newer.
 
 ```
 cargo build --release
