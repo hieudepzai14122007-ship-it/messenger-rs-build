@@ -3,7 +3,7 @@
 use egui::{Align, Frame, Layout, Margin, RichText, Sense, Stroke, vec2};
 
 use super::{App, theme};
-use crate::model::{ConnState, UiCommand};
+use crate::model::{ConnState, UiCommand, UpdateState};
 
 impl App {
     pub(super) fn status_bar_ui(&mut self, ui: &mut egui::Ui, state: &ConnState) {
@@ -46,6 +46,7 @@ impl App {
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         self.logout_controls(ui);
+                        self.update_controls(ui);
                         if let Some((notice, _)) = &self.notice {
                             ui.separator();
                             ui.add(
@@ -56,6 +57,73 @@ impl App {
                     });
                 });
             });
+    }
+
+    /// "Update to build N" when GitHub has a newer build, its download
+    /// progress, then "Restart to update".
+    fn update_controls(&mut self, ui: &mut egui::Ui) {
+        let p = theme::palette(ui.ctx());
+        match self.update.clone() {
+            UpdateState::None => {}
+            UpdateState::Available { build, notes } => {
+                ui.separator();
+                let button = egui::Button::new(
+                    RichText::new(format!("Update to build {build}"))
+                        .color(p.on_accent)
+                        .small(),
+                )
+                .fill(p.accent);
+                let tip = if notes.is_empty() {
+                    "A newer version of the app is available.".to_string()
+                } else {
+                    format!("A newer version of the app is available.\n\n{notes}")
+                };
+                if ui.add(button).on_hover_text(tip).clicked() {
+                    self.update = UpdateState::Downloading { done: 0, total: 0 };
+                    self.send(UiCommand::InstallUpdate);
+                }
+            }
+            UpdateState::Downloading { done, total } => {
+                ui.separator();
+                let text = match (done * 100).checked_div(total) {
+                    Some(percent) => format!("Downloading update… {percent}%"),
+                    None => "Downloading update…".to_string(),
+                };
+                ui.label(RichText::new(text).color(p.text_weak).small());
+            }
+            UpdateState::Ready { build } => {
+                ui.separator();
+                let button = egui::Button::new(
+                    RichText::new("Restart to update")
+                        .color(p.on_accent)
+                        .small(),
+                )
+                .fill(p.ok);
+                if ui
+                    .add(button)
+                    .on_hover_text(format!("Build {build} is installed: restart to use it."))
+                    .clicked()
+                {
+                    crate::update::restart_on_exit();
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+            UpdateState::Failed(reason) => {
+                ui.separator();
+                if ui.small_button("Retry").clicked() {
+                    self.send(UiCommand::InstallUpdate);
+                    self.update = UpdateState::Downloading { done: 0, total: 0 };
+                }
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("Update failed: {reason}"))
+                            .color(p.error)
+                            .small(),
+                    )
+                    .truncate(),
+                );
+            }
+        }
     }
 
     fn logout_controls(&mut self, ui: &mut egui::Ui) {

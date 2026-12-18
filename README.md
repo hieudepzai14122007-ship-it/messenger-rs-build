@@ -28,16 +28,30 @@ Most 1:1 chats on Messenger have been end-to-end encrypted since late 2023. See
 
 ## Download
 
-Every push is built by GitHub Actions. Open the repository's *Actions* tab, pick
-the latest *build-native* run, and download the artifact for your system from the
-bottom of the page (you need to be logged in to GitHub):
+Every build of `main` is published on the repository's *Releases* page, as
+*Build N*. Download the file for your system (no GitHub account needed):
 
-- `messenger-native-x86_64-pc-windows-msvc`: Windows 10/11 (`messenger-native.exe`)
+- `messenger-native-x86_64-pc-windows-msvc.exe`: Windows 10/11
 - `messenger-native-aarch64-apple-darwin`: Apple silicon Macs
 - `messenger-native-x86_64-unknown-linux-gnu`: Linux
 
+On macOS and Linux, make it runnable once with `chmod +x messenger-native-*`.
 The builds are not signed: Windows SmartScreen may warn the first time (*More info*,
 then *Run anyway*), and on macOS you need to right-click the app and choose *Open*.
+Builds of other branches are in the *Actions* tab (logged in to GitHub).
+
+### Updates
+
+The app looks for a newer build a few seconds after it starts, then every 6 hours.
+When there is one, an *Update to build N* button shows in the status bar (hover it
+for what changed). Click it: the app downloads the new version, checks it against
+the size and SHA-256 GitHub gives, and puts it in place of the old one. Then click
+*Restart to update*. A copy you built yourself counts as build 0, so it is offered
+the latest release too.
+
+The check only asks GitHub for the latest release; nothing about you is sent. To
+turn it off, start the app with `MESSENGER_NO_UPDATES=1`. The app must be able to
+write to its own folder to update itself (otherwise download the new build by hand).
 
 ## Logging in
 

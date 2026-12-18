@@ -425,6 +425,7 @@ impl Demo {
                     if save { "save" } else { "open" }
                 )));
             }
+            UiCommand::InstallUpdate => {}
             UiCommand::RestoreHistory { .. } => {
                 self.emit(UiEvent::Notice(
                     "Demo mode: there is no encrypted chat backup to restore.".into(),
