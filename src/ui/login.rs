@@ -1,4 +1,5 @@
-//! Login screen: cookies from a browser session.
+//! Login screen: facebook.com's login page in a window, or cookies from a
+//! browser session.
 
 use egui::{
     Align, Color32, CornerRadius, FontId, Frame, Key, Layout, Margin, RichText, Stroke, TextEdit,
@@ -16,6 +17,8 @@ pub struct LoginForm {
     pasted: String,
     /// Login sent, waiting for the backend.
     pub busy: bool,
+    /// The Facebook login window is open (part of `busy`).
+    window_open: bool,
 }
 
 impl LoginForm {
@@ -28,6 +31,12 @@ impl LoginForm {
         let c_user = clean_value(&self.c_user, "c_user");
         let xs = clean_value(&self.xs, "xs");
         (!c_user.is_empty() && !xs.is_empty()).then(|| format!("c_user={c_user}; xs={xs}"))
+    }
+
+    /// The backend answered (logged out or failed): the form can be used again.
+    pub fn stop_waiting(&mut self) {
+        self.busy = false;
+        self.window_open = false;
     }
 
     /// Forget the secrets once logged in.
@@ -47,6 +56,44 @@ fn clean_value<'a>(value: &'a str, name: &str) -> &'a str {
 }
 
 impl App {
+    /// "Log in with Facebook": opens facebook.com's login page in a window.
+    fn facebook_login(&mut self, ui: &mut egui::Ui) {
+        let p = theme::palette(ui.ctx());
+        let waiting = self.login.busy && self.login.window_open;
+        let label = if waiting {
+            "Waiting for the Facebook window…"
+        } else {
+            "Log in with Facebook"
+        };
+        let ready = !self.login.busy;
+        let button = egui::Button::new(
+            RichText::new(label)
+                .font(FontId::new(15.0, fonts::bold()))
+                .color(p.on_accent),
+        )
+        .fill(if ready {
+            p.accent
+        } else {
+            p.accent.gamma_multiply(0.45)
+        })
+        .corner_radius(CornerRadius::same(8))
+        .min_size(vec2(ui.available_width(), 38.0));
+        if ui.add_enabled(ready, button).clicked() {
+            self.login.busy = true;
+            self.login.window_open = true;
+            self.send(UiCommand::LoginWithFacebook);
+        }
+        ui.add_space(4.0);
+        let hint = if waiting {
+            "Log in in the window that opened (it may be behind this one). It closes by itself \
+             once you are in."
+        } else {
+            "Opens facebook.com's own login page. Your password goes only to Facebook; this app \
+             keeps just the session, like the cookies below."
+        };
+        ui.add(egui::Label::new(super::weak(hint, ui.ctx()).small()).wrap());
+    }
+
     pub(super) fn login_ui(&mut self, ui: &mut egui::Ui, error: Option<&str>) {
         let p = theme::palette(ui.ctx());
         let dark = ui.visuals().dark_mode;
@@ -121,6 +168,18 @@ impl App {
                 );
             });
         ui.add_space(14.0);
+
+        if crate::login_window::available() {
+            self.facebook_login(ui);
+            ui.add_space(10.0);
+            widgets::labelled_rule(
+                ui,
+                "or use cookies from your browser",
+                p.text_weak,
+                p.separator,
+            );
+            ui.add_space(8.0);
+        }
 
         ui.label(
             RichText::new("How to get your cookies")
