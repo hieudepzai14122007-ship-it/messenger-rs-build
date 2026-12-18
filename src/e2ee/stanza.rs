@@ -527,13 +527,18 @@ pub fn iq_error(node: &Node) -> Option<String> {
     Some(format!("server error {code} {text}").trim_end().to_owned())
 }
 
-/// A new message id in the web client's style: "3EB0" and 18 hex digits.
-/// whatsmeow hashes the time, our JID and randomness; only uniqueness matters.
+/// A new message id in Messenger's style, as whatsmeow makes it for Messenger:
+/// the time in milliseconds shifted left 22 bits, and 22 random bits, in decimal
+/// (like "7539595842987876289"), the form Messenger's own apps use. Messages sent
+/// with WhatsApp's "3EB0..." ids were accepted by the server but did not show
+/// up in Messenger's apps.
 pub fn new_message_id() -> String {
-    let mut b = [0u8; 9];
-    rand::fill(&mut b);
-    let hex: String = b.iter().map(|x| format!("{x:02X}")).collect();
-    format!("3EB0{hex}")
+    const RANDOM_MASK: u64 = (1 << 22) - 1;
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    let random = u64::from(rand::random::<u32>()) & RANDOM_MASK;
+    ((millis << 22) | random).to_string()
 }
 
 /// Turn a value back into a JID if it is one (attributes may carry either).
@@ -945,7 +950,20 @@ mod tests {
             (pong.attr_str("id"), pong.attr_jid("to")),
             (Some("p"), Some(server_jid()))
         );
+    }
+
+    #[test]
+    fn message_ids_are_in_messengers_style() {
+        let before = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
         let id = new_message_id();
-        assert!(id.starts_with("3EB0") && id.len() == 22);
+        let n: u64 = id.parse().expect("a decimal number");
+        assert!(n >> 22 >= before && n >> 22 <= before + 60_000, "{id}");
+        // Two ids made in the same millisecond still differ (22 random bits).
+        assert_ne!(new_message_id(), new_message_id());
+        // The shape of an id the phone app sent in the log.
+        assert_eq!(id.len(), "7539595842987876289".len());
     }
 }
