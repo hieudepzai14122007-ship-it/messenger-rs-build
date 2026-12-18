@@ -222,7 +222,9 @@ Things to know:
   copies are kept in the `media/e2ee` folder (deleted by *Log out*). Messages that
   arrived before this version show their media by name only. Polls and other
   Messenger-only messages show a short notice.
-- Sending to encrypted *group* chats is not supported yet; reading them is.
+- **Encrypted group chats** work like one-to-one ones: messages, photos, videos,
+  voice messages and files can be sent and read. The app asks the server who is in
+  the group the first time you send to it, and again when someone joins or leaves.
 - The typing indicator is not sent or shown in encrypted chats.
 - While the encrypted-chat connection is down, encrypted chats show a banner and the
   app retries in the background (*Retry now* in the status bar also retries it).

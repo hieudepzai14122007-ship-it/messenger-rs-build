@@ -173,6 +173,8 @@ struct Inner {
     send_lock: Mutex<()>,
     /// Devices per user, until a device notification says otherwise.
     devices: StdMutex<HashMap<String, Vec<Jid>>>,
+    /// Members per group, until a group notification says otherwise.
+    groups: StdMutex<HashMap<String, Vec<Jid>>>,
     /// Retry receipts sent per message id (give up after a few).
     retries: StdMutex<HashMap<String, u32>>,
     /// Where to upload media, while it is valid.
@@ -283,6 +285,7 @@ impl Client {
                 closed: AtomicBool::new(false),
                 send_lock: Mutex::new(()),
                 devices: StdMutex::new(HashMap::new()),
+                groups: StdMutex::new(HashMap::new()),
                 media_conn: StdMutex::new(None),
                 retries: StdMutex::new(HashMap::new()),
             }),
@@ -551,6 +554,16 @@ impl Client {
                         .expect("store lock")
                         .forget_user(&from.user);
                     self.emit(Event::StoreChanged);
+                }
+            }
+            Some("w:gp2") => {
+                // Someone joined or left: ask for the members again next time.
+                if let Some(from) = node.attr_jid("from") {
+                    self.inner
+                        .groups
+                        .lock()
+                        .expect("groups lock")
+                        .remove(&from.user);
                 }
             }
             Some("devices" | "fbid:devices") => {
@@ -872,13 +885,55 @@ impl Client {
         Ok(conn)
     }
 
-    /// Encrypt and send `draft` to a one-to-one chat (`fbid@msgr`).
-    pub async fn send(&self, chat: &Jid, draft: &Draft<'_>) -> Result<Sent, ClientError> {
-        if chat.server != MESSENGER_SERVER {
-            return Err(ClientError::Unsupported(
-                "sending to encrypted group chats is not supported yet",
-            ));
+    /// The members of a group (`id@g.us`), asked once and then reused.
+    async fn group_members(&self, group: &Jid) -> Result<Vec<Jid>, ClientError> {
+        if let Some(members) = self
+            .inner
+            .groups
+            .lock()
+            .expect("groups lock")
+            .get(&group.user)
+        {
+            return Ok(members.clone());
         }
+        let resp = self.iq(|id| stanza::group_info_query(id, group)).await?;
+        if let Some(e) = stanza::iq_error(&resp) {
+            return Err(ClientError::Server(format!(
+                "the server did not say who is in this group ({e})"
+            )));
+        }
+        let mut members: Vec<Jid> = stanza::parse_group_members(&resp)?
+            .into_iter()
+            .filter(|m| m.server == MESSENGER_SERVER)
+            .collect();
+        let own = self.inner.own.to_non_ad();
+        if !members.contains(&own) {
+            members.push(own);
+        }
+        self.inner
+            .groups
+            .lock()
+            .expect("groups lock")
+            .insert(group.user.clone(), members.clone());
+        Ok(members)
+    }
+
+    /// Encrypt and send `draft` to a one-to-one chat (`fbid@msgr`) or a
+    /// group (`id@g.us`).
+    ///
+    /// One-to-one: the message is encrypted for each device of both people.
+    /// Group (whatsmeow `sendGroupV3`): it is encrypted once with our sender
+    /// key, and every member device gets that key in a pairwise message.
+    pub async fn send(&self, chat: &Jid, draft: &Draft<'_>) -> Result<Sent, ClientError> {
+        let is_group = match chat.server.as_str() {
+            MESSENGER_SERVER => false,
+            GROUP_SERVER => true,
+            _ => {
+                return Err(ClientError::Unsupported(
+                    "this kind of encrypted chat cannot be sent to",
+                ));
+            }
+        };
         let _guard = self.inner.send_lock.lock().await;
         let id = stanza::new_message_id();
         let mut franking_key = [0u8; 32];
@@ -891,13 +946,24 @@ impl Client {
             chrono::Utc::now().timestamp_millis(),
         );
 
-        let devices = self
-            .devices_of(&[chat.to_non_ad(), self.inner.own.to_non_ad()])
-            .await?;
+        let members = if is_group {
+            self.group_members(chat).await?
+        } else {
+            vec![chat.to_non_ad(), self.inner.own.to_non_ad()]
+        };
+        let devices = self.devices_of(&members).await?;
         self.ensure_sessions(&devices).await?;
         let mut participants = Vec::with_capacity(devices.len());
-        {
+        let group = {
             let mut store = self.inner.store.lock().expect("store lock");
+            let sender_key = if is_group {
+                let name = SenderKeyName::new(chat_str.clone(), address_of(&self.inner.own));
+                let skdm = signal::group::create_distribution_message(&mut *store, &name)
+                    .map_err(|e| ClientError::Server(format!("no group key: {e}")))?;
+                Some((name, skdm))
+            } else {
+                None
+            };
             for device in &devices {
                 let address = address_of(device);
                 if !store.has_session(&address) {
@@ -905,25 +971,51 @@ impl Client {
                 }
                 // Our other devices also learn which chat this went to.
                 let sent_to = (device.user == self.inner.own.user).then_some(chat_str.as_str());
-                let plaintext = convert::transport_for_device(&out.payload, sent_to, None);
+                let plaintext = match &sender_key {
+                    Some((_, skdm)) => convert::transport_for_device(
+                        None,
+                        sent_to,
+                        Some((chat_str.as_str(), skdm.as_slice())),
+                    ),
+                    None => convert::transport_for_device(Some(&out.payload), sent_to, None),
+                };
                 match signal::encrypt(&mut *store, &address, &plaintext) {
                     Ok(ct) => participants.push(stanza::encrypted_for(
                         device,
                         matches!(ct, Ciphertext::PreKey(_)),
                         ct.into_bytes(),
-                        out.media_type,
+                        // Groups carry the media type on the shared part only.
+                        if is_group { None } else { out.media_type },
                         out.hide_on_failure,
                     )),
                     Err(e) => warn!(%device, error = %e, "Could not encrypt for a device"),
                 }
             }
-        }
+            match &sender_key {
+                Some((name, _)) => {
+                    let plaintext = convert::group_transport(&out.payload, &id);
+                    let ciphertext = signal::group::encrypt(&mut *store, name, &plaintext)
+                        .map_err(|e| {
+                            ClientError::Server(format!("group encryption failed: {e}"))
+                        })?;
+                    Some(ciphertext)
+                }
+                None => None,
+            }
+        };
         self.emit(Event::StoreChanged);
         if participants.is_empty() {
-            return Err(ClientError::Server(
-                "none of the recipient's devices can receive encrypted messages".into(),
-            ));
+            return Err(ClientError::Server(if is_group {
+                "none of the group members' devices can receive encrypted messages".into()
+            } else {
+                "none of the recipient's devices can receive encrypted messages".into()
+            }));
         }
+        let expected = stanza::participant_hash(&{
+            let mut all = devices.clone();
+            all.push(self.inner.own.clone());
+            all
+        });
         let mut trace_id = [0u8; 16];
         rand::fill(&mut trace_id);
         let node = stanza::message(stanza::Envelope {
@@ -935,25 +1027,40 @@ impl Client {
             participants,
             franking_tag: &out.franking_tag,
             trace_id,
+            group: group.map(|ciphertext| stanza::GroupPart {
+                ciphertext,
+                media_type: out.media_type,
+                phash: expected.clone(),
+            }),
         });
         let resp = self.request(&id, &node, REQUEST_TIMEOUT).await?;
         if let Some(code) = resp.attr_u64("error") {
+            if is_group {
+                // Perhaps the members changed: ask again next time.
+                self.inner
+                    .groups
+                    .lock()
+                    .expect("groups lock")
+                    .remove(&chat.user);
+            }
             return Err(ClientError::Server(format!(
                 "the server refused the message ({code})"
             )));
         }
-        let expected = stanza::participant_hash(&{
-            let mut all = devices.clone();
-            all.push(self.inner.own.clone());
-            all
-        });
         if resp.attr_str("phash").is_some_and(|p| p != expected) {
-            // Someone added or removed a device: look again next time.
-            self.inner
-                .devices
-                .lock()
-                .expect("devices lock")
-                .remove(&chat.user);
+            // Someone added or removed a device (or a member): look again next time.
+            let mut cache = self.inner.devices.lock().expect("devices lock");
+            for member in &members {
+                cache.remove(&member.user);
+            }
+            drop(cache);
+            if is_group {
+                self.inner
+                    .groups
+                    .lock()
+                    .expect("groups lock")
+                    .remove(&chat.user);
+            }
         }
         Ok(Sent {
             id,
@@ -1050,6 +1157,54 @@ mod tests {
         let id = empty_device_identity();
         assert_eq!(id.len(), 2 + 34 + 66 + 66);
         assert_eq!(&id[..4], &[0x0a, 0, 0x12, 32]);
+    }
+
+    /// What `send` does for a group, end to end: the member gets our sender
+    /// key in a key-only pairwise message, then reads the shared message.
+    #[test]
+    fn group_messages_reach_a_member_through_our_sender_key() {
+        use signal::{IdentityKeyPair, InMemoryStore};
+        let mut ours = InMemoryStore::new(IdentityKeyPair::generate(), 1);
+        let mut theirs = InMemoryStore::new(IdentityKeyPair::generate(), 2);
+        let group = "555@g.us";
+        let mut me = Jid::new("100001", MESSENGER_SERVER);
+        me.device = 7;
+        let name = SenderKeyName::new(group.to_owned(), address_of(&me));
+
+        let skdm = signal::group::create_distribution_message(&mut ours, &name).unwrap();
+        // The same key every time, so members who already have it keep reading.
+        assert_eq!(
+            signal::group::create_distribution_message(&mut ours, &name).unwrap(),
+            skdm
+        );
+        let handout = convert::transport_for_device(None, None, Some((group, skdm.as_slice())));
+        let got = convert::decode(&handout).unwrap();
+        let (got_group, got_key) = got.sender_key.unwrap();
+        assert_eq!(got_group, group);
+        signal::group::process_distribution_message(&mut theirs, &name, &got_key).unwrap();
+
+        for text in ["first", "second"] {
+            let out = convert::encode(
+                &Draft::Text {
+                    text,
+                    reply_to: None,
+                },
+                group,
+                [3; 32],
+                0,
+            );
+            let ct = signal::group::encrypt(
+                &mut ours,
+                &name,
+                &convert::group_transport(&out.payload, "ID"),
+            )
+            .unwrap();
+            let plain = signal::group::decrypt(&mut theirs, &name, &ct).unwrap();
+            assert_eq!(
+                convert::decode(&plain).unwrap().content,
+                Some(convert::Content::Text(text.into()))
+            );
+        }
     }
 
     #[test]

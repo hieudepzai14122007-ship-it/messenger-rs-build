@@ -501,15 +501,17 @@ pub fn random_padding() -> Vec<u8> {
     vec![n; usize::from(n)]
 }
 
-/// The plaintext for one recipient device: the shared payload plus padding,
-/// the destination chat for our own other devices, and a sender key for groups.
+/// The plaintext for one recipient device: the shared payload (none when
+/// the device only gets a group's sender key) plus padding, the destination
+/// chat for our own other devices, and a sender key for groups (whatsmeow
+/// `encryptMessageForDeviceV3`).
 pub fn transport_for_device(
-    payload: &transport::Payload,
+    payload: Option<&transport::Payload>,
     sent_to: Option<&str>,
     sender_key: Option<(&str, &[u8])>,
 ) -> Vec<u8> {
     transport::MessageTransport {
-        payload: Some(payload.clone()),
+        payload: payload.cloned(),
         protocol: Some(transport::Protocol {
             integral: Some(transport::Integral {
                 padding: Some(random_padding()),
@@ -524,6 +526,34 @@ pub fn transport_for_device(
                     axolotl_sender_key_distribution_message: Some(skdm.to_vec()),
                 }),
                 device_list_metadata: None,
+                backup_directive: None,
+            }),
+        }),
+    }
+    .encode_to_vec()
+}
+
+/// `BackupDirective.ActionType.UPSERT`.
+const BACKUP_UPSERT: i32 = 1;
+
+/// The plaintext of a group message, encrypted once with our sender key for
+/// every member (whatsmeow `sendGroupV3`): the payload, padding, and a note
+/// for the encrypted backup to keep message `id`.
+pub fn group_transport(payload: &transport::Payload, id: &str) -> Vec<u8> {
+    transport::MessageTransport {
+        payload: Some(payload.clone()),
+        protocol: Some(transport::Protocol {
+            integral: Some(transport::Integral {
+                padding: Some(random_padding()),
+                dsm: None,
+            }),
+            ancillary: Some(transport::Ancillary {
+                skdm: None,
+                device_list_metadata: None,
+                backup_directive: Some(transport::BackupDirective {
+                    message_id: Some(id.to_owned()),
+                    action_type: Some(BACKUP_UPSERT),
+                }),
             }),
         }),
     }
@@ -536,7 +566,7 @@ mod tests {
 
     fn round_trip(draft: Draft<'_>) -> (Outgoing, Incoming) {
         let out = encode(&draft, "100002@msgr", [7; 32], 1_700_000_000_000);
-        let plain = transport_for_device(&out.payload, None, None);
+        let plain = transport_for_device(Some(&out.payload), None, None);
         let incoming = decode(&plain).unwrap();
         (out, incoming)
     }
@@ -711,10 +741,50 @@ mod tests {
             [1; 32],
             0,
         );
-        let plain = transport_for_device(&out.payload, Some("55@g.us"), Some(("55@g.us", b"skdm")));
+        let plain = transport_for_device(
+            Some(&out.payload),
+            Some("55@g.us"),
+            Some(("55@g.us", b"skdm")),
+        );
         let inc = decode(&plain).unwrap();
         assert_eq!(inc.sender_key, Some(("55@g.us".into(), b"skdm".to_vec())));
         assert_eq!(inc.sent_to.as_deref(), Some("55@g.us"));
+
+        // A device that only gets our sender key: no content, just the key.
+        let key_only = decode(&transport_for_device(
+            None,
+            None,
+            Some(("55@g.us", b"skdm")),
+        ))
+        .unwrap();
+        assert_eq!(
+            key_only.sender_key,
+            Some(("55@g.us".into(), b"skdm".to_vec()))
+        );
+        assert_eq!(key_only.content, None);
+    }
+
+    #[test]
+    fn group_messages_carry_the_payload_and_a_backup_note() {
+        let out = encode(
+            &Draft::Text {
+                text: "hello group",
+                reply_to: None,
+            },
+            "55@g.us",
+            [1; 32],
+            0,
+        );
+        let plain = group_transport(&out.payload, "MSGID");
+        let t = transport::MessageTransport::decode(plain.as_slice()).unwrap();
+        let ancillary = t.protocol.as_ref().unwrap().ancillary.as_ref().unwrap();
+        let backup = ancillary.backup_directive.as_ref().unwrap();
+        assert_eq!(backup.message_id.as_deref(), Some("MSGID"));
+        assert_eq!(backup.action_type, Some(1));
+        assert!(ancillary.skdm.is_none());
+        let inc = decode(&plain).unwrap();
+        assert_eq!(inc.content, Some(Content::Text("hello group".into())));
+        assert_eq!(inc.sent_to, None);
     }
 
     #[test]
@@ -758,7 +828,7 @@ mod tests {
             application_payload: Some(common::SubProtocol::wrap(&application, 2)),
             future_proof: None,
         };
-        let inc = decode(&transport_for_device(&payload, None, None)).unwrap();
+        let inc = decode(&transport_for_device(Some(&payload), None, None)).unwrap();
         assert_eq!(
             inc.content,
             Some(Content::Media {
@@ -775,7 +845,7 @@ mod tests {
             future_proof: None,
         };
         assert!(matches!(
-            decode(&transport_for_device(&ig, None, None)),
+            decode(&transport_for_device(Some(&ig), None, None)),
             Err(ConvertError::Version(3))
         ));
         assert!(decode(&[0xff, 0xff, 0xff]).is_err());

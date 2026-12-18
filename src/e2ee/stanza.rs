@@ -284,6 +284,28 @@ pub fn parse_fb_devices(resp: &Node) -> Result<Vec<Jid>, StanzaError> {
     Ok(devices)
 }
 
+/// Ask a group for its members (whatsmeow `getGroupInfo`).
+pub fn group_info_query(id: &str, group: &Jid) -> Node {
+    Node::new("iq")
+        .attr("id", id)
+        .attr("xmlns", "w:g2")
+        .attr("type", "get")
+        .attr("to", group)
+        .children(vec![Node::new("query").attr("request", "interactive")])
+}
+
+/// The members of a group, from a [`group_info_query`] answer.
+pub fn parse_group_members(resp: &Node) -> Result<Vec<Jid>, StanzaError> {
+    let Some(group) = resp.child("group") else {
+        return err("group answer without a group");
+    };
+    Ok(group
+        .children_by_tag("participant")
+        .filter_map(|p| p.attr_jid("jid"))
+        .map(|jid| jid.to_non_ad())
+        .collect())
+}
+
 /// whatsmeow `participantListHashV2`: which devices a message went to.
 pub fn participant_hash(devices: &[Jid]) -> String {
     let mut ids: Vec<String> = devices.iter().map(Jid::ad_string).collect();
@@ -325,6 +347,16 @@ pub struct Envelope<'a> {
     pub franking_tag: &'a [u8],
     /// Random 16 bytes identifying the send for Meta's tracing.
     pub trace_id: [u8; 16],
+    /// For groups: the message encrypted with our sender key, which every
+    /// member decrypts, and the devices it went to (`phash`).
+    pub group: Option<GroupPart<'a>>,
+}
+
+/// The part of a group message every member shares.
+pub struct GroupPart<'a> {
+    pub ciphertext: Vec<u8>,
+    pub media_type: Option<&'a str>,
+    pub phash: String,
 }
 
 pub fn message(e: Envelope<'_>) -> Node {
@@ -334,6 +366,9 @@ pub fn message(e: Envelope<'_>) -> Node {
         .attr("to", e.to);
     if let Some(edit) = e.edit {
         node = node.attr("edit", edit);
+    }
+    if let Some(group) = &e.group {
+        node = node.attr("phash", group.phash.as_str());
     }
     let mut content = vec![Node::new("participants").children(e.participants)];
     if e.hide_on_failure {
@@ -345,6 +380,13 @@ pub fn message(e: Envelope<'_>) -> Node {
     content.push(
         Node::new("trace").children(vec![Node::new("request_id").bytes(e.trace_id.to_vec())]),
     );
+    if let Some(group) = e.group {
+        let mut enc = Node::new("enc").attr("v", "3").attr("type", "skmsg");
+        if let Some(mt) = group.media_type {
+            enc = enc.attr("mediatype", mt);
+        }
+        content.push(enc.bytes(group.ciphertext));
+    }
     node.children(content)
 }
 
@@ -600,6 +642,57 @@ mod tests {
     }
 
     #[test]
+    fn group_members_and_group_envelope() {
+        let q = group_info_query("7", &Jid::new("555", GROUP_SERVER));
+        assert_eq!(q.attr_str("xmlns"), Some("w:g2"));
+        assert_eq!(q.attr_jid("to"), Some(Jid::new("555", GROUP_SERVER)));
+        assert_eq!(
+            q.child("query").unwrap().attr_str("request"),
+            Some("interactive")
+        );
+
+        let resp =
+            Node::new("iq").children(vec![Node::new("group").attr("id", "555").children(vec![
+            Node::new("participant").attr("jid", fb("100", 0)).attr("type", "admin"),
+            Node::new("participant").attr("jid", fb("200", 0)),
+            Node::new("description"),
+        ])]);
+        let resp = unmarshal(&marshal(&resp)).unwrap();
+        assert_eq!(
+            parse_group_members(&resp).unwrap(),
+            [fb("100", 0), fb("200", 0)]
+        );
+        assert!(parse_group_members(&Node::new("iq")).is_err());
+
+        let to = Jid::new("555", GROUP_SERVER);
+        let node = message(Envelope {
+            id: "3EB0Y",
+            to: &to,
+            stanza_type: "media",
+            edit: None,
+            hide_on_failure: false,
+            participants: vec![encrypted_for(&fb("100", 2), false, vec![1], None, false)],
+            franking_tag: &[7; 32],
+            trace_id: [1; 16],
+            group: Some(GroupPart {
+                ciphertext: vec![9, 9],
+                media_type: Some("image"),
+                phash: "2:abc".into(),
+            }),
+        });
+        let node = unmarshal(&marshal(&node)).unwrap();
+        assert_eq!(node.attr_str("phash"), Some("2:abc"));
+        // The shared ciphertext comes last, after the per-device key handouts.
+        let last = node.get_children().last().unwrap();
+        assert_eq!(last.tag, "enc");
+        assert_eq!(last.attr_str("type"), Some("skmsg"));
+        assert_eq!(last.attr_str("mediatype"), Some("image"));
+        assert_eq!(last.content_bytes(), Some(&[9u8, 9][..]));
+        let handout = node.child_path(&["participants", "to", "enc"]).unwrap();
+        assert_eq!(handout.attr_str("mediatype"), None);
+    }
+
+    #[test]
     fn participant_hash_is_order_independent() {
         let a = participant_hash(&[fb("1", 0), fb("2", 3)]);
         let b = participant_hash(&[fb("2", 3), fb("1", 0)]);
@@ -620,8 +713,10 @@ mod tests {
             participants: vec![encrypted_for(&fb("100", 2), true, vec![1, 2], None, true)],
             franking_tag: &[7; 32],
             trace_id: [1; 16],
+            group: None,
         });
         let node = unmarshal(&marshal(&node)).unwrap();
+        assert_eq!(node.attr_str("phash"), None);
         let enc = node.child_path(&["participants", "to", "enc"]).unwrap();
         assert_eq!(enc.attr_str("type"), Some("pkmsg"));
         assert_eq!(enc.attr_str("v"), Some("3"));
