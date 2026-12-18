@@ -151,6 +151,13 @@ impl App {
             if let Some((_, name)) = &self.store.me {
                 ui.label(RichText::new(name).color(p.text_weak).small());
             }
+            // Which version runs, to see that an update took.
+            let build = match crate::update::current_build() {
+                0 => "local build".to_string(),
+                n => format!("build {n}"),
+            };
+            ui.label(RichText::new(build).color(p.text_weak).small())
+                .on_hover_text(concat!("Messenger native ", env!("CARGO_PKG_VERSION")));
         }
     }
 }

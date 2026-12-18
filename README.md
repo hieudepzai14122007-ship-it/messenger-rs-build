@@ -46,8 +46,9 @@ The app looks for a newer build a few seconds after it starts, then every 6 hour
 When there is one, an *Update to build N* button shows in the status bar (hover it
 for what changed). Click it: the app downloads the new version, checks it against
 the size and SHA-256 GitHub gives, and puts it in place of the old one. Then click
-*Restart to update*. A copy you built yourself counts as build 0, so it is offered
-the latest release too.
+*Restart to update*. The status bar shows which build runs (*build N*, or
+*local build* for a copy you built yourself, which is offered the latest release
+too).
 
 The check only asks GitHub for the latest release; nothing about you is sent. To
 turn it off, start the app with `MESSENGER_NO_UPDATES=1`. The app must be able to
