@@ -26,19 +26,37 @@ client uses.
 Most 1:1 chats on Messenger have been end-to-end encrypted since late 2023. See
 [Encrypted chats](#encrypted-chats) for what works in them and what does not yet.
 
-## Download
+## Install
 
-Every build of `main` is published on the repository's *Releases* page, as
-*Build N*. Download the file for your system (no GitHub account needed):
+Every build of `main` is published on the repository's *Releases* page as
+*Build N*. The installers set the app up the first time; after that it updates
+itself (see [Updates](#updates)).
 
-- `messenger-native-x86_64-pc-windows-msvc.exe`: Windows 10/11
-- `messenger-native-aarch64-apple-darwin`: Apple silicon Macs
-- `messenger-native-x86_64-unknown-linux-gnu`: Linux
+- **Windows 10/11:** download `messenger-native-setup-x86_64.exe` and run it. It
+  installs for your user only (no administrator prompt) into
+  `%LOCALAPPDATA%\Programs\Messenger Native`, adds *Messenger Native* to the Start
+  menu (and, if you tick it, the desktop), and can start the app right away.
+  Uninstall it from *Settings → Apps*.
+- **macOS (Apple silicon):** download `messenger-native-macos.zip`, open it, and
+  drag *Messenger Native* into *Applications*. The first time, right-click it and
+  choose *Open*.
+- **Linux (x86_64):** run
 
-On macOS and Linux, make it runnable once with `chmod +x messenger-native-*`.
+  ```sh
+  curl -fsSL https://github.com/hieudepzai14122007-ship-it/messenger-rs-build/releases/latest/download/install.sh | sh
+  ```
+
+  It puts the app in `~/.local/bin` and adds it to your applications menu.
+  `sh install.sh --uninstall` removes it.
+
 The builds are not signed: Windows SmartScreen may warn the first time (*More info*,
-then *Run anyway*), and on macOS you need to right-click the app and choose *Open*.
-Builds of other branches are in the *Actions* tab (logged in to GitHub).
+then *Run anyway*). Uninstalling keeps your data (saved session, encrypted chats,
+cache); use *Log out* in the app first to delete it.
+
+The release also has the bare programs the updater uses
+(`messenger-native-<platform>`), which run from anywhere without installing (on
+macOS and Linux, make them runnable with `chmod +x`). Builds of other branches are
+in the *Actions* tab (logged in to GitHub).
 
 ### Updates
 

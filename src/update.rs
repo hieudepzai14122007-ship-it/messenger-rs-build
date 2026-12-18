@@ -260,6 +260,8 @@ fn replace(exe: &Path, new: &Path) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(new, std::fs::Permissions::from_mode(0o755))?;
         std::fs::rename(new, exe).context("could not replace the app")?;
+        #[cfg(target_os = "macos")]
+        reseal_bundle(exe);
     }
     #[cfg(windows)]
     {
@@ -278,6 +280,30 @@ fn replace(exe: &Path, new: &Path) -> Result<()> {
         bail!("updating is not supported here");
     }
     Ok(())
+}
+
+/// Inside "Messenger Native.app" (the macOS installer), sign the bundle ad
+/// hoc again: its seal still names the old binary.
+#[cfg(target_os = "macos")]
+fn reseal_bundle(exe: &Path) {
+    let Some(bundle) = exe
+        .ancestors()
+        .find(|p| p.extension().is_some_and(|e| e == "app"))
+    else {
+        return;
+    };
+    match std::process::Command::new("codesign")
+        .args(["--force", "--deep", "--sign", "-"])
+        .arg(bundle)
+        .output()
+    {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => tracing::warn!(
+            error = %String::from_utf8_lossy(&out.stderr),
+            "could not sign the updated app"
+        ),
+        Err(e) => tracing::warn!(error = %e, "could not sign the updated app"),
+    }
 }
 
 /// Set by "Restart to update": start the new binary once the app has closed.

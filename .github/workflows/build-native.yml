@@ -83,12 +83,35 @@ jobs:
       - name: Build
         run: cargo build --release --target ${{ matrix.target }}
 
+      # First-time installers (installer/): a setup wizard on Windows, an
+      # .app bundle on macOS. Linux uses installer/linux/install.sh as is.
+      - name: Build Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup --no-progress -y
+          }
+          & $iscc /Q "/DBuild=${{ github.run_number }}" installer\windows\messenger-native.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build macOS app
+        if: runner.os == 'macOS'
+        run: >-
+          sh installer/macos/make-app.sh
+          target/${{ matrix.target }}/release/messenger-native
+          ${{ github.run_number }}
+          target/macos/messenger-native-macos.zip
+
       - name: Upload binary
         uses: actions/upload-artifact@v4
         with:
           name: messenger-native-${{ matrix.target }}
           path: |
             target/${{ matrix.target }}/release/messenger-native${{ matrix.ext }}
+            target/installer/messenger-native-setup-x86_64.exe
+            target/macos/messenger-native-macos.zip
             LICENSE
             NOTICE
             README.md
@@ -107,6 +130,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
       - name: Download binaries
         uses: actions/download-artifact@v4
         with:
@@ -134,6 +160,13 @@ jobs:
               echo "::warning::No $target binary in this release."
             fi
           done
+          # The first-time installers, beside the binaries the updater uses.
+          for f in \
+            artifacts/messenger-native-x86_64-pc-windows-msvc/target/installer/messenger-native-setup-x86_64.exe \
+            artifacts/messenger-native-aarch64-apple-darwin/target/macos/messenger-native-macos.zip; do
+            if [[ -f "$f" ]]; then cp "$f" out/; else echo "::warning::No $(basename "$f") in this release."; fi
+          done
+          cp installer/linux/install.sh out/install.sh
           printf '%s\n' "$NOTES" > notes.md
           gh release create "$TAG" out/* \
             --repo "$GITHUB_REPOSITORY" \
