@@ -2,3 +2,4 @@ target/
 *.log
 *.log.old
 session.json
+graphify-out/
