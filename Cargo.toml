@@ -58,6 +58,7 @@ ml-kem = "0.3.8"
 
 
 [profile.release]
-lto = true
-codegen-units = 1
+# Thin LTO with parallel code generation: much faster builds (and releases)
+# than full LTO with one codegen unit, for a slightly larger binary.
+lto = "thin"
 strip = true
