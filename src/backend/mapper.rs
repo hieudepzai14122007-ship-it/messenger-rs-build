@@ -17,6 +17,11 @@ fn is_encrypted_type(t: i64) -> bool {
     matches!(t, 7 | 8 | 13 | 15 | 16)
 }
 
+/// Encrypted chats over the WhatsApp protocol (the ones this app reads).
+fn is_whatsapp_type(t: i64) -> bool {
+    matches!(t, 15 | 16)
+}
+
 /// One-to-one thread types (everything else is shown as a group).
 fn is_one_to_one_type(t: i64) -> bool {
     matches!(t, 1 | 7 | 10 | 13 | 15 | 201)
@@ -133,6 +138,13 @@ pub struct Mapper {
     receipts: HashMap<ThreadKey, HashMap<i64, i64>>,
     /// People whose name was already asked for (asked once per session).
     asked_contacts: HashSet<i64>,
+    /// "Hybrid" chats: an encrypted chat that the chat list also names by a
+    /// Facebook thread key. Facebook key -> the chat's own key (the other
+    /// person's id, or the group's), which encrypted messages use.
+    hybrid: HashMap<ThreadKey, ThreadKey>,
+    /// The encrypted thread type (15 or 16, or 0 when not said) of those chats:
+    /// their Facebook rows may give another type.
+    wa_types: HashMap<ThreadKey, i64>,
 }
 
 /// A pixel size from the server (0 when missing or nonsense).
@@ -382,7 +394,72 @@ impl Mapper {
         out
     }
 
-    fn upsert_thread(&mut self, t: ThreadInput<'_>) {
+    /// Learn that the Facebook thread `fb` is the encrypted chat `own`; a row
+    /// already shown under `fb` moves to `own`.
+    fn add_hybrid(
+        &mut self,
+        fb: ThreadKey,
+        own: ThreadKey,
+        wa_type: i64,
+        events: &mut Vec<UiEvent>,
+        changed: &mut HashSet<ThreadKey>,
+    ) {
+        if fb == own || own == 0 || fb == 0 {
+            return;
+        }
+        self.hybrid.insert(fb, own);
+        let known = self.wa_types.entry(own).or_insert(0);
+        if wa_type != 0 {
+            *known = wa_type;
+        }
+        if let Some(mut row) = self.threads.remove(&fb) {
+            events.push(UiEvent::ThreadRemoved(fb));
+            changed.remove(&fb);
+            if !self.threads.contains_key(&own) {
+                row.thread_type = self.wa_type_of(own, row.thread_type);
+                let one_to_one = is_one_to_one_type(row.thread_type);
+                row.summary.key = own;
+                row.summary.encrypted = true;
+                row.summary.is_group = !one_to_one;
+                row.summary.name = self.display_name(own, &row.own_name, one_to_one);
+                if one_to_one && row.summary.picture_url.is_none() {
+                    row.summary.picture_url =
+                        self.contacts.get(&own).and_then(|c| c.picture.clone());
+                }
+                self.threads.insert(own, row);
+            }
+            changed.insert(own);
+        }
+        if let Some(msgs) = self.messages.remove(&fb) {
+            let into = self.messages.entry(own).or_default();
+            for (id, mut m) in msgs {
+                m.thread = own;
+                into.entry(id).or_insert(m);
+            }
+        }
+    }
+
+    /// The thread type to keep for `key` when a row gives `given`: an
+    /// encrypted chat stays encrypted even when its Facebook row says otherwise.
+    fn wa_type_of(&self, key: ThreadKey, given: i64) -> i64 {
+        if is_whatsapp_type(given) {
+            return given;
+        }
+        if let Some(row) = self.threads.get(&key)
+            && is_whatsapp_type(row.thread_type)
+        {
+            return row.thread_type;
+        }
+        match self.wa_types.get(&key) {
+            Some(&t) if t != 0 => t,
+            Some(_) if is_one_to_one_type(given) => 15,
+            Some(_) => 16,
+            None => given,
+        }
+    }
+
+    fn upsert_thread(&mut self, mut t: ThreadInput<'_>) {
+        t.thread_type = self.wa_type_of(t.key, t.thread_type);
         let key = t.key;
         let one_to_one = is_one_to_one_type(t.thread_type);
         let name = self.display_name(key, t.own_name, one_to_one);
@@ -428,6 +505,44 @@ impl Mapper {
         let mut events = Vec::new();
         let mut changed_threads: HashSet<ThreadKey> = HashSet::new();
         let mut touched: HashMap<ThreadKey, HashSet<String>> = HashMap::new();
+
+        // 0. Hybrid chats: rows that name an encrypted chat by its Facebook key
+        // are applied to the chat's own key (mautrix-meta `MapWhatsAppThreadKey`).
+        for h in &t.ls_verify_hybrid_thread_exists {
+            let ty = i64::from(h.thread_type);
+            let ty = if is_whatsapp_type(ty) {
+                ty
+            } else if h.is_group_thread {
+                16
+            } else {
+                0
+            };
+            self.add_hybrid(
+                h.thread_key,
+                h.thread_jid,
+                ty,
+                &mut events,
+                &mut changed_threads,
+            );
+        }
+        for m in &t.ls_update_thread_authority_and_mapping_with_otid_from_jid {
+            self.add_hybrid(
+                m.thread_key,
+                m.thread_jid,
+                0,
+                &mut events,
+                &mut changed_threads,
+            );
+        }
+        let mapped;
+        let t = if self.hybrid.is_empty() {
+            t
+        } else {
+            let mut copy = t.clone();
+            copy.map_threads(|k| self.hybrid.get(&k).copied().unwrap_or(k));
+            mapped = copy;
+            &mapped
+        };
 
         // 1. Contacts first: threads and messages below use their names.
         let mut new_contacts = Vec::new();
@@ -1070,6 +1185,15 @@ impl Mapper {
             guessed_snippet: false,
         });
         let mut changed = false;
+        // The chat list may know this chat as an unencrypted one (from before
+        // the switch to end-to-end encryption): it is encrypted now, so what
+        // is sent to it goes encrypted.
+        if !is_whatsapp_type(row.thread_type) {
+            row.thread_type = if is_group { 16 } else { 15 };
+            row.summary.encrypted = true;
+            row.summary.is_group = is_group;
+            changed = true;
+        }
         if msg.timestamp_ms >= row.summary.last_activity_ms {
             row.summary.last_activity_ms = msg.timestamp_ms;
             row.summary.snippet = snippet_of(&msg);
@@ -1452,6 +1576,78 @@ mod tests {
             (msgs[0].id.as_str(), msgs[0].sender_name.as_str()),
             ("a", "Ngoc Minh")
         );
+    }
+
+    #[test]
+    fn hybrid_chats_are_shown_under_their_own_key() {
+        const FB: i64 = 777_000;
+        let mut m = Mapper::new(ME);
+        // The chat list names Bob's encrypted chat by a Facebook thread key,
+        // with a plain one-to-one type; the mapping says it is Bob's.
+        let mut t = thread(FB, ThreadType::ONE_TO_ONE, "", 50, 10);
+        t.ls_verify_contact_row_exists.push(contact(BOB, "Bob"));
+        t.ls_verify_hybrid_thread_exists
+            .push(LsVerifyHybridThreadExists {
+                thread_key: FB,
+                thread_jid: BOB,
+                thread_type: ThreadType::ENCRYPTED_OVER_WA_ONE_TO_ONE,
+                ..Default::default()
+            });
+        t.ls_insert_message.push(message(FB, "m1", BOB, "hi", 50));
+        let evs = m.apply(&t);
+        let list = threads_of(&evs);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].key, BOB);
+        assert_eq!(list[0].name, "Bob");
+        assert!(list[0].encrypted && !list[0].is_group);
+        assert!(m.thread(FB).is_none());
+        assert_eq!(messages_of(&evs)[0].thread, BOB);
+        // Later rows under the Facebook key keep going to Bob's chat, still encrypted.
+        let evs = m.apply(&thread(FB, ThreadType::ONE_TO_ONE, "", 60, 10));
+        assert_eq!(threads_of(&evs)[0].key, BOB);
+        assert!(m.thread(BOB).unwrap().encrypted);
+        assert_eq!(m.thread_kind(BOB), Some((15, false)));
+
+        // A mapping that arrives after the row moves it.
+        const FB2: i64 = 888_000;
+        const CAROL: i64 = 300;
+        m.apply(&thread(FB2, ThreadType::ONE_TO_ONE, "", 70, 10));
+        assert!(m.thread(FB2).is_some());
+        let mut t = LsTable::default();
+        t.ls_update_thread_authority_and_mapping_with_otid_from_jid
+            .push(LsUpdateThreadAuthorityAndMappingWithOtidFromJid {
+                thread_jid: CAROL,
+                thread_key: FB2,
+                ..Default::default()
+            });
+        let evs = m.apply(&t);
+        assert!(evs.iter().any(|e| matches!(e, UiEvent::ThreadRemoved(FB2))));
+        assert_eq!(threads_of(&evs)[0].key, CAROL);
+        assert_eq!(m.thread_kind(CAROL), Some((15, false)));
+        assert!(m.thread(FB2).is_none());
+    }
+
+    #[test]
+    fn a_chat_becomes_encrypted_when_encrypted_messages_arrive() {
+        let mut m = Mapper::new(ME);
+        m.apply(&thread(BOB, ThreadType::ONE_TO_ONE, "", 10, 10));
+        assert!(!m.thread(BOB).unwrap().encrypted);
+        let evs = m.put_encrypted(
+            ChatMessage {
+                id: "e1".into(),
+                thread: BOB,
+                sender_id: BOB,
+                text: "secret".into(),
+                timestamp_ms: 5,
+                ..Default::default()
+            },
+            false,
+        );
+        assert!(threads_of(&evs)[0].encrypted);
+        assert_eq!(m.thread_kind(BOB), Some((15, false)));
+        // The chat list's row does not make it unencrypted again.
+        m.apply(&thread(BOB, ThreadType::ONE_TO_ONE, "", 20, 10));
+        assert!(m.thread(BOB).unwrap().encrypted);
     }
 
     #[test]

@@ -181,6 +181,15 @@ macro_rules! ls_table {
                     self.$field.retain(|row| keep(row.$tk));
                 )?)*
             }
+
+            /// Replace the `thread_key` of every row that has one by `map(thread_key)`.
+            pub fn map_threads(&mut self, mut map: impl FnMut(i64) -> i64) {
+                $($(
+                    for row in &mut self.$field {
+                        row.$tk = map(row.$tk);
+                    }
+                )?)*
+            }
         }
     };
 }
