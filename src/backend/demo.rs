@@ -202,6 +202,11 @@ impl Demo {
     fn handle(&mut self, cmd: UiCommand) {
         tracing::debug!(?cmd, "demo backend command");
         match cmd {
+            UiCommand::LoginWithFacebook => {
+                self.handle(UiCommand::Login {
+                    cookies: "c_user=1; xs=demo".into(),
+                });
+            }
             UiCommand::Login { cookies } => {
                 if self.logged_in {
                     return;

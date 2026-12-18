@@ -57,6 +57,12 @@ ring = "0.17"
 ml-kem = "0.3.8"
 
 
+# The Facebook login window (`--login-window`): the system web view, used only
+# while logging in. Not on Linux yet (it would need WebKitGTK installed).
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+wry = { version = "0.58", default-features = false }
+winit = "0.30"
+
 [profile.release]
 # Thin LTO with parallel code generation: much faster builds (and releases)
 # than full LTO with one codegen unit, for a slightly larger binary.

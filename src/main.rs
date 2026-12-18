@@ -2,6 +2,7 @@
 //!
 //! `messenger-native`          real backend
 //! `messenger-native --demo`   fake data, no network (for trying out the UI)
+//! `messenger-native --login-window`   the Facebook login window (started by the app)
 
 // Release builds on Windows are GUI apps: no console window behind the main window.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
@@ -9,6 +10,7 @@
 mod audio;
 mod backend;
 mod e2ee;
+mod login_window;
 mod model;
 mod proto;
 mod ui;
@@ -32,6 +34,11 @@ enum Mode {
 }
 
 fn main() -> eframe::Result {
+    // The login window is its own process, started by the app: no logging
+    // (the log file belongs to the app) and no egui.
+    if std::env::args().nth(1).as_deref() == Some(login_window::ARG) {
+        std::process::exit(login_window::run());
+    }
     let mut mode = Mode::Real;
     for arg in std::env::args().skip(1) {
         match arg.as_str() {

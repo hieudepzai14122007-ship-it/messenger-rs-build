@@ -141,6 +141,9 @@ enum Internal {
     },
     /// The update was put in place (or not).
     UpdateInstalled(Result<u64, String>),
+    /// The login window closed: the session cookies, or `None` if the user
+    /// closed it first.
+    LoginWindowClosed(Result<Option<String>, String>),
     Ready {
         client: Client,
         http: HttpClient,
@@ -573,6 +576,13 @@ impl Backend {
                     "Could not read the cookies: {e}"
                 )))),
             },
+            UiCommand::LoginWithFacebook => {
+                let tx = self.internal_tx.clone();
+                tokio::task::spawn_blocking(move || {
+                    let result = crate::login_window::ask().map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(Internal::LoginWindowClosed(result));
+                });
+            }
             UiCommand::Logout => {
                 if let Some(s) = self.session.take() {
                     s.supervisor.abort();
@@ -1100,6 +1110,21 @@ impl Backend {
                     if asked {
                         self.emit(UiEvent::Update(UpdateState::CheckFailed(e)));
                     }
+                }
+            },
+            Internal::LoginWindowClosed(result) => match result {
+                Ok(Some(cookies)) => {
+                    tracing::info!("logged in through the login window");
+                    self.on_command(UiCommand::Login { cookies });
+                }
+                // Closed before logging in: back to the login screen.
+                Ok(None) if self.session.is_none() => {
+                    self.emit(UiEvent::State(ConnState::LoggedOut));
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!(error = %e, "login window failed");
+                    self.emit(UiEvent::State(ConnState::Failed(e)));
                 }
             },
             Internal::UpdateInstalled(result) => {

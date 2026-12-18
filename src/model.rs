@@ -249,6 +249,8 @@ pub enum UiCommand {
     Login {
         cookies: String,
     },
+    /// Open facebook.com's login page in a window and log in with its cookies.
+    LoginWithFacebook,
     Logout,
     /// The user opened a chat: make sure its recent messages are loaded.
     OpenThread {

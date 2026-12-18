@@ -155,7 +155,7 @@ impl App {
                 match &state {
                     ConnState::LoggedOut | ConnState::Failed(_) => {
                         self.reset_session();
-                        self.login.busy = false;
+                        self.login.stop_waiting();
                     }
                     ConnState::Connected => {
                         self.login.clear_secrets();
