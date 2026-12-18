@@ -3,7 +3,8 @@
 A native desktop Messenger client written in Rust. No browser and no webview:
 the UI is drawn with [egui](https://github.com/emilk/egui) and the app talks to
 Facebook's Messenger servers directly over the same realtime gateway the web
-client uses.
+client uses. (The one exception is the optional login window, which shows
+facebook.com's own login page only while you log in.)
 
 ![Chat view (demo data)](docs/screenshots/chat.png)
 
@@ -74,8 +75,24 @@ write to its own folder to update itself (otherwise download the new build by ha
 
 ## Logging in
 
-The app does not ask for your password. You give it the cookies of a browser
-session that is already logged in to facebook.com:
+The app never asks for your password. There are two ways in:
+
+### Log in with Facebook (Windows and macOS)
+
+Click *Log in with Facebook*. A window opens with facebook.com's own login page
+(in the system web view: Edge WebView2 on Windows, WebKit on macOS). Log in there;
+Facebook asks for a two-factor code, an approval or a captcha there if it wants
+one. Once you are in, the window closes by itself and the app keeps only the
+session cookies, as if you had pasted them. Your password goes only to Facebook,
+and the window keeps nothing on disk (it is a private browsing session). The web
+view is used for nothing else.
+
+Not on Linux yet: use cookies there.
+
+### Cookies from your browser
+
+You give the app the cookies of a browser session that is already logged in to
+facebook.com:
 
 1. On a computer, log in to <https://www.facebook.com> in Chrome, Edge or Firefox.
 2. Open the developer tools (F12), then *Application* (Chrome/Edge) or *Storage*

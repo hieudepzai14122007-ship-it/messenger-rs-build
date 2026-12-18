@@ -3,7 +3,7 @@ name = "messenger-native"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
-description = "Native Messenger client written in Rust (egui UI, no webview)"
+description = "Native Messenger client written in Rust (egui UI, a web view only for logging in)"
 license = "AGPL-3.0-or-later"
 # Also where the app looks for updates (its GitHub releases).
 repository = "https://github.com/hieudepzai14122007-ship-it/messenger-rs-build"

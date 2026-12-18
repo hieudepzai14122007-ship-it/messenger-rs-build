@@ -1,6 +1,8 @@
 # messenger-native: notes for AI coding agents
 
 A native Messenger client in Rust: an egui UI and a tokio backend, with no webview.
+The one exception is the optional login window (`src/login_window.rs`): facebook.com's
+login page in the system web view (wry), in a child process, only while logging in.
 The Messenger protocol is ported from mautrix-meta's `pkg/messagix` (Go). The
 end-to-end encryption (E2EE) code is ported from whatsmeow and libsignal. Port
 the original faithfully: field names, JSON shapes, tags and magic numbers matter,
@@ -47,6 +49,7 @@ Rebuild the map after changing code; an old map can point to code that moved.
   - `history/`: PIN restore of encrypted history.
 - `src/audio/`: voice messages (Opus encoding and decoding, mic recording, playback).
 - `src/update.rs`: the in-app updater, which uses GitHub releases.
+- `src/login_window.rs`: "Log in with Facebook" (`--login-window` child process; Windows and macOS).
 - `installer/`: setup for Windows (Inno Setup), macOS (.app) and Linux (`install.sh`).
 - `docs/`: `DGW.md`, `HTTP.md` and `INTERFACES.md`, the module contracts from the first port.
 

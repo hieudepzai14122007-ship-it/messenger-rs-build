@@ -1,4 +1,4 @@
-//! messenger-native: a native Messenger client (egui, no webview).
+//! messenger-native: a native Messenger client (egui; a web view only in the login window).
 //!
 //! `messenger-native`          real backend
 //! `messenger-native --demo`   fake data, no network (for trying out the UI)
