@@ -134,7 +134,11 @@ impl Voice {
 enum Internal {
     State(ConnState),
     /// What GitHub's latest release is (`None`: nothing newer).
-    UpdateChecked(Result<Option<update::Release>, String>),
+    /// `asked`: the user clicked "Check for updates", so say what came of it.
+    UpdateChecked {
+        found: Result<Option<update::Release>, String>,
+        asked: bool,
+    },
     /// The update was put in place (or not).
     UpdateInstalled(Result<u64, String>),
     Ready {
@@ -347,6 +351,21 @@ impl Backend {
         self.cache_write = Some(write);
     }
 
+    /// Look for a newer build now, because the user asked.
+    fn check_for_updates(&mut self) {
+        let tx = self.internal_tx.clone();
+        tokio::spawn(async move {
+            let found = match update::http_client() {
+                Ok(http) => update::check(&http).await,
+                Err(e) => Err(e),
+            };
+            let _ = tx.send(Internal::UpdateChecked {
+                found: found.map_err(|e| format!("{e:#}")),
+                asked: true,
+            });
+        });
+    }
+
     /// Download the offered build and put it in place of this one.
     fn install_update(&mut self) {
         let Some(release) = self.update.clone() else {
@@ -419,7 +438,13 @@ impl Backend {
                 };
                 loop {
                     let found = update::check(&http).await.map_err(|e| format!("{e:#}"));
-                    if tx.send(Internal::UpdateChecked(found)).is_err() {
+                    if tx
+                        .send(Internal::UpdateChecked {
+                            found,
+                            asked: false,
+                        })
+                        .is_err()
+                    {
                         return;
                     }
                     tokio::time::sleep(UPDATE_CHECK_EVERY).await;
@@ -814,6 +839,7 @@ impl Backend {
                 });
             }
             UiCommand::RestoreHistory { pin } => self.restore_history(pin),
+            UiCommand::CheckForUpdates => self.check_for_updates(),
             UiCommand::InstallUpdate => self.install_update(),
             UiCommand::SendText {
                 thread,
@@ -1029,15 +1055,31 @@ impl Backend {
 
     fn on_internal(&mut self, ev: Internal) {
         match ev {
-            Internal::UpdateChecked(found) => match found {
+            Internal::UpdateChecked { found, asked } => match found {
                 Ok(Some(release)) => {
-                    if self.updating
-                        || release.build <= self.installed
-                        || self
-                            .update
-                            .as_ref()
-                            .is_some_and(|r| r.build == release.build)
+                    if self.updating {
+                        return;
+                    }
+                    if release.build <= self.installed {
+                        // Already downloaded: it runs from the next start.
+                        if asked {
+                            self.emit(UiEvent::Update(UpdateState::Ready {
+                                build: self.installed,
+                            }));
+                        }
+                        return;
+                    }
+                    if self
+                        .update
+                        .as_ref()
+                        .is_some_and(|r| r.build == release.build)
                     {
+                        if asked {
+                            self.emit(UiEvent::Update(UpdateState::Available {
+                                build: release.build,
+                                notes: release.notes.clone(),
+                            }));
+                        }
                         return;
                     }
                     tracing::info!(build = release.build, "an update is available");
@@ -1047,9 +1089,18 @@ impl Backend {
                     }));
                     self.update = Some(release);
                 }
-                Ok(None) => {}
-                // Quietly: the next check may work.
-                Err(e) => tracing::info!(error = %e, "could not look for updates"),
+                Ok(None) => {
+                    if asked {
+                        self.emit(UiEvent::Update(UpdateState::UpToDate));
+                    }
+                }
+                Err(e) => {
+                    tracing::info!(error = %e, "could not look for updates");
+                    // Quietly when the app looked on its own: the next check may work.
+                    if asked {
+                        self.emit(UiEvent::Update(UpdateState::CheckFailed(e)));
+                    }
+                }
             },
             Internal::UpdateInstalled(result) => {
                 self.updating = false;

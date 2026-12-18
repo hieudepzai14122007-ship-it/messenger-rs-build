@@ -60,8 +60,8 @@ in the *Actions* tab (logged in to GitHub).
 
 ### Updates
 
-The app looks for a newer build a few seconds after it starts, then every 6 hours.
-When there is one, an *Update to build N* button shows in the status bar (hover it
+The app looks for a newer build a few seconds after it starts, then every 6 hours;
+*Check for updates* in the status bar looks right away. When there is one, an *Update to build N* button shows in the status bar (hover it
 for what changed). Click it: the app downloads the new version, checks it against
 the size and SHA-256 GitHub gives, and puts it in place of the old one. Then click
 *Restart to update*. The status bar shows which build runs (*build N*, or
