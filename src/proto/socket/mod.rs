@@ -436,8 +436,14 @@ mod null_frame_test {
     use super::*;
     #[test]
     fn null_fields_parse_as_defaults() {
-        let r = PublishResponse::parse_frame(br#"{"request_id":null,"payload":"{}","sp":null,"target":null}"#).unwrap();
-        assert_eq!((r.request_id, r.payload.as_str(), r.sp.len(), r.target), (0, "{}", 0, 0));
+        let r = PublishResponse::parse_frame(
+            br#"{"request_id":null,"payload":"{}","sp":null,"target":null}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (r.request_id, r.payload.as_str(), r.sp.len(), r.target),
+            (0, "{}", 0, 0)
+        );
         let r = PublishResponse::parse_frame(br#"{"request_id":7,"payload":null}"#).unwrap();
         assert_eq!((r.request_id, r.payload.as_str()), (7, ""));
     }

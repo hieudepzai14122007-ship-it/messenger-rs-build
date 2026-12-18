@@ -12,6 +12,7 @@ mod e2ee;
 mod model;
 mod proto;
 mod ui;
+mod update;
 
 use std::path::PathBuf;
 
@@ -51,7 +52,13 @@ fn main() -> eframe::Result {
     }
 
     init_logging();
-    tracing::info!(version = env!("CARGO_PKG_VERSION"), ?mode, "starting");
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        build = update::current_build(),
+        ?mode,
+        "starting"
+    );
+    update::init();
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -62,7 +69,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
 
-    eframe::run_native(
+    let result = eframe::run_native(
         "Messenger (native)",
         options,
         Box::new(move |cc| {
@@ -74,7 +81,11 @@ fn main() -> eframe::Result {
             };
             Ok(Box::new(ui::App::new(cc, tx, rx)))
         }),
-    )
+    );
+    // Let the backend save the cache and kept messages before the process ends.
+    backend::wait_for_shutdown(std::time::Duration::from_secs(5));
+    update::restart_if_asked();
+    result
 }
 
 /// `<data dir>/messenger-native/messenger-native.log`

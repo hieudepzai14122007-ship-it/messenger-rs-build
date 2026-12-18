@@ -176,7 +176,11 @@ pub struct Dependency {
 /// Go `DependencyValue` (lightspeed.go:143).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DependencyValue {
-    #[serde(rename = "__dr", default, deserialize_with = "crate::proto::null_default")]
+    #[serde(
+        rename = "__dr",
+        default,
+        deserialize_with = "crate::proto::null_default"
+    )]
     pub reference_name: String,
 }
 

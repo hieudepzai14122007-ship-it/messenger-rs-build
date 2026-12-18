@@ -22,6 +22,7 @@ use egui::{Align2, FontId, RichText};
 
 use crate::model::{
     AttachmentSummary, ConnState, EncryptionState, HistoryState, ThreadKey, UiCommand, UiEvent,
+    UpdateState,
 };
 use conversation::ThreadView;
 use login::LoginForm;
@@ -56,6 +57,8 @@ pub struct App {
     history: HistoryState,
     /// The PIN being typed (cleared once sent).
     pin: String,
+    /// A newer version of the app, and where installing it stands.
+    update: UpdateState,
 }
 
 impl App {
@@ -86,6 +89,7 @@ impl App {
             encryption: EncryptionState::Off,
             history: HistoryState::Unavailable,
             pin: String::new(),
+            update: UpdateState::None,
         }
     }
 
@@ -168,6 +172,7 @@ impl App {
                 self.state = Some(state);
             }
             UiEvent::Me { user_id, name } => self.store.me = Some((user_id, name)),
+            UiEvent::Update(update) => self.update = update,
             UiEvent::ThreadsUpserted(threads) => self.store.upsert_threads(threads),
             UiEvent::ThreadRemoved(key) => {
                 self.store.remove_thread(key);
@@ -271,6 +276,12 @@ fn centered_spinner(ui: &mut egui::Ui, message: &str, color: egui::Color32) {
 }
 
 impl eframe::App for App {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Close the command channel: the backend then saves and stops, which
+        // `main` waits for.
+        self.tx = std::sync::mpsc::channel().0;
+    }
+
     fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events();
     }

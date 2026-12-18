@@ -17,7 +17,7 @@ use tokio::task::JoinHandle;
 
 use crate::model::{
     AttachmentKind, AttachmentSummary, ChatMessage, ConnState, EncryptionState, ThreadKey,
-    UiCommand, UiEvent,
+    UiCommand, UiEvent, UpdateState,
 };
 use crate::proto::client::{
     Client, ClientConfig, ClientEvent, apply_page_sync, parent_thread_keys,
@@ -27,12 +27,32 @@ use crate::proto::http::mercury::Waveform;
 use crate::proto::http::{Cookies, HttpClient, load_messages_page};
 use crate::proto::sync::{CHANNEL_CONTACT, CHANNEL_MAILBOX, SyncParams, SyncState};
 use crate::proto::table::LsTable;
+use crate::update;
 use mapper::Mapper;
 
 /// Contact rows asked for in one request.
 const CONTACTS_PER_REQUEST: usize = 10;
 /// How often the cache is written while things change.
 const CACHE_SAVE_EVERY: Duration = Duration::from_secs(30);
+/// First look for an update this long after start, then this often.
+const UPDATE_FIRST_CHECK: Duration = Duration::from_secs(5);
+const UPDATE_CHECK_EVERY: Duration = Duration::from_secs(6 * 3600);
+
+/// Disconnected when the backend thread ends (see [`wait_for_shutdown`]).
+static SHUTDOWN: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>> =
+    std::sync::Mutex::new(None);
+
+/// Wait (at most `limit`) for the backend to finish once the UI has closed:
+/// it saves the cache and the kept encrypted messages on its way out.
+pub fn wait_for_shutdown(limit: Duration) {
+    let done = SHUTDOWN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some(done) = done {
+        let _ = done.recv_timeout(limit);
+    }
+}
 
 /// Start the real backend. Returns the UI's ends of the two channels.
 pub fn spawn(
@@ -43,9 +63,14 @@ pub fn spawn(
 ) {
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<UiCommand>();
     let (ev_tx, ev_rx) = std::sync::mpsc::channel::<UiEvent>();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    *SHUTDOWN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(done_rx);
     std::thread::Builder::new()
         .name("backend".into())
         .spawn(move || {
+            let _done = done_tx;
             let rt = match tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
@@ -108,6 +133,10 @@ impl Voice {
 
 enum Internal {
     State(ConnState),
+    /// What GitHub's latest release is (`None`: nothing newer).
+    UpdateChecked(Result<Option<update::Release>, String>),
+    /// The update was put in place (or not).
+    UpdateInstalled(Result<u64, String>),
     Ready {
         client: Client,
         http: HttpClient,
@@ -181,6 +210,12 @@ struct Backend {
     cache_dirty: std::cell::Cell<bool>,
     /// The cache write under way, if any.
     cache_write: Option<JoinHandle<()>>,
+    /// The newer build GitHub offers, until it is installed.
+    update: Option<update::Release>,
+    /// An update is being downloaded.
+    updating: bool,
+    /// The build already put in place (it runs from the next start).
+    installed: u64,
 }
 
 struct Session {
@@ -213,6 +248,9 @@ impl Backend {
             my_name: String::new(),
             cache_dirty: std::cell::Cell::new(false),
             cache_write: None,
+            update: None,
+            updating: false,
+            installed: 0,
         }
     }
 
@@ -309,6 +347,42 @@ impl Backend {
         self.cache_write = Some(write);
     }
 
+    /// Download the offered build and put it in place of this one.
+    fn install_update(&mut self) {
+        let Some(release) = self.update.clone() else {
+            return;
+        };
+        if self.updating {
+            return;
+        }
+        self.updating = true;
+        let tx = self.internal_tx.clone();
+        let ui = self.ui.clone();
+        let ctx = self.ctx.clone();
+        tokio::spawn(async move {
+            let mut shown = None;
+            let result = match update::http_client() {
+                Ok(http) => {
+                    update::install(&http, &release, |done, total| {
+                        // Each whole percent, not each chunk.
+                        let percent = done * 100 / total.max(1);
+                        if shown != Some(percent) {
+                            shown = Some(percent);
+                            let _ =
+                                ui.send(UiEvent::Update(UpdateState::Downloading { done, total }));
+                            ctx.request_repaint();
+                        }
+                    })
+                    .await
+                }
+                Err(e) => Err(e),
+            };
+            let _ = tx.send(Internal::UpdateInstalled(
+                result.map(|()| release.build).map_err(|e| format!("{e:#}")),
+            ));
+        });
+    }
+
     /// Logged out: the cache goes too.
     fn forget_cache(&mut self) {
         if let Some(write) = self.cache_write.take() {
@@ -336,6 +410,22 @@ impl Backend {
             }
         }
 
+        if update::enabled() {
+            let tx = self.internal_tx.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(UPDATE_FIRST_CHECK).await;
+                let Ok(http) = update::http_client() else {
+                    return;
+                };
+                loop {
+                    let found = update::check(&http).await.map_err(|e| format!("{e:#}"));
+                    if tx.send(Internal::UpdateChecked(found)).is_err() {
+                        return;
+                    }
+                    tokio::time::sleep(UPDATE_CHECK_EVERY).await;
+                }
+            });
+        }
         let mut cache_timer = tokio::time::interval(CACHE_SAVE_EVERY);
         cache_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -724,6 +814,7 @@ impl Backend {
                 });
             }
             UiCommand::RestoreHistory { pin } => self.restore_history(pin),
+            UiCommand::InstallUpdate => self.install_update(),
             UiCommand::SendText {
                 thread,
                 text,
@@ -938,6 +1029,43 @@ impl Backend {
 
     fn on_internal(&mut self, ev: Internal) {
         match ev {
+            Internal::UpdateChecked(found) => match found {
+                Ok(Some(release)) => {
+                    if self.updating
+                        || release.build <= self.installed
+                        || self
+                            .update
+                            .as_ref()
+                            .is_some_and(|r| r.build == release.build)
+                    {
+                        return;
+                    }
+                    tracing::info!(build = release.build, "an update is available");
+                    self.emit(UiEvent::Update(UpdateState::Available {
+                        build: release.build,
+                        notes: release.notes.clone(),
+                    }));
+                    self.update = Some(release);
+                }
+                Ok(None) => {}
+                // Quietly: the next check may work.
+                Err(e) => tracing::info!(error = %e, "could not look for updates"),
+            },
+            Internal::UpdateInstalled(result) => {
+                self.updating = false;
+                match result {
+                    Ok(build) => {
+                        tracing::info!(build, "update installed");
+                        self.update = None;
+                        self.installed = build;
+                        self.emit(UiEvent::Update(UpdateState::Ready { build }));
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "update failed");
+                        self.emit(UiEvent::Update(UpdateState::Failed(e)));
+                    }
+                }
+            }
             Internal::State(state) => {
                 if let Some(s) = &mut self.session {
                     s.connected = state == ConnState::Connected;

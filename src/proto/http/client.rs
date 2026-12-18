@@ -462,7 +462,10 @@ impl HttpClient {
                 }
                 // Go shouldCopyHeaderOnRedirect, except that the Cookie header also follows
                 // www.<x> <-> web.<x> <-> m.<x> (Facebook sends www to web by region).
-                let (d, i) = (next.host_str().unwrap_or(""), initial.host_str().unwrap_or(""));
+                let (d, i) = (
+                    next.host_str().unwrap_or(""),
+                    initial.host_str().unwrap_or(""),
+                );
                 if !is_domain_or_subdomain(d, i) {
                     for h in [header::AUTHORIZATION, header::WWW_AUTHENTICATE] {
                         headers.remove(h);
@@ -793,7 +796,10 @@ mod tests {
         assert!(same_site_sibling("web.facebook.com", "www.facebook.com"));
         assert!(same_site_sibling("m.facebook.com", "web.facebook.com"));
         assert!(!same_site_sibling("evil-facebook.com", "www.facebook.com"));
-        assert!(!same_site_sibling("facebook.com.evil.com", "www.facebook.com"));
+        assert!(!same_site_sibling(
+            "facebook.com.evil.com",
+            "www.facebook.com"
+        ));
         assert!(!same_site_sibling("l.facebook.com", "www.facebook.com"));
         assert!(!same_site_sibling("", ""));
         assert!(!is_domain_or_subdomain("evilfacebook.com", "facebook.com"));

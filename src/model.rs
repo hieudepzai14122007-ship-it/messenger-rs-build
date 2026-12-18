@@ -323,6 +323,8 @@ pub enum UiCommand {
     /// Reconnect now after a failure.
     Retry,
     /// Unlock the encrypted chat backup with the Messenger PIN (6 digits).
+    /// Download the offered update and put it in place.
+    InstallUpdate,
     RestoreHistory {
         pin: String,
     },
@@ -391,8 +393,31 @@ pub enum UiEvent {
     Encryption(EncryptionState),
     /// Where restoring older encrypted messages stands.
     History(HistoryState),
+    /// Where updating the app stands.
+    Update(UpdateState),
     /// Short message for the status bar.
     Notice(String),
+}
+
+/// A newer version of the app, from its GitHub releases.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum UpdateState {
+    /// Up to date, or not checked yet.
+    #[default]
+    None,
+    Available {
+        build: u64,
+        notes: String,
+    },
+    Downloading {
+        done: u64,
+        total: u64,
+    },
+    /// Installed: runs from the next start.
+    Ready {
+        build: u64,
+    },
+    Failed(String),
 }
 
 /// Random offline threading id, the same shape Messenger's web client uses:

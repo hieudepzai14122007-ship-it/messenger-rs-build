@@ -13,6 +13,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # The build number the app compares with the latest release to offer updates.
+  MESSENGER_BUILD: ${{ github.run_number }}
 
 jobs:
   build:
@@ -70,3 +72,51 @@ jobs:
             NOTICE
             README.md
           if-no-files-found: error
+
+  # Every build of main becomes a release: the app's updater downloads its
+  # binary for the platform it runs on (see src/update.rs).
+  release:
+    name: release
+    needs: build
+    # Even when one platform's build failed or never started: that platform
+    # just has no binary in this release. Linux runs the tests, so its binary
+    # is required.
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: native-build-${{ github.run_number }}
+          BUILD: ${{ github.run_number }}
+          NOTES: ${{ github.event.head_commit.message }}
+        run: |
+          set -euo pipefail
+          mkdir out
+          for target in x86_64-pc-windows-msvc aarch64-apple-darwin x86_64-unknown-linux-gnu; do
+            ext=""
+            if [[ "$target" == *windows* ]]; then ext=".exe"; fi
+            bin="artifacts/messenger-native-$target/target/$target/release/messenger-native$ext"
+            if [[ -f "$bin" ]]; then
+              cp "$bin" "out/messenger-native-$target$ext"
+            elif [[ "$target" == *linux* ]]; then
+              echo "No tested Linux binary: not publishing." >&2
+              exit 1
+            else
+              echo "::warning::No $target binary in this release."
+            fi
+          done
+          printf '%s\n' "$NOTES" > notes.md
+          gh release create "$TAG" out/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "Build $BUILD" \
+            --notes-file notes.md \
+            --latest
