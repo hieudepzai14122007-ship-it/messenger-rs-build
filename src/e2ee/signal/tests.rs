@@ -981,3 +981,44 @@ fn group_messages_too_far_ahead_and_records() {
     let record = bob.store.load_sender_key(&name3).unwrap();
     assert_eq!(record.states.len(), group::MAX_STATES);
 }
+
+/// What answering a retry receipt does: the device that could not decrypt
+/// sends fresh keys, the sender starts the session over with them (trusting
+/// a reinstalled device's new identity) and the message gets through.
+#[test]
+fn a_device_that_lost_its_session_reads_the_message_sent_again() {
+    let mut alice = Device::new("alice");
+    let mut bob = Device::new("bob");
+    alice.handshake(&mut bob, true);
+
+    // Bob's app lost its session (same identity): Alice's next message is
+    // unreadable to him.
+    let mut fresh_bob = Device::new("bob");
+    fresh_bob.identity = bob.identity.clone();
+    fresh_bob.store = InMemoryStore::new(bob.identity.clone(), fresh_bob.registration_id);
+    fresh_bob.signed_pre_key = SignedPreKeyRecord::generate(&bob.identity, 2);
+    fresh_bob
+        .store
+        .add_signed_pre_key(fresh_bob.signed_pre_key.clone());
+    let lost = alice.send(&fresh_bob, b"hello?");
+    assert!(fresh_bob.receive(&alice, &lost).is_err());
+
+    // His retry receipt carries a bundle: Alice starts over and sends again.
+    let keys = fresh_bob.bundle(true);
+    process_prekey_bundle(&mut alice.store, &fresh_bob.address, &keys).unwrap();
+    let again = alice.send(&fresh_bob, b"hello?");
+    assert!(matches!(again, Ciphertext::PreKey(_)));
+    assert_eq!(fresh_bob.receive(&alice, &again).unwrap(), b"hello?");
+
+    // Bob reinstalls (new identity): Alice trusts the new key and resends.
+    let mut new_bob = Device::new("bob");
+    let keys = new_bob.bundle(true);
+    assert!(matches!(
+        process_prekey_bundle(&mut alice.store, &new_bob.address, &keys),
+        Err(Error::UntrustedIdentity(_))
+    ));
+    alice.store.forget_identity(&new_bob.address);
+    process_prekey_bundle(&mut alice.store, &new_bob.address, &keys).unwrap();
+    let again = alice.send(&new_bob, b"hello again");
+    assert_eq!(new_bob.receive(&alice, &again).unwrap(), b"hello again");
+}
