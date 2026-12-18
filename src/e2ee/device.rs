@@ -68,6 +68,13 @@ impl DeviceStore {
     pub fn has_session(&self, address: &ProtocolAddress) -> bool {
         self.sessions.contains_key(&address.to_string())
     }
+
+    /// Forget a device's identity key, to accept the new one it presents
+    /// (reinstalled app) instead of refusing its keys (whatsmeow
+    /// `clearUntrustedIdentity`).
+    pub fn forget_identity(&mut self, address: &ProtocolAddress) {
+        self.identities.remove(&address.to_string());
+    }
 }
 
 impl SignalStore for DeviceStore {

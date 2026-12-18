@@ -223,27 +223,33 @@ pub fn parse_prekey_bundles(resp: &Node) -> Result<Vec<Result<Bundle, StanzaErro
             let jid = user
                 .attr_jid("jid")
                 .ok_or_else(|| StanzaError("prekey response without a jid".into()))?;
-            if let Some(e) = user.child("error") {
-                return err(format!("no prekeys for {jid}: {e}"));
-            }
-            let registration: [u8; 4] = fixed(user.child("registration"), "registration id")?;
-            let keys = user.child("keys").unwrap_or(user);
-            let identity = fixed(keys.child("identity"), "identity key")?;
-            let pre_key = keys.child("key").map(parse_key).transpose()?;
-            let skey = keys
-                .child("skey")
-                .ok_or_else(|| StanzaError("prekey response without a signed prekey".into()))?;
-            let (skey_id, skey_value) = parse_key(skey)?;
-            let signature = fixed(skey.child("signature"), "signed prekey signature")?;
-            Ok(Bundle {
-                jid,
-                registration_id: u32::from_be_bytes(registration),
-                identity,
-                pre_key,
-                signed_pre_key: (skey_id, skey_value, signature),
-            })
+            parse_bundle(user, jid)
         })
         .collect())
+}
+
+/// The prekey bundle of device `jid` in `node`: a user of a prekey answer,
+/// or a retry receipt (whatsmeow `nodeToPreKeyBundle`).
+pub fn parse_bundle(node: &Node, jid: Jid) -> Result<Bundle, StanzaError> {
+    if let Some(e) = node.child("error") {
+        return err(format!("no prekeys for {jid}: {e}"));
+    }
+    let registration: [u8; 4] = fixed(node.child("registration"), "registration id")?;
+    let keys = node.child("keys").unwrap_or(node);
+    let identity = fixed(keys.child("identity"), "identity key")?;
+    let pre_key = keys.child("key").map(parse_key).transpose()?;
+    let skey = keys
+        .child("skey")
+        .ok_or_else(|| StanzaError("prekey bundle without a signed prekey".into()))?;
+    let (skey_id, skey_value) = parse_key(skey)?;
+    let signature = fixed(skey.child("signature"), "signed prekey signature")?;
+    Ok(Bundle {
+        jid,
+        registration_id: u32::from_be_bytes(registration),
+        identity,
+        pre_key,
+        signed_pre_key: (skey_id, skey_value, signature),
+    })
 }
 
 /// Ask for the devices of Messenger users (`fbid@msgr`).
@@ -322,18 +328,66 @@ pub fn encrypted_for(
     media_type: Option<&str>,
     hide: bool,
 ) -> Node {
+    let mut enc = enc_node(prekey, ciphertext, media_type);
+    if hide {
+        enc = enc.attr("decrypt-fail", "hide");
+    }
+    Node::new("to").attr("jid", device).children(vec![enc])
+}
+
+/// `<enc v="3" type="pkmsg"|"msg" mediatype?>ciphertext</enc>`.
+fn enc_node(prekey: bool, ciphertext: Vec<u8>, media_type: Option<&str>) -> Node {
     let mut enc = Node::new("enc")
         .attr("v", "3")
         .attr("type", if prekey { "pkmsg" } else { "msg" });
     if let Some(mt) = media_type {
         enc = enc.attr("mediatype", mt);
     }
-    if hide {
-        enc = enc.attr("decrypt-fail", "hide");
+    enc.bytes(ciphertext)
+}
+
+/// A message encrypted again for the one device that asked with a retry
+/// receipt (whatsmeow `handleRetryReceipt`, Messenger case).
+pub struct Resend<'a> {
+    /// The retry receipt.
+    pub receipt: &'a Node,
+    pub id: &'a str,
+    /// The message's original time (from the receipt).
+    pub timestamp: i64,
+    pub retry_count: u64,
+    pub stanza_type: &'a str,
+    pub media_type: Option<&'a str>,
+    pub is_group: bool,
+    pub prekey: bool,
+    pub ciphertext: Vec<u8>,
+    pub franking_tag: &'a [u8],
+}
+
+pub fn resend(r: Resend<'_>) -> Node {
+    let mut node = Node::new("message");
+    if let Some(from) = r.receipt.attrs.get("from") {
+        node = node.attr("to", from.clone());
     }
-    Node::new("to")
-        .attr("jid", device)
-        .children(vec![enc.bytes(ciphertext)])
+    node = node
+        .attr("type", r.stanza_type)
+        .attr("id", r.id)
+        .attr("t", r.timestamp.to_string());
+    if !r.is_group {
+        node = node.attr("device_fanout", "false");
+    }
+    for key in ["participant", "recipient", "edit"] {
+        if let Some(v) = r.receipt.attrs.get(key) {
+            node = node.attr(key, v.clone());
+        }
+    }
+    let enc =
+        enc_node(r.prekey, r.ciphertext, r.media_type).attr("count", r.retry_count.to_string());
+    node.children(vec![
+        enc,
+        Node::new("franking").children(vec![
+            Node::new("franking_tag").bytes(r.franking_tag.to_vec()),
+        ]),
+    ])
 }
 
 /// The `<message>` envelope around per-device ciphertexts (whatsmeow `prepareMessageNodeV3`).
@@ -690,6 +744,104 @@ mod tests {
         assert_eq!(last.content_bytes(), Some(&[9u8, 9][..]));
         let handout = node.child_path(&["participants", "to", "enc"]).unwrap();
         assert_eq!(handout.attr_str("mediatype"), None);
+    }
+
+    /// A retry receipt as a device sends it: its keys inside `<keys>`.
+    fn retry_receipt(from: Jid, participant: Option<Jid>, with_keys: bool) -> Node {
+        let mut r = Node::new("receipt")
+            .attr("from", from)
+            .attr("id", "3EB0RETRY")
+            .attr("type", "retry");
+        if let Some(p) = participant {
+            r = r.attr("participant", p);
+        }
+        let mut children = vec![
+            Node::new("retry")
+                .attr("count", "2")
+                .attr("id", "3EB0RETRY")
+                .attr("t", "1700000000")
+                .attr("v", "1"),
+        ];
+        if with_keys {
+            children.push(Node::new("registration").bytes(vec![0, 0, 1, 2]));
+            children.push(Node::new("keys").children(vec![
+                Node::new("type").bytes(vec![5]),
+                Node::new("identity").bytes(vec![1; 32]),
+                Node::new("key").children(vec![
+                    Node::new("id").bytes(vec![0, 0, 7]),
+                    Node::new("value").bytes(vec![2; 32]),
+                ]),
+                Node::new("skey").children(vec![
+                    Node::new("id").bytes(vec![0, 0, 1]),
+                    Node::new("value").bytes(vec![3; 32]),
+                    Node::new("signature").bytes(vec![4; 64]),
+                ]),
+            ]));
+        }
+        unmarshal(&marshal(&r.children(children))).unwrap()
+    }
+
+    #[test]
+    fn retry_receipts_carry_the_devices_new_keys() {
+        let r = retry_receipt(fb("100", 3), None, true);
+        let b = parse_bundle(&r, fb("100", 3)).unwrap();
+        assert_eq!(b.registration_id, 258);
+        assert_eq!(b.identity, [1; 32]);
+        assert_eq!(b.pre_key, Some((7, [2; 32])));
+        assert_eq!(b.signed_pre_key, (1, [3; 32], [4; 64]));
+        assert!(parse_bundle(&retry_receipt(fb("100", 3), None, false), fb("100", 3)).is_err());
+    }
+
+    #[test]
+    fn a_resent_message_goes_to_the_asking_device_only() {
+        // One-to-one: back to the device, which takes no other devices' copies.
+        let r = retry_receipt(fb("100", 3), None, false);
+        let node = resend(Resend {
+            receipt: &r,
+            id: "3EB0RETRY",
+            timestamp: 1_700_000_000,
+            retry_count: 2,
+            stanza_type: "text",
+            media_type: None,
+            is_group: false,
+            prekey: true,
+            ciphertext: vec![9],
+            franking_tag: &[7; 32],
+        });
+        let node = unmarshal(&marshal(&node)).unwrap();
+        assert_eq!(node.attr_jid("to"), Some(fb("100", 3)));
+        assert_eq!(node.attr_str("id"), Some("3EB0RETRY"));
+        assert_eq!(node.attr_str("t"), Some("1700000000"));
+        assert_eq!(node.attr_str("device_fanout"), Some("false"));
+        let enc = node.child("enc").unwrap();
+        assert_eq!(enc.attr_str("type"), Some("pkmsg"));
+        assert_eq!(enc.attr_str("count"), Some("2"));
+        assert_eq!(enc.attr_str("v"), Some("3"));
+        assert!(node.child_path(&["franking", "franking_tag"]).is_some());
+
+        // Group: to the group, for the member device that asked.
+        let group = Jid::new("555", GROUP_SERVER);
+        let r = retry_receipt(group.clone(), Some(fb("200", 4)), false);
+        let node = resend(Resend {
+            receipt: &r,
+            id: "3EB0RETRY",
+            timestamp: 1,
+            retry_count: 1,
+            stanza_type: "media",
+            media_type: Some("image"),
+            is_group: true,
+            prekey: false,
+            ciphertext: vec![9],
+            franking_tag: &[7; 32],
+        });
+        let node = unmarshal(&marshal(&node)).unwrap();
+        assert_eq!(node.attr_jid("to"), Some(group));
+        assert_eq!(node.attr_jid("participant"), Some(fb("200", 4)));
+        assert_eq!(node.attr_str("device_fanout"), None);
+        assert_eq!(
+            node.child("enc").unwrap().attr_str("mediatype"),
+            Some("image")
+        );
     }
 
     #[test]

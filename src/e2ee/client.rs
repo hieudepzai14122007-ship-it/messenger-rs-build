@@ -177,6 +177,13 @@ struct Inner {
     groups: StdMutex<HashMap<String, Vec<Jid>>>,
     /// Retry receipts sent per message id (give up after a few).
     retries: StdMutex<HashMap<String, u32>>,
+    /// Messages we sent lately, to encrypt again for a device that could not
+    /// read one (it sends a retry receipt).
+    sent: StdMutex<std::collections::VecDeque<SentCopy>>,
+    /// Retry receipts answered per (device, message id).
+    resent: StdMutex<HashMap<(String, String), u32>>,
+    /// When the session with a device was last started over for a retry.
+    recreated: StdMutex<HashMap<String, std::time::Instant>>,
     /// Where to upload media, while it is valid.
     media_conn: StdMutex<Option<super::media::MediaConn>>,
 }
@@ -185,6 +192,24 @@ struct Inner {
 #[derive(Clone)]
 pub struct Client {
     inner: Arc<Inner>,
+}
+
+/// Sent messages kept for retry receipts (whatsmeow keeps 256 too).
+const SENT_KEPT: usize = 256;
+/// Retry receipts answered per device and message before giving up.
+const MAX_RESENDS: u32 = 10;
+/// A device asking again (retry 2+) gets a fresh session at most this often.
+const RECREATE_SESSION_EVERY: Duration = Duration::from_secs(3600);
+
+/// What is needed to encrypt a sent message again for one device.
+#[derive(Clone)]
+struct SentCopy {
+    id: String,
+    chat: Jid,
+    payload: super::pb::transport::Payload,
+    franking_tag: Vec<u8>,
+    stanza_type: &'static str,
+    media_type: Option<&'static str>,
 }
 
 fn now_secs() -> i64 {
@@ -288,6 +313,9 @@ impl Client {
                 groups: StdMutex::new(HashMap::new()),
                 media_conn: StdMutex::new(None),
                 retries: StdMutex::new(HashMap::new()),
+                sent: StdMutex::new(std::collections::VecDeque::new()),
+                resent: StdMutex::new(HashMap::new()),
+                recreated: StdMutex::new(HashMap::new()),
             }),
         };
         tokio::spawn(client.clone().read_loop(frames));
@@ -604,9 +632,15 @@ impl Client {
             "" | "delivery" => false,
             "read" | "read-self" => true,
             "retry" => {
-                // The recipient could not decrypt something we sent; resending
-                // needs a copy of the message, which this client does not keep.
-                debug!(?ids, "Retry receipt for an encrypted message");
+                // A device could not decrypt something we sent: encrypt it
+                // again for that device.
+                let client = self.clone();
+                let node = node.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = client.answer_retry(&node, &sender).await {
+                        warn!(device = %sender, error = %e, "Could not send a message again");
+                    }
+                });
                 return;
             }
             _ => return,
@@ -1033,6 +1067,20 @@ impl Client {
                 phash: expected.clone(),
             }),
         });
+        {
+            let mut sent = self.inner.sent.lock().expect("sent lock");
+            if sent.len() >= SENT_KEPT {
+                sent.pop_front();
+            }
+            sent.push_back(SentCopy {
+                id: id.clone(),
+                chat: chat.clone(),
+                payload: out.payload.clone(),
+                franking_tag: out.franking_tag.clone(),
+                stanza_type: out.stanza_type,
+                media_type: out.media_type,
+            });
+        }
         let resp = self.request(&id, &node, REQUEST_TIMEOUT).await?;
         if let Some(code) = resp.attr_u64("error") {
             if is_group {
@@ -1047,8 +1095,15 @@ impl Client {
                 "the server refused the message ({code})"
             )));
         }
+        debug!(
+            %chat,
+            %id,
+            devices = devices.len(),
+            "Sent an encrypted message"
+        );
         if resp.attr_str("phash").is_some_and(|p| p != expected) {
             // Someone added or removed a device (or a member): look again next time.
+            info!(%chat, %id, "The server knows other devices for this chat: asking again next time");
             let mut cache = self.inner.devices.lock().expect("devices lock");
             for member in &members {
                 cache.remove(&member.user);
@@ -1066,6 +1121,144 @@ impl Client {
             id,
             timestamp: resp.attr_i64("t").unwrap_or_else(now_secs),
         })
+    }
+
+    /// Answer a retry receipt from `device` (whatsmeow `handleRetryReceipt`):
+    /// start the session over with the keys it sent (or fresh ones when it
+    /// keeps failing), and send it the message again, with our sender key in
+    /// groups.
+    async fn answer_retry(&self, receipt: &Node, device: &Jid) -> Result<(), ClientError> {
+        let Some(retry) = receipt.child("retry") else {
+            return Err(ClientError::Server("retry receipt without details".into()));
+        };
+        let Some(id) = retry.attr_str("id").or_else(|| receipt.attr_str("id")) else {
+            return Err(ClientError::Server(
+                "retry receipt without a message id".into(),
+            ));
+        };
+        let count = retry.attr_u64("count").unwrap_or(1);
+        let Some(copy) = self
+            .inner
+            .sent
+            .lock()
+            .expect("sent lock")
+            .iter()
+            .rev()
+            .find(|m| m.id == id)
+            .cloned()
+        else {
+            info!(%id, %device, "Retry receipt for a message this run did not send");
+            return Ok(());
+        };
+        {
+            let mut resent = self.inner.resent.lock().expect("resent lock");
+            let n = resent
+                .entry((device.to_string(), id.to_owned()))
+                .or_default();
+            *n += 1;
+            if *n > MAX_RESENDS {
+                warn!(%id, %device, "Too many retry receipts: not sending again");
+                return Ok(());
+            }
+        }
+        let is_group = copy.chat.server == GROUP_SERVER;
+        let address = address_of(device);
+        let _guard = self.inner.send_lock.lock().await;
+
+        // The keys to start over with: in the receipt, or asked for.
+        let bundle = if receipt.child("keys").is_some() {
+            Some(stanza::parse_bundle(receipt, device.clone())?)
+        } else if self.should_recreate_session(device, count) {
+            let resp = self
+                .iq(|iq_id| stanza::prekey_fetch(iq_id, std::slice::from_ref(device)))
+                .await?;
+            stanza::parse_prekey_bundles(&resp)?
+                .into_iter()
+                .find_map(Result::ok)
+        } else {
+            None
+        };
+        let chat_str = copy.chat.to_string();
+        let (prekey, ciphertext) = {
+            let mut store = self.inner.store.lock().expect("store lock");
+            if let Some(b) = &bundle {
+                let keys = bundle_of(b);
+                let mut started = signal::process_prekey_bundle(&mut *store, &address, &keys);
+                if matches!(started, Err(signal::Error::UntrustedIdentity(_))) {
+                    // A reinstalled app: trust its new key, as whatsmeow does.
+                    store.forget_identity(&address);
+                    started = signal::process_prekey_bundle(&mut *store, &address, &keys);
+                }
+                started.map_err(|e| ClientError::Server(format!("bad keys from {device}: {e}")))?;
+            }
+            if !store.has_session(&address) {
+                return Err(ClientError::Server(format!("no session with {device}")));
+            }
+            let skdm = if is_group {
+                let name = SenderKeyName::new(chat_str.clone(), address_of(&self.inner.own));
+                Some(
+                    signal::group::create_distribution_message(&mut *store, &name)
+                        .map_err(|e| ClientError::Server(format!("no group key: {e}")))?,
+                )
+            } else {
+                None
+            };
+            let sent_to = (device.user == self.inner.own.user).then_some(chat_str.as_str());
+            let plaintext = convert::transport_for_device(
+                Some(&copy.payload),
+                sent_to,
+                skdm.as_deref().map(|k| (chat_str.as_str(), k)),
+            );
+            let ct = signal::encrypt(&mut *store, &address, &plaintext)
+                .map_err(|e| ClientError::Server(format!("encryption failed: {e}")))?;
+            (matches!(ct, Ciphertext::PreKey(_)), ct.into_bytes())
+        };
+        self.emit(Event::StoreChanged);
+        let node = stanza::resend(stanza::Resend {
+            receipt,
+            id,
+            timestamp: retry
+                .attr_i64("t")
+                .or_else(|| receipt.attr_i64("t"))
+                .unwrap_or_else(now_secs),
+            retry_count: count,
+            stanza_type: copy.stanza_type,
+            media_type: copy.media_type,
+            is_group,
+            prekey,
+            ciphertext,
+            franking_tag: &copy.franking_tag,
+        });
+        self.send_node(&node).await?;
+        info!(%id, %device, retry = count, new_keys = bundle.is_some(), "Sent a message again");
+        Ok(())
+    }
+
+    /// Whether to fetch fresh keys for a device that asks again without
+    /// sending its own (whatsmeow `shouldRecreateSession`).
+    fn should_recreate_session(&self, device: &Jid, count: u64) -> bool {
+        let has_session = self
+            .inner
+            .store
+            .lock()
+            .expect("store lock")
+            .has_session(&address_of(device));
+        let mut recreated = self.inner.recreated.lock().expect("recreated lock");
+        let now = std::time::Instant::now();
+        if !has_session {
+            recreated.insert(device.to_string(), now);
+            return true;
+        }
+        if count < 2 {
+            return false;
+        }
+        let due = recreated
+            .get(&device.to_string())
+            .is_none_or(|t| now.duration_since(*t) > RECREATE_SESSION_EVERY);
+        if due {
+            recreated.insert(device.to_string(), now);
+        }
+        due
     }
 
     /// Tell `sender` (in `chat`) that we read these messages.
