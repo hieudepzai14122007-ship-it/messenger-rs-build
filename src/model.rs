@@ -322,9 +322,11 @@ pub enum UiCommand {
     },
     /// Reconnect now after a failure.
     Retry,
-    /// Unlock the encrypted chat backup with the Messenger PIN (6 digits).
+    /// Look for a newer build now (the app also looks on its own).
+    CheckForUpdates,
     /// Download the offered update and put it in place.
     InstallUpdate,
+    /// Unlock the encrypted chat backup with the Messenger PIN (6 digits).
     RestoreHistory {
         pin: String,
     },
@@ -402,9 +404,15 @@ pub enum UiEvent {
 /// A newer version of the app, from its GitHub releases.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum UpdateState {
-    /// Up to date, or not checked yet.
+    /// Not asked: nothing to show.
     #[default]
     None,
+    /// Looking for a newer build because the user asked.
+    Checking,
+    /// The user asked and this is the newest build.
+    UpToDate,
+    /// The user asked and GitHub could not be asked.
+    CheckFailed(String),
     Available {
         build: u64,
         notes: String,

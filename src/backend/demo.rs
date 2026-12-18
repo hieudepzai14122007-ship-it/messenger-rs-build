@@ -425,6 +425,9 @@ impl Demo {
                     if save { "save" } else { "open" }
                 )));
             }
+            UiCommand::CheckForUpdates => {
+                self.emit(UiEvent::Update(crate::model::UpdateState::UpToDate));
+            }
             UiCommand::InstallUpdate => {}
             UiCommand::RestoreHistory { .. } => {
                 self.emit(UiEvent::Notice(

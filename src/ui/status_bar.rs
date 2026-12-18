@@ -59,12 +59,44 @@ impl App {
             });
     }
 
-    /// "Update to build N" when GitHub has a newer build, its download
-    /// progress, then "Restart to update".
+    /// "Check for updates"; "Update to build N" when GitHub has a newer build,
+    /// its download progress, then "Restart to update".
     fn update_controls(&mut self, ui: &mut egui::Ui) {
         let p = theme::palette(ui.ctx());
         match self.update.clone() {
-            UpdateState::None => {}
+            state @ (UpdateState::None | UpdateState::UpToDate | UpdateState::CheckFailed(_)) => {
+                if !crate::update::enabled() {
+                    return;
+                }
+                ui.separator();
+                if ui
+                    .small_button("Check for updates")
+                    .on_hover_text("Look for a newer build of the app now.")
+                    .clicked()
+                {
+                    self.update = UpdateState::Checking;
+                    self.send(UiCommand::CheckForUpdates);
+                } else if state == UpdateState::UpToDate {
+                    ui.label(RichText::new("Up to date").color(p.ok).small());
+                } else if let UpdateState::CheckFailed(reason) = state {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("Could not check: {reason}"))
+                                .color(p.error)
+                                .small(),
+                        )
+                        .truncate(),
+                    );
+                }
+            }
+            UpdateState::Checking => {
+                ui.separator();
+                ui.label(
+                    RichText::new("Checking for updates…")
+                        .color(p.text_weak)
+                        .small(),
+                );
+            }
             UpdateState::Available { build, notes } => {
                 ui.separator();
                 let button = egui::Button::new(
