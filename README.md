@@ -14,15 +14,23 @@ facebook.com's own login page only while you log in.)
 
 ## Status
 
-| Stage | What | State |
-|------|------|-------|
-| 1 | Log in with cookies, chat list, read and send text in normal chats | built, not yet tried with a real account |
-| 2 | Send and view photos and videos | built, not yet tried with a real account |
-| 2b | Record, send and play voice messages | built, not yet tried with a real account |
-| 2c | Replies, reactions, paste images, seen and typing, unsend and edit, search in a chat | built, not yet tried with a real account |
-| 3 | End-to-end encrypted chats: read and send text, replies, reactions, edits, unsends, seen | built, not yet tried with a real account |
-| 3c | Photos, videos, voice messages and files in encrypted chats: send, view, play and save | built, not yet tried with a real account |
-| 3b | Older messages of encrypted chats, restored from the Messenger PIN backup | built, not yet tried with a real account |
+Version 0.2.0. ✅ means used with a real account; the rest is built and tested
+with the app's own tests and the demo, but not confirmed with a real account yet.
+
+| What | State |
+|------|-------|
+| Log in with cookies | ✅ |
+| *Log in with Facebook* window (Windows, macOS) | ✅ on Windows |
+| Chat list with names and pictures, read and send text in normal chats | ✅ |
+| End-to-end encrypted chats, one-to-one and groups: read and send text | ✅ |
+| Older encrypted messages restored with the Messenger PIN | ✅ |
+| Opening fast from the cache, updating from inside the app, installers | ✅ |
+| Photos, videos and files: send, view and save (normal and encrypted chats) | built |
+| Voice messages: record, send and play (normal and encrypted chats) | built |
+| Replies, reactions, paste images, seen and typing, unsend and edit, search in a chat | built |
+
+The app has been used on Windows; the macOS build has not been tried on a Mac yet.
+See [CHANGELOG.md](CHANGELOG.md) for what changed in each version.
 
 Most 1:1 chats on Messenger have been end-to-end encrypted since late 2023. See
 [Encrypted chats](#encrypted-chats) for what works in them and what does not yet.
@@ -30,7 +38,7 @@ Most 1:1 chats on Messenger have been end-to-end encrypted since late 2023. See
 ## Install
 
 Every build of `main` is published on the repository's *Releases* page as
-*Build N*. The installers set the app up the first time; after that it updates
+*vX.Y.Z (build N)*. The installers set the app up the first time; after that it updates
 itself (see [Updates](#updates)).
 
 - **Windows 10/11:** download `messenger-native-setup-x86_64.exe` and run it. It
@@ -65,9 +73,9 @@ The app looks for a newer build a few seconds after it starts, then every 6 hour
 *Check for updates* in the status bar looks right away. When there is one, an *Update to build N* button shows in the status bar (hover it
 for what changed). Click it: the app downloads the new version, checks it against
 the size and SHA-256 GitHub gives, and puts it in place of the old one. Then click
-*Restart to update*. The status bar shows which build runs (*build N*, or
-*local build* for a copy you built yourself, which is offered the latest release
-too).
+*Restart to update*. The status bar shows which version and build run
+(*v0.2.0 · build N*, or *local build* for a copy you built yourself, which is
+offered the latest release too).
 
 The check only asks GitHub for the latest release; nothing about you is sent. To
 turn it off, start the app with `MESSENGER_NO_UPDATES=1`. The app must be able to
@@ -163,7 +171,7 @@ not yet under Wayland (the windowing library does not support it there): use the
   app itself: everything is Rust, with no ffmpeg or system codecs.
 - The ones you record are kept in a `voice` folder inside the `media` folder until
   you log out, so a failed send can be retried.
-- Voice messages cannot be sent to end-to-end encrypted chats yet.
+- Voice messages can be sent to end-to-end encrypted chats too.
   Voice and video *calls* are not supported.
 
 The first time you record, your system may ask whether the app can use the microphone:
@@ -267,8 +275,8 @@ Things to know:
   unlock it or log out. *Log out*
   deletes that folder: the keys are gone and old encrypted messages can't be read
   here again. Logging in with another account also starts over.
-- **Photos, videos, voice messages and files can be sent** to encrypted one-to-one
-  chats: with 📎, the 🎤 button, by dragging them onto the chat, or by pasting. Each
+- **Photos, videos, voice messages and files can be sent** to encrypted chats
+  (one-to-one and groups): with 📎, the 🎤 button, by dragging them onto the chat, or by pasting. Each
   file is encrypted on this computer with a new key before it is uploaded to Meta's
   media servers; the key goes only inside the end-to-end encrypted message. MP4 and
   QuickTime videos go as videos (other video types, and audio files, go as files,
@@ -287,6 +295,31 @@ Things to know:
 - The typing indicator is not sent or shown in encrypted chats.
 - While the encrypted-chat connection is down, encrypted chats show a banner and the
   app retries in the background (*Retry now* in the status bar also retries it).
+
+## Keeping your account safe
+
+Meta does not allow unofficial clients, and it can ask you to confirm your
+identity (a "checkpoint") or, rarely, lock an account that uses one. Nothing
+removes that risk completely, but these keep it low:
+
+- **Log in once and stay logged in.** Logging in and out often, from different
+  places, is what looks most suspicious. *Log in with Facebook* is the safest way
+  in: it is Facebook's own page, with your usual two-factor check. Don't use *Log
+  out* unless you mean it: it also removes this computer's encrypted-chat device,
+  and each new login adds another one to your account.
+- **Use it where you normally use Facebook:** your own computer, on your usual
+  internet connection. Avoid VPNs and logging in from a new country.
+- **Turn on two-factor authentication** for your Facebook account, and keep using
+  Messenger's official apps (on your phone) as usual. Accounts with a long, normal
+  history are trusted more than new ones.
+- **Use it like a person would.** Don't send the same message to many people,
+  add many strangers, or send in bursts; the app has no bulk or automation
+  features, and it should not be used for them.
+- **Keep the app updated.** It talks to Messenger the way the website does; when
+  Meta changes the website, an old build can start to look different from it.
+- **If Facebook asks you to confirm your identity,** do it in a browser or the
+  official app, then log in here again.
+- **Try it with a second account first** if losing your main one would hurt.
 
 ## Logs
 

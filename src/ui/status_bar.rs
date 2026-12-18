@@ -184,9 +184,10 @@ impl App {
                 ui.label(RichText::new(name).color(p.text_weak).small());
             }
             // Which version runs, to see that an update took.
+            let version = env!("CARGO_PKG_VERSION");
             let build = match crate::update::current_build() {
-                0 => "local build".to_string(),
-                n => format!("build {n}"),
+                0 => format!("v{version} · local build"),
+                n => format!("v{version} · build {n}"),
             };
             ui.label(RichText::new(build).color(p.text_weak).small())
                 .on_hover_text(concat!("Messenger native ", env!("CARGO_PKG_VERSION")));

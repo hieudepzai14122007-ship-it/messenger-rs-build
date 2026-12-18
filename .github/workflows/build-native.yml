@@ -167,10 +167,11 @@ jobs:
             if [[ -f "$f" ]]; then cp "$f" out/; else echo "::warning::No $(basename "$f") in this release."; fi
           done
           cp installer/linux/install.sh out/install.sh
+          VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
           printf '%s\n' "$NOTES" > notes.md
           gh release create "$TAG" out/* \
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
-            --title "Build $BUILD" \
+            --title "v$VERSION (build $BUILD)" \
             --notes-file notes.md \
             --latest
