@@ -1,10 +1,11 @@
 //! Files the app keeps between runs, all in the per-user data folder:
 //! `session.json` (Facebook cookies, readable only by the user), `device.txt`
-//! (random install id) and `e2ee/` (the encrypted-chat device keys and the
-//! messages of encrypted chats, which the server does not keep). The log file
+//! (random install id), `cache.json` (the chat list and recent messages, so
+//! the app opens with them) and `e2ee/` (the encrypted-chat device keys and
+//! the messages of encrypted chats, which the server does not keep). The log file
 //! next to them is opened by `main.rs`.
 //!
-//! The `e2ee/` files are also encrypted (AES-256-GCM) with a key kept in the
+//! `cache.json` and the `e2ee/` files are also encrypted (AES-256-GCM) with a key kept in the
 //! system keychain (macOS Keychain, Windows Credential Manager, the Secret
 //! Service on Linux), so a copy of the folder alone (a backup, another program
 //! reading files) does not give away the chat keys or messages. Where there is
@@ -248,6 +249,45 @@ fn write_sealed(path: &PathBuf, name: &str, text: &str) -> Result<()> {
 
 fn history_name(thread: i64) -> String {
     format!("history/{thread}")
+}
+
+/// Bumped each time the cache is deleted (log out), under this lock: a save
+/// started before is dropped instead of bringing the cache back.
+static CACHE_GENERATION: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
+
+fn cache_lock() -> std::sync::MutexGuard<'static, u64> {
+    CACHE_GENERATION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The current generation of the cache.
+pub fn cache_generation() -> u64 {
+    *cache_lock()
+}
+
+/// The cache of the chat list and recent messages (`cache.json`), as JSON.
+/// Sealed like the `e2ee/` files: it holds messages.
+pub fn load_cache() -> Result<Option<String>> {
+    read_sealed(&data_dir()?.join("cache.json"), "cache")
+}
+
+/// Write the cache, unless it was deleted since `generation`.
+pub fn save_cache(generation: u64, json: &str) -> Result<()> {
+    let current = cache_lock();
+    if *current != generation {
+        return Ok(());
+    }
+    write_sealed(&data_dir()?.join("cache.json"), "cache", json)
+}
+
+pub fn delete_cache() -> Result<()> {
+    let mut generation = cache_lock();
+    *generation += 1;
+    match fs::remove_file(data_dir()?.join("cache.json")) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
 }
 
 /// The current generation of the encrypted-chat files.

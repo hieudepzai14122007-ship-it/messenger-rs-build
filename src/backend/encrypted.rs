@@ -602,9 +602,6 @@ async fn send_media(
     reply_to: Option<&MessageRef>,
 ) -> Result<SentMedia, String> {
     use crate::e2ee::convert::OutgoingMedia;
-    if chat.server != MESSENGER_SERVER {
-        return Err("Sending to encrypted group chats is not supported yet.".into());
-    }
     let noun = what(file.kind);
     let data = tokio::fs::read(&file.path)
         .await

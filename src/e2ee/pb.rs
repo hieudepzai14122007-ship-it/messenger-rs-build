@@ -271,6 +271,18 @@ pub mod transport {
         pub skdm: Option<SenderKeyDistribution>,
         #[prost(message, optional, tag = "3")]
         pub device_list_metadata: Option<DeviceListMetadata>,
+        #[prost(message, optional, tag = "5")]
+        pub backup_directive: Option<BackupDirective>,
+    }
+
+    /// Tells the encrypted backup to keep (or drop) a copy of the message.
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct BackupDirective {
+        #[prost(string, optional, tag = "1")]
+        pub message_id: Option<String>,
+        /// `BackupDirective.ActionType`: 1 = UPSERT.
+        #[prost(int32, optional, tag = "2")]
+        pub action_type: Option<i32>,
     }
 
     #[derive(Clone, PartialEq, prost::Message)]

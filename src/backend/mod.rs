@@ -31,6 +31,8 @@ use mapper::Mapper;
 
 /// Contact rows asked for in one request.
 const CONTACTS_PER_REQUEST: usize = 10;
+/// How often the cache is written while things change.
+const CACHE_SAVE_EVERY: Duration = Duration::from_secs(30);
 
 /// Start the real backend. Returns the UI's ends of the two channels.
 pub fn spawn(
@@ -173,6 +175,12 @@ struct Backend {
     media: media::Media,
     kept: encrypted::Kept,
     history: history::History,
+    /// Our own name, for the cache.
+    my_name: String,
+    /// Chats or messages changed since the cache was last written.
+    cache_dirty: std::cell::Cell<bool>,
+    /// The cache write under way, if any.
+    cache_write: Option<JoinHandle<()>>,
 }
 
 struct Session {
@@ -202,19 +210,114 @@ impl Backend {
             media,
             kept: encrypted::Kept::default(),
             history: history::History::default(),
+            my_name: String::new(),
+            cache_dirty: std::cell::Cell::new(false),
+            cache_write: None,
         }
     }
 
     fn emit(&self, ev: UiEvent) {
+        self.note_change(&ev);
         let _ = self.ui.send(ev);
         self.ctx.request_repaint();
     }
 
     fn emit_all(&self, evs: Vec<UiEvent>) {
         for ev in evs {
+            self.note_change(&ev);
             let _ = self.ui.send(ev);
         }
         self.ctx.request_repaint();
+    }
+
+    /// Mark the cache out of date when chats or messages change.
+    fn note_change(&self, ev: &UiEvent) {
+        if matches!(
+            ev,
+            UiEvent::ThreadsUpserted(_)
+                | UiEvent::ThreadRemoved(_)
+                | UiEvent::MessagesUpserted { .. }
+                | UiEvent::MessageRemoved { .. }
+                | UiEvent::ReadReceipts { .. }
+        ) {
+            self.cache_dirty.set(true);
+        }
+    }
+
+    /// Show the chats kept from the last run, before anything is loaded,
+    /// if they belong to the account `user` (from the saved cookies).
+    async fn load_cache(&mut self, user: Option<i64>) {
+        let loaded = tokio::task::spawn_blocking(store::load_cache).await;
+        let json = match loaded {
+            Ok(Ok(Some(json))) => json,
+            Ok(Ok(None)) => return,
+            Ok(Err(e)) => {
+                tracing::warn!(error = format!("{e:#}"), "the cache is unreadable");
+                return;
+            }
+            Err(_) => return,
+        };
+        let snapshot: mapper::Snapshot = match serde_json::from_str(&json) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(error = %e, "the cache is damaged");
+                return;
+            }
+        };
+        if user.is_some_and(|u| u != snapshot.me()) {
+            return;
+        }
+        let name = snapshot.name().to_owned();
+        let Some((mapper, events)) = Mapper::from_snapshot(snapshot) else {
+            return;
+        };
+        tracing::info!("showing the chats kept from the last run");
+        self.mapper = mapper;
+        self.my_name = name.clone();
+        self.emit(UiEvent::Me {
+            user_id: self.mapper.me(),
+            name,
+        });
+        self.emit_all(events);
+        self.emit(UiEvent::State(ConnState::LoadingPage));
+        self.cache_dirty.set(false);
+    }
+
+    /// Write the cache (off the backend loop) if it is out of date.
+    fn save_cache(&mut self) {
+        if !self.cache_dirty.get() || self.mapper.me() == 0 {
+            return;
+        }
+        self.cache_dirty.set(false);
+        let snapshot = self.mapper.snapshot().with_name(&self.my_name);
+        let generation = store::cache_generation();
+        let previous = self.cache_write.take();
+        let write = tokio::spawn(async move {
+            if let Some(previous) = previous {
+                let _ = previous.await;
+            }
+            let _ = tokio::task::spawn_blocking(move || {
+                let saved = serde_json::to_string(&snapshot)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|json| store::save_cache(generation, &json));
+                if let Err(e) = saved {
+                    tracing::warn!(error = format!("{e:#}"), "could not write the cache");
+                }
+            })
+            .await;
+        });
+        self.cache_write = Some(write);
+    }
+
+    /// Logged out: the cache goes too.
+    fn forget_cache(&mut self) {
+        if let Some(write) = self.cache_write.take() {
+            write.abort();
+        }
+        self.cache_dirty.set(false);
+        if let Err(e) = store::delete_cache() {
+            tracing::warn!(error = %e, "could not delete the cache");
+        }
     }
 
     async fn run(mut self, mut cmds: mpsc::UnboundedReceiver<UiCommand>) {
@@ -222,7 +325,10 @@ impl Backend {
         let mut client_events = self.client_rx.take().expect("run once");
 
         match store::load_cookies() {
-            Ok(Some(c)) => self.start_session(c),
+            Ok(Some(c)) => {
+                self.load_cache(c.user_id()).await;
+                self.start_session(c);
+            }
             Ok(None) => self.emit(UiEvent::State(ConnState::LoggedOut)),
             Err(e) => {
                 tracing::warn!(error = %e, "saved session unreadable");
@@ -230,8 +336,11 @@ impl Backend {
             }
         }
 
+        let mut cache_timer = tokio::time::interval(CACHE_SAVE_EVERY);
+        cache_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
+                _ = cache_timer.tick() => self.save_cache(),
                 cmd = cmds.recv() => match cmd {
                     Some(cmd) => self.guarded("a command", |b| b.on_command(cmd)),
                     None => break, // the UI closed
@@ -263,6 +372,11 @@ impl Backend {
 
     async fn stop_session(&mut self) {
         self.save_kept();
+        // The app is closing: wait for the cache, so the next start has it.
+        self.save_cache();
+        if let Some(write) = self.cache_write.take() {
+            let _ = write.await;
+        }
         if let Some(s) = self.session.take() {
             s.supervisor.abort();
             if let Some(c) = s.client {
@@ -356,6 +470,7 @@ impl Backend {
                 }
                 self.stop_history();
                 self.forget_encrypted();
+                self.forget_cache();
                 self.media.set_e2ee(None);
                 media::clear_cache();
                 self.mapper = Mapper::new(0);
@@ -447,7 +562,10 @@ impl Backend {
                 let Some(client) = self.client().cloned() else {
                     return;
                 };
-                let load = !self.mapper.has_messages(thread);
+                let load = self.mapper.needs_newest(thread);
+                if load {
+                    self.mapper.expect_newest(thread);
+                }
                 let read_ts = self
                     .mapper
                     .thread(thread)
@@ -838,7 +956,10 @@ impl Backend {
                 page,
                 encrypted,
             } => {
-                self.mapper = Mapper::new(me);
+                // Keep what is shown (from the cache, or the last connection)
+                // when it is the same account: the page updates it.
+                self.mapper.reconnected(me);
+                self.my_name = name.clone();
                 if let Some(s) = &mut self.session {
                     s.client = Some(client);
                     s.http = Some(http.clone());
