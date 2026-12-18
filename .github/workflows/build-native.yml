@@ -17,6 +17,32 @@ env:
   MESSENGER_BUILD: ${{ github.run_number }}
 
 jobs:
+  # Tests once, on the cheapest runner (the code under test is the same on all
+  # three), beside the builds rather than before one of them; debug builds
+  # compile faster than release ones.
+  test:
+    name: test
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: test
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-0 libgl1-mesa-dev libwayland-dev libasound2-dev
+
+      - name: Test
+        run: cargo test
+
   build:
     name: build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
@@ -54,11 +80,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-0 libgl1-mesa-dev libwayland-dev libasound2-dev
 
-      # Tests once, on the cheapest runner: the code under test is the same on all three.
-      - name: Test
-        if: runner.os == 'Linux'
-        run: cargo test --release --target ${{ matrix.target }}
-
       - name: Build
         run: cargo build --release --target ${{ matrix.target }}
 
@@ -77,11 +98,11 @@ jobs:
   # binary for the platform it runs on (see src/update.rs).
   release:
     name: release
-    needs: build
-    # Even when one platform's build failed or never started: that platform
-    # just has no binary in this release. Linux runs the tests, so its binary
-    # is required.
-    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    needs: [test, build]
+    # Only when the tests passed, but even when one platform's build failed or
+    # never started: that platform just has no binary in this release (the
+    # Linux one is required).
+    if: ${{ !cancelled() && needs.test.result == 'success' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -107,7 +128,7 @@ jobs:
             if [[ -f "$bin" ]]; then
               cp "$bin" "out/messenger-native-$target$ext"
             elif [[ "$target" == *linux* ]]; then
-              echo "No tested Linux binary: not publishing." >&2
+              echo "No Linux binary: not publishing." >&2
               exit 1
             else
               echo "::warning::No $target binary in this release."
