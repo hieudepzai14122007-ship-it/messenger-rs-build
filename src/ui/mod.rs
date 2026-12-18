@@ -153,7 +153,16 @@ impl App {
                         self.reset_session();
                         self.login.busy = false;
                     }
-                    ConnState::Connected => self.login.clear_secrets(),
+                    ConnState::Connected => {
+                        self.login.clear_secrets();
+                        // A chat opened before connecting (shown from the
+                        // cache) loads its newest messages now.
+                        if self.state != Some(ConnState::Connected)
+                            && let Some(thread) = self.selected
+                        {
+                            self.send(UiCommand::OpenThread { thread });
+                        }
+                    }
                     _ => {}
                 }
                 self.state = Some(state);

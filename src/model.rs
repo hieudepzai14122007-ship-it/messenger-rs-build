@@ -7,7 +7,7 @@ use std::sync::Arc;
 /// Messenger thread (conversation) identifier.
 pub type ThreadKey = i64;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ThreadSummary {
     pub key: ThreadKey,
     /// Display name: group name, or the other person's name for 1:1 chats.

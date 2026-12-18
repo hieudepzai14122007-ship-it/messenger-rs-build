@@ -40,7 +40,7 @@ fn attachment_kind(t: i64) -> AttachmentKind {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 struct Contact {
     name: String,
     first_name: String,
@@ -59,7 +59,7 @@ struct ThreadInput<'a> {
     picture: &'a str,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct ThreadRow {
     summary: ThreadSummary,
     /// Name given by the server (empty for 1:1 chats).
@@ -145,6 +145,55 @@ pub struct Mapper {
     /// The encrypted thread type (15 or 16, or 0 when not said) of those chats:
     /// their Facebook rows may give another type.
     wa_types: HashMap<ThreadKey, i64>,
+    /// Chats shown from the cache whose newest messages were not loaded yet
+    /// this run: the ids of their cached messages.
+    stale: HashMap<ThreadKey, HashSet<String>>,
+    /// Stale chats whose newest page was asked for: the next messages for
+    /// them replace the cached ones.
+    refreshing: HashSet<ThreadKey>,
+}
+
+/// Chats kept in the cache, newest first.
+const CACHED_THREADS: usize = 300;
+/// Chats whose newest messages are kept in the cache, newest first.
+const CACHED_CHATS_WITH_MESSAGES: usize = 60;
+/// Newest messages kept per chat in the cache.
+const CACHED_MESSAGES: usize = 40;
+/// Bumped when the cache's layout changes: an older cache is ignored.
+const CACHE_VERSION: u32 = 1;
+
+/// What the app keeps between runs so it opens with the chat list (names,
+/// pictures, previews) and the newest messages of recent chats, before
+/// anything arrives from Messenger.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Snapshot {
+    version: u32,
+    me: i64,
+    name: String,
+    contacts: HashMap<i64, Contact>,
+    threads: Vec<ThreadRow>,
+    messages: HashMap<ThreadKey, Vec<ChatMessage>>,
+    has_more_before: HashMap<ThreadKey, bool>,
+    receipts: HashMap<ThreadKey, HashMap<i64, i64>>,
+    hybrid: HashMap<ThreadKey, ThreadKey>,
+    wa_types: HashMap<ThreadKey, i64>,
+}
+
+impl Snapshot {
+    pub fn me(&self) -> i64 {
+        self.me
+    }
+
+    /// Our own name, shown in the status bar.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn with_name(mut self, name: &str) -> Self {
+        self.name = name.to_owned();
+        self
+    }
 }
 
 /// A pixel size from the server (0 when missing or nonsense).
@@ -166,6 +215,155 @@ impl Mapper {
 
     pub fn me(&self) -> i64 {
         self.me
+    }
+
+    /// The cache to save: the newest chats, the newest messages of the most
+    /// recent ones, and the names of everyone in them.
+    pub fn snapshot(&self) -> Snapshot {
+        let mut threads: Vec<&ThreadRow> = self.threads.values().collect();
+        threads.sort_by_key(|t| std::cmp::Reverse(t.summary.last_activity_ms));
+        threads.truncate(CACHED_THREADS);
+        let mut messages = HashMap::new();
+        let mut has_more_before = HashMap::new();
+        for t in threads.iter().take(CACHED_CHATS_WITH_MESSAGES) {
+            let key = t.summary.key;
+            let mut kept = self.messages_of(key);
+            if kept.is_empty() {
+                continue;
+            }
+            let cut = kept.len().saturating_sub(CACHED_MESSAGES);
+            kept.drain(..cut);
+            has_more_before.insert(key, cut > 0 || self.has_more_before(key));
+            messages.insert(key, kept);
+        }
+        let keys: HashSet<ThreadKey> = threads.iter().map(|t| t.summary.key).collect();
+        Snapshot {
+            version: CACHE_VERSION,
+            me: self.me,
+            name: String::new(),
+            contacts: self.contacts.clone(),
+            threads: threads.into_iter().cloned().collect(),
+            messages,
+            has_more_before,
+            receipts: self
+                .receipts
+                .iter()
+                .filter(|(k, _)| keys.contains(k))
+                .map(|(k, v)| (*k, v.clone()))
+                .collect(),
+            hybrid: self
+                .hybrid
+                .iter()
+                .filter(|(_, own)| keys.contains(own))
+                .map(|(fb, own)| (*fb, *own))
+                .collect(),
+            wa_types: self
+                .wa_types
+                .iter()
+                .filter(|(k, _)| keys.contains(k))
+                .map(|(k, v)| (*k, *v))
+                .collect(),
+        }
+    }
+
+    /// The state a cache brings back (`None` if it is from another version),
+    /// and the events that show it.
+    pub fn from_snapshot(s: Snapshot) -> Option<(Self, Vec<UiEvent>)> {
+        if s.version != CACHE_VERSION || s.me == 0 {
+            return None;
+        }
+        let mut m = Mapper::new(s.me);
+        m.contacts = s.contacts;
+        m.receipts = s.receipts;
+        m.hybrid = s.hybrid;
+        m.wa_types = s.wa_types;
+        m.has_more_before = s.has_more_before;
+        for t in s.threads {
+            m.threads.insert(t.summary.key, t);
+        }
+        for (thread, list) in s.messages {
+            if !m.threads.contains_key(&thread) {
+                continue;
+            }
+            // Encrypted chats are not paged from the server: what we have is all.
+            if !m.threads[&thread].summary.encrypted {
+                m.stale
+                    .insert(thread, list.iter().map(|msg| msg.id.clone()).collect());
+            }
+            m.messages.insert(
+                thread,
+                list.into_iter().map(|msg| (msg.id.clone(), msg)).collect(),
+            );
+        }
+        let mut summaries: Vec<ThreadSummary> =
+            m.threads.values().map(|t| t.summary.clone()).collect();
+        summaries.sort_by_key(|t| std::cmp::Reverse(t.last_activity_ms));
+        let mut events = vec![UiEvent::ThreadsUpserted(summaries)];
+        let mut keys: Vec<ThreadKey> = m.messages.keys().copied().collect();
+        keys.sort_unstable();
+        for thread in keys {
+            events.push(UiEvent::MessagesUpserted {
+                thread,
+                messages: m.messages_of(thread),
+            });
+            let receipts = m.receipts_of(thread);
+            if !receipts.is_empty() {
+                events.push(UiEvent::ReadReceipts { thread, receipts });
+            }
+        }
+        Some((m, events))
+    }
+
+    /// Connected again as `me`: keep what is shown, forget what was only
+    /// for the last connection.
+    pub fn reconnected(&mut self, me: i64) {
+        if self.me != me {
+            *self = Mapper::new(me);
+            return;
+        }
+        self.older_pending.clear();
+        self.asked_contacts.clear();
+        self.refreshing.clear();
+    }
+
+    /// Whether opening this chat should load its newest messages: none are
+    /// here yet, or only cached ones.
+    pub fn needs_newest(&self, thread: ThreadKey) -> bool {
+        !self.has_messages(thread) || self.stale.contains_key(&thread)
+    }
+
+    /// The newest messages of a cached chat were asked for.
+    pub fn expect_newest(&mut self, thread: ThreadKey) {
+        if self.stale.contains_key(&thread) {
+            self.refreshing.insert(thread);
+        }
+    }
+
+    /// Cached messages of a refreshed chat that the newest page did not
+    /// bring back (deleted, or older than the page with a gap between):
+    /// drop them, so what is shown has no holes. Scrolling up loads the
+    /// older ones again.
+    fn settle_refreshed(&mut self, thread: ThreadKey, arrived: &HashSet<String>) -> Vec<UiEvent> {
+        if !self.refreshing.remove(&thread) {
+            // News for a chat that is still only cached: keep the cache, the
+            // newest page is loaded when the chat is opened.
+            return Vec::new();
+        }
+        let Some(cached) = self.stale.remove(&thread) else {
+            return Vec::new();
+        };
+        let mut events = Vec::new();
+        if let Some(msgs) = self.messages.get_mut(&thread) {
+            for id in cached {
+                if !arrived.contains(&id) && msgs.remove(&id).is_some() {
+                    events.push(UiEvent::MessageRemoved { thread, id });
+                }
+            }
+        }
+        if !events.is_empty() {
+            self.has_more_before.insert(thread, true);
+        }
+        events
     }
 
     /// Put back a message as it was before an optimistic change.
@@ -505,6 +703,8 @@ impl Mapper {
         let mut events = Vec::new();
         let mut changed_threads: HashSet<ThreadKey> = HashSet::new();
         let mut touched: HashMap<ThreadKey, HashSet<String>> = HashMap::new();
+        // Ids of the message rows in this table, per chat.
+        let mut arrived: HashMap<ThreadKey, HashSet<String>> = HashMap::new();
 
         // 0. Hybrid chats: rows that name an encrypted chat by its Facebook key
         // are applied to the chat's own key (mautrix-meta `MapWhatsAppThreadKey`).
@@ -768,6 +968,10 @@ impl Mapper {
                 .entry(m.thread_key)
                 .or_default()
                 .insert(m.message_id.to_string());
+            arrived
+                .entry(m.thread_key)
+                .or_default()
+                .insert(m.message_id.to_string());
             if let Some(n) = self.older_pending.get_mut(&m.thread_key) {
                 *n += 1;
             }
@@ -965,6 +1169,11 @@ impl Mapper {
                 self.has_more_before.insert(r.thread_key, has_more);
                 older_done.push((r.thread_key, has_more));
             }
+        }
+
+        // Refreshed cached chats: drop what the newest page did not confirm.
+        for (thread, ids) in &arrived {
+            events.extend(self.settle_refreshed(*thread, ids));
         }
 
         // Groups without a name are named after their members, who may have
@@ -2225,5 +2434,121 @@ mod tests {
                 .reactions
                 .is_empty()
         );
+    }
+
+    /// A Mapper with Bob's chat, its 50 messages, and an encrypted chat.
+    fn cached_world() -> Mapper {
+        let mut m = Mapper::new(ME);
+        let mut t = thread(BOB, ThreadType::ONE_TO_ONE, "", 1_000, 1_000);
+        t.ls_verify_contact_row_exists.push(contact(BOB, "Bob"));
+        for i in 0..50 {
+            t.ls_insert_message.push(message(
+                BOB,
+                &format!("m{i}"),
+                BOB,
+                &format!("hi {i}"),
+                100 + i,
+            ));
+        }
+        m.apply(&t);
+        m.put_encrypted(
+            ChatMessage {
+                id: "e1".into(),
+                thread: 300,
+                sender_id: 300,
+                text: "secret".into(),
+                timestamp_ms: 2_000,
+                ..Default::default()
+            },
+            false,
+        );
+        m
+    }
+
+    fn through_disk(m: &Mapper) -> Snapshot {
+        let json = serde_json::to_string(&m.snapshot().with_name("Me Myself")).unwrap();
+        serde_json::from_str(&json).unwrap()
+    }
+
+    #[test]
+    fn the_cache_brings_back_chats_names_and_the_newest_messages() {
+        let m = cached_world();
+        let snap = through_disk(&m);
+        assert_eq!((snap.me(), snap.name()), (ME, "Me Myself"));
+        let (back, events) = Mapper::from_snapshot(snap).unwrap();
+
+        let list = threads_of(&events);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].key, 300, "newest chat first");
+        let bob = list.iter().find(|t| t.key == BOB).unwrap();
+        assert_eq!(bob.name, "Bob");
+        assert_eq!(bob.picture_url.as_deref(), Some("https://pic/200"));
+        assert_eq!(back.contact_name(BOB), Some("Bob"));
+
+        let shown = messages_of(&events);
+        let bobs: Vec<&ChatMessage> = shown.iter().filter(|m| m.thread == BOB).collect();
+        assert_eq!(bobs.len(), CACHED_MESSAGES);
+        assert_eq!(bobs.last().unwrap().id, "m49", "the newest ones are kept");
+        assert!(back.has_more_before(BOB), "older ones can be loaded again");
+        assert!(shown.iter().any(|m| m.id == "e1" && m.text == "secret"));
+        assert!(back.thread(300).unwrap().encrypted);
+    }
+
+    #[test]
+    fn cached_chats_load_their_newest_messages_when_opened() {
+        let (mut m, _) = Mapper::from_snapshot(through_disk(&cached_world())).unwrap();
+        assert!(m.needs_newest(BOB));
+        // Encrypted chats are never paged from the server.
+        assert!(!m.needs_newest(300));
+
+        // News while the chat is only cached: the cache stays.
+        let mut live = LsTable::default();
+        live.ls_insert_message
+            .push(message(BOB, "m50", BOB, "new", 500));
+        let events = m.apply(&live);
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, UiEvent::MessageRemoved { .. }))
+        );
+        assert!(m.message(BOB, "m10").is_some());
+        assert!(m.needs_newest(BOB));
+
+        // The newest page: m48 and m49 are in it, the rest of the cache is
+        // older than the page (or deleted) and goes, so nothing has a hole.
+        m.expect_newest(BOB);
+        let mut page = LsTable::default();
+        for (id, ts) in [("m48", 148), ("m49", 149), ("m50", 500), ("m51", 600)] {
+            page.ls_insert_message.push(message(BOB, id, BOB, "x", ts));
+        }
+        let events = m.apply(&page);
+        let removed: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                UiEvent::MessageRemoved { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(removed.len(), CACHED_MESSAGES - 2);
+        assert!(removed.contains(&"m10") && !removed.contains(&"m48"));
+        assert!(m.message(BOB, "m10").is_none());
+        assert!(m.message(BOB, "m51").is_some());
+        assert!(!m.needs_newest(BOB));
+        assert!(m.has_more_before(BOB));
+    }
+
+    #[test]
+    fn a_cache_from_another_layout_or_account_is_not_used() {
+        let mut snap = through_disk(&cached_world());
+        snap.version = CACHE_VERSION + 1;
+        assert!(Mapper::from_snapshot(snap).is_none());
+        assert!(Mapper::from_snapshot(Snapshot::default()).is_none());
+
+        let (mut m, _) = Mapper::from_snapshot(through_disk(&cached_world())).unwrap();
+        m.reconnected(ME);
+        assert!(m.thread(BOB).is_some(), "same account: keep what is shown");
+        m.reconnected(ME + 1);
+        assert!(m.thread(BOB).is_none(), "another account starts empty");
+        assert_eq!(m.me(), ME + 1);
     }
 }

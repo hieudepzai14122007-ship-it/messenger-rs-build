@@ -62,6 +62,15 @@ that only your user account can read:
 *Log out* in the app deletes that file, and the photos and videos it downloaded.
 Logging out of Facebook in the browser also ends the session.
 
+### Opening fast
+
+The app keeps a cache of your chat list (names, pictures, previews) and the newest
+messages of your recent chats in `cache.json`, next to `session.json`. When you open
+the app again, your chats show at once while it connects; then it updates them from
+Messenger, and a chat you open loads its newest messages. The cache is encrypted
+with a key kept in your system keychain (like the encrypted chats' files) and
+*Log out* deletes it.
+
 ## Photos and videos
 
 ![Sending a photo (demo data)](docs/screenshots/sending-photo.png)
@@ -78,7 +87,7 @@ Logging out of Facebook in the browser also ends the session.
   send shows a plain tile until Messenger returns its thumbnail.
 - Photos and videos you open are downloaded to a `media` folder next to
   `session.json`. *Log out* deletes that folder too.
-- End-to-end encrypted one-to-one chats take photos, videos, voice messages and
+- End-to-end encrypted chats take photos, videos, voice messages and
   files too, and show what people send there (see
   [Encrypted chats](#encrypted-chats)).
 
