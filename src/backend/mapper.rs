@@ -186,7 +186,7 @@ impl Snapshot {
         self.me
     }
 
-    /// Our own name, shown in the status bar.
+    /// Our own name, shown in Settings.
     pub fn name(&self) -> &str {
         &self.name
     }

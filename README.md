@@ -62,10 +62,11 @@ in the *Actions* tab (logged in to GitHub).
 ### Updates
 
 The app looks for a newer build a few seconds after it starts, then every 6 hours;
-*Check for updates* in the status bar looks right away. When there is one, an *Update to build N* button shows in the status bar (hover it
-for what changed). Click it: the app downloads the new version, checks it against
-the size and SHA-256 GitHub gives, and puts it in place of the old one. Then click
-*Restart to update*. The status bar shows which build runs (*build N*, or
+*Check for updates* in *Settings* (the gear in the top-left corner) looks right away. When
+there is one, a blue dot shows on the gear and *Settings* has an *Update to build N*
+button, with what changed. Click it: the app downloads the new version, checks it
+against the size and SHA-256 GitHub gives, and puts it in place of the old one. Then
+click *Restart to update*. *Settings* also shows which build runs (*build N*, or
 *local build* for a copy you built yourself, which is offered the latest release
 too).
 
@@ -128,7 +129,7 @@ with a key kept in your system keychain (like the encrypted chats' files) and
   messages, muted chats, and the chat you are reading don't notify, and older
   messages loaded from history never do. When many arrive at once, only the
   first few pop up.
-- **Turn them on or off** in *Settings* (in the status bar) or with the
+- **Turn them on or off** in *Settings* (the gear in the top-left corner) or with the
   *Notifications* item in the tray icon's menu. *Show who wrote and what they
   said* off shows only "New message", for a screen others can see.
 - **Unread chats** (not counting muted ones) show as *(3)* in the window title, a
@@ -321,7 +322,7 @@ Things to know:
   the group the first time you send to it, and again when someone joins or leaves.
 - The typing indicator is not sent or shown in encrypted chats.
 - While the encrypted-chat connection is down, encrypted chats show a banner and the
-  app retries in the background (*Retry now* in the status bar also retries it).
+  app retries in the background (*Retry now* in *Settings* also retries it).
 
 ## Logs
 

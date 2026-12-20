@@ -410,7 +410,7 @@ pub enum UiEvent {
     History(HistoryState),
     /// Where updating the app stands.
     Update(UpdateState),
-    /// Short message for the status bar.
+    /// Short message, shown as a toast at the bottom of the window.
     Notice(String),
 }
 

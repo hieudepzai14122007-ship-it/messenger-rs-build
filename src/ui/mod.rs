@@ -8,7 +8,7 @@ mod login;
 mod media;
 mod reactions;
 mod search;
-mod status_bar;
+mod settings;
 mod store;
 mod text;
 mod theme;
@@ -29,7 +29,7 @@ use conversation::ThreadView;
 use login::LoginForm;
 use store::Store;
 
-/// How long a `Notice` stays in the status bar.
+/// How long a `Notice` stays on screen (a toast at the bottom).
 const NOTICE_TTL: Duration = Duration::from_secs(6);
 
 pub struct App {
@@ -323,7 +323,6 @@ impl eframe::App for App {
             Some(ConnState::LoggedOut) => self.login_ui(ui, None),
             Some(ConnState::Failed(reason)) => self.login_ui(ui, Some(&reason)),
             Some(state) => {
-                self.status_bar_ui(ui, &state);
                 if !self.store.has_threads()
                     && matches!(state, ConnState::LoadingPage | ConnState::Connecting)
                 {
@@ -341,6 +340,7 @@ impl eframe::App for App {
         for source in self.voice.take_requests() {
             self.send(UiCommand::LoadAudio(source));
         }
+        self.notice_toast(&ctx);
         if let Some(every) = self.voice.wants_repaint() {
             ctx.request_repaint_after(every);
         }

@@ -5,9 +5,7 @@
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
-use egui::{Align, Color32, CornerRadius, FontId, Frame, Id, Margin, RichText, vec2};
-
-use super::{App, fonts, text, theme};
+use super::{App, text};
 use crate::desktop::notify::{self, Filter, Situation};
 use crate::desktop::prefs::Prefs;
 use crate::desktop::tray::Tray;
@@ -49,7 +47,7 @@ pub(super) struct Desktop {
     /// Whether the window had the focus at the last tick (`None` before the first).
     was_focused: Option<bool>,
     /// Closing for real: don't hide.
-    quitting: bool,
+    pub quitting: bool,
     /// The unread count last shown, to change the title only when it changes.
     shown_unread: Option<usize>,
     pub settings_open: bool,
@@ -88,7 +86,7 @@ impl Desktop {
         }
     }
 
-    fn save_prefs(&self) {
+    pub(super) fn save_prefs(&self) {
         if let Err(e) = self.prefs.save() {
             tracing::warn!(error = %e, "could not save the settings");
         }
@@ -286,7 +284,7 @@ impl App {
         }
     }
 
-    fn set_notifications(&mut self, on: bool) {
+    pub(super) fn set_notifications(&mut self, on: bool) {
         self.desktop.prefs.notifications = on;
         self.desktop.save_prefs();
         if let Some(tray) = self.desktop.tray.as_mut() {
@@ -337,142 +335,4 @@ impl App {
             }
         }
     }
-
-    /// The Settings dialog (from the status bar).
-    pub(super) fn settings_dialog(&mut self, ctx: &egui::Context) {
-        if !self.desktop.settings_open {
-            return;
-        }
-        let p = theme::palette(ctx);
-        let before = self.desktop.prefs.clone();
-        let mut close = false;
-        let frame = Frame::popup(&ctx.global_style())
-            .inner_margin(Margin::same(20))
-            .corner_radius(CornerRadius::same(12));
-        let can_background = self.desktop.can_run_in_background();
-        let modal = egui::Modal::new(Id::unique("settings"))
-            .frame(frame)
-            .show(ctx, |ui| {
-                ui.set_width(400.0);
-                ui.label(
-                    RichText::new("Settings")
-                        .font(FontId::new(17.0, fonts::bold()))
-                        .color(p.text),
-                );
-                ui.add_space(12.0);
-                let prefs = &mut self.desktop.prefs;
-
-                section(ui, "Notifications", p.text);
-                ui.checkbox(
-                    &mut prefs.notifications,
-                    "Show a notification when a new message arrives",
-                );
-                ui.add_enabled_ui(prefs.notifications, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.add_space(22.0);
-                        ui.checkbox(
-                            &mut prefs.notification_preview,
-                            "Show who wrote and what they said",
-                        );
-                    });
-                });
-                hint(
-                    ui,
-                    "Muted chats and the chat you're reading never notify.",
-                    p.text_weak,
-                );
-                ui.add_space(12.0);
-
-                section(ui, "Background", p.text);
-                ui.add_enabled_ui(can_background, |ui| {
-                    ui.checkbox(
-                        &mut prefs.run_in_background,
-                        "Keep running in the tray when the window is closed",
-                    )
-                    .on_disabled_hover_text(
-                        "No tray (notification area) shows the app's icon on this desktop.",
-                    );
-                });
-                if !can_background {
-                    hint(
-                        ui,
-                        "No tray on this desktop: closing the window quits.",
-                        p.text_weak,
-                    );
-                }
-                ui.checkbox(
-                    &mut prefs.start_on_login,
-                    "Start when I log in to this computer",
-                );
-                hint(
-                    ui,
-                    if can_background {
-                        "It starts hidden in the tray."
-                    } else {
-                        "It opens its window."
-                    },
-                    p.text_weak,
-                );
-                ui.add_space(16.0);
-
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    let done = egui::Button::new(
-                        RichText::new("Done")
-                            .font(FontId::new(14.0, fonts::bold()))
-                            .color(Color32::WHITE),
-                    )
-                    .fill(p.accent)
-                    .corner_radius(CornerRadius::same(8))
-                    .min_size(vec2(84.0, 32.0));
-                    if ui.add(done).clicked() {
-                        close = true;
-                    }
-                    let quit = egui::Button::new("Quit Messenger")
-                        .corner_radius(CornerRadius::same(8))
-                        .min_size(vec2(84.0, 32.0));
-                    if ui.add(quit).clicked() {
-                        close = true;
-                        self.desktop.quitting = true;
-                    }
-                });
-            });
-        if modal.should_close() {
-            close = true;
-        }
-
-        let after = self.desktop.prefs.clone();
-        if after.start_on_login != before.start_on_login {
-            if let Err(e) = autostart::set_enabled(after.start_on_login) {
-                self.notice = Some((
-                    format!("Could not change starting with the computer: {e}"),
-                    Instant::now(),
-                ));
-            }
-            self.desktop.prefs.start_on_login = autostart::is_enabled();
-        }
-        if after.notifications != before.notifications {
-            self.set_notifications(after.notifications);
-        } else if self.desktop.prefs != before {
-            self.desktop.save_prefs();
-        }
-        if close {
-            self.desktop.settings_open = false;
-        }
-        if self.desktop.quitting {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        }
-    }
-}
-
-fn section(ui: &mut egui::Ui, title: &str, color: Color32) {
-    ui.label(
-        RichText::new(title)
-            .font(FontId::new(14.0, fonts::bold()))
-            .color(color),
-    );
-    ui.add_space(4.0);
-}
-
-fn hint(ui: &mut egui::Ui, text: &str, color: Color32) {
-    ui.label(RichText::new(text).small().color(color));
 }
