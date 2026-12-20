@@ -246,6 +246,18 @@ pub fn icon_button(
     }
 }
 
+/// A gear (Settings), `size` points across: a ring with eight teeth.
+pub fn gear_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    let r = size / 2.0;
+    painter.circle_stroke(center, r * 0.52, Stroke::new(size * 0.15, color));
+    let tooth = Stroke::new(size * 0.19, color);
+    for i in 0..8 {
+        let a = std::f32::consts::TAU * i as f32 / 8.0;
+        let dir = vec2(a.cos(), a.sin());
+        painter.line_segment([center + dir * r * 0.6, center + dir * r * 0.98], tooth);
+    }
+}
+
 /// Three dots in a row (the "more" button), `size` points across.
 pub fn dots_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
     for i in -1..=1 {

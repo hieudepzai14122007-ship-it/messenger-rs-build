@@ -27,6 +27,9 @@ impl App {
             })
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    // The gear sits in the window's top-left corner, ahead of
+                    // the title.
+                    self.settings_button(ui);
                     ui.label(
                         RichText::new("Chats")
                             .font(FontId::new(22.0, fonts::bold()))

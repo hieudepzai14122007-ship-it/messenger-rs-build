@@ -27,7 +27,7 @@ Rebuild the map after changing code; an old map can point to code that moved.
 
 - `src/main.rs`: startup, the updater hooks, a clean shutdown.
 - `src/model.rs`: types shared by the UI and the backend (`UiCommand`, `UiEvent`, `ThreadKey`, `ChatMessage`).
-- `src/ui/`: the egui UI (chat list, conversation, media, voice, search, status bar).
+- `src/ui/`: the egui UI (chat list, conversation, media, voice, search, settings).
 - `src/backend/`: runs the protocols and talks to the UI over channels.
   - `mapper.rs`: turns Lightspeed (LS) tables into `UiEvent`s. It holds the chat state, the hybrid FB-to-WA thread map and the cache `Snapshot`.
   - `encrypted.rs`: encrypted chats in the UI's terms (send, media, history restore).
