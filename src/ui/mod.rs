@@ -115,6 +115,10 @@ impl App {
         }
         if let Some(old) = self.selected {
             self.stop_typing(old);
+            // Messages that came in while it was open were seen there.
+            if self.store.thread(old).is_some_and(|t| t.unread) {
+                self.send(UiCommand::MarkRead { thread: old });
+            }
         }
         if self.voice.recording.is_some() {
             self.voice.cancel_recording();

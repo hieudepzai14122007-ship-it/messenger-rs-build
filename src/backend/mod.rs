@@ -521,6 +521,34 @@ impl Backend {
             .and_then(|s| s.client.as_ref())
     }
 
+    /// The user read a chat: show it as read here at once, and tell Messenger.
+    /// Messenger does not always echo our own read back, so waiting for it
+    /// left the chat unread in the list after switching to another one.
+    fn mark_read(&mut self, thread: ThreadKey) {
+        if self.is_encrypted(thread) {
+            return self.open_encrypted(thread);
+        }
+        let Some(ts) = self
+            .mapper
+            .thread(thread)
+            .filter(|t| t.unread)
+            .map(|t| t.last_activity_ms)
+        else {
+            return;
+        };
+        let Some(client) = self.client().cloned() else {
+            return;
+        };
+        if let Some(ev) = self.mapper.mark_read(thread, ts) {
+            self.emit(ev);
+        }
+        tokio::spawn(async move {
+            if let Err(e) = client.mark_read(thread, ts).await {
+                tracing::debug!(thread, error = %e, "mark read failed");
+            }
+        });
+    }
+
     /// Ask Messenger for the names of people shown without one (chats with
     /// "?" as their name, unnamed groups, senders), a few at a time.
     fn ask_unknown_people(&mut self) {
@@ -693,22 +721,16 @@ impl Backend {
                 if load {
                     self.mapper.expect_newest(thread);
                 }
-                let read_ts = self
-                    .mapper
-                    .thread(thread)
-                    .filter(|t| t.unread)
-                    .map(|t| t.last_activity_ms);
-                tokio::spawn(async move {
-                    if load && let Err(e) = client.fetch_messages(thread, None).await {
-                        tracing::warn!(thread, error = %e, "loading the chat failed");
-                    }
-                    if let Some(ts) = read_ts
-                        && let Err(e) = client.mark_read(thread, ts).await
-                    {
-                        tracing::debug!(thread, error = %e, "mark read failed");
-                    }
-                });
+                if load {
+                    tokio::spawn(async move {
+                        if let Err(e) = client.fetch_messages(thread, None).await {
+                            tracing::warn!(thread, error = %e, "loading the chat failed");
+                        }
+                    });
+                }
+                self.mark_read(thread);
             }
+            UiCommand::MarkRead { thread } => self.mark_read(thread),
             UiCommand::LoadOlder { thread } => {
                 if self.is_encrypted(thread) {
                     // Older messages come from the backup, once restored.

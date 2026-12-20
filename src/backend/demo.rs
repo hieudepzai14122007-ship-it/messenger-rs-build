@@ -246,6 +246,15 @@ impl Demo {
                 self.open = Some(thread);
                 self.after(Duration::from_millis(250), Action::OpenDone(thread));
             }
+            UiCommand::MarkRead { thread } => {
+                if let Some(t) = self.thread_mut(thread)
+                    && t.summary.unread
+                {
+                    t.summary.unread = false;
+                    let summary = t.summary.clone();
+                    self.emit(UiEvent::ThreadsUpserted(vec![summary]));
+                }
+            }
             UiCommand::LoadOlder { thread } => {
                 self.after(Duration::from_millis(900), Action::OlderDone(thread));
             }
