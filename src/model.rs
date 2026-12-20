@@ -267,6 +267,11 @@ pub enum UiCommand {
     OpenThread {
         thread: ThreadKey,
     },
+    /// The user left a chat that got new messages while it was open: mark them
+    /// read.
+    MarkRead {
+        thread: ThreadKey,
+    },
     /// Scrolled to the top: fetch older messages.
     LoadOlder {
         thread: ThreadKey,
