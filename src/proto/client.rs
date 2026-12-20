@@ -17,16 +17,17 @@ use tokio::sync::{mpsc, oneshot};
 use super::dgw::{PersistentStream, Socket, StreamInit};
 use super::lightspeed::parse_publish_payload;
 use super::socket::{
-    Counters, CreateThreadTask, DeleteMessageTask, EditMessageTask, FetchMessagesTask,
-    FetchThreadsTask, GetContactsFullTask, LS_TYPE_STATELESS, LS_TYPE_TASKS, PublishResponse,
-    SendMessageTask, SendReactionTask, TOP_OF_INBOX_TS, Task, TaskBatch, ThreadMarkReadTask,
-    UpdatePresenceTask, encode_ls_request, now_ms, stateless_task,
+    Counters, CreateThreadTask, CreateWhatsAppThreadTask, DeleteMessageTask, DeleteThreadTask,
+    EditMessageTask, FetchMessagesTask, FetchThreadsTask, GetContactsFullTask, IssuedTask,
+    LS_TYPE_STATELESS, LS_TYPE_TASKS, MuteCallsFromThreadTask, MuteThreadTask, PublishResponse,
+    SearchUserTask, SendMessageTask, SendReactionTask, TOP_OF_INBOX_TS, Task, TaskBatch,
+    ThreadMarkReadTask, UpdatePresenceTask, encode_ls_request, epoch_id, now_ms, stateless_task,
 };
 use super::sync::{
     KeyStore, MINIMAL_FB_SYNC, SYNC_STATUS_RESYNC, SyncBlock, SyncState, ThreadRange,
     should_recurse,
 };
-use super::table::LsTable;
+use super::table::{LsInsertSearchResult, LsTable};
 use crate::model::ThreadKey;
 
 /// How long to wait for the answer to a database sync step.
@@ -643,6 +644,97 @@ impl Client {
         }])
         .await?;
         Ok(())
+    }
+
+    /// Mute a chat until `until_ms` (-1: until unmuted, 0: unmute), its calls
+    /// too, as MX's `HandleMute` does. An encrypted chat is named by its
+    /// Facebook key, in sync group 95.
+    pub async fn mute(&self, thread: ThreadKey, sync_group: i64, until_ms: i64) -> Result<()> {
+        let mute = MuteThreadTask {
+            thread_key: thread,
+            mailbox_type: 0,
+            mute_expire_time_ms: until_ms,
+            sync_group,
+        };
+        let calls = MuteCallsFromThreadTask {
+            thread_key: thread,
+            mailbox_type: 0,
+            mute_calls_expire_time_ms: until_ms,
+            request_id: uuid::Uuid::new_v4().to_string(),
+            sync_group,
+        };
+        let resp = self.execute(&[&mute, &calls]).await?;
+        task_outcome(&resp)
+    }
+
+    /// Delete a chat (MX `HandleMatrixDeleteChat`).
+    pub async fn delete_thread(&self, thread: ThreadKey, sync_group: i64) -> Result<()> {
+        let resp = self
+            .execute(&[&DeleteThreadTask {
+                thread_key: thread,
+                remove_type: 0,
+                sync_group,
+            }])
+            .await?;
+        task_outcome(&resp)
+    }
+
+    /// Search people by name (MX `SearchUsers`): the primary search answers,
+    /// a secondary copy goes out alongside and its answer is not used.
+    pub async fn search_people(&self, query: &str) -> Result<Vec<LsInsertSearchResult>> {
+        let primary = SearchUserTask::people(query);
+        let mut secondary = primary.clone();
+        secondary.secondary = true;
+        let me = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            if let Err(e) = me.execute(&[&secondary]).await {
+                tracing::debug!(error = %e, "secondary search failed");
+            }
+        });
+        let resp = self.execute(&[&primary]).await?;
+        task_outcome(&resp)?;
+        Ok(resp.ls_insert_search_result)
+    }
+
+    /// Start a one-to-one chat with `user` (MX `ResolveIdentifier`): load the
+    /// Facebook chat, then, with `encrypted`, create the encrypted one and run
+    /// the tasks its answer issues.
+    pub async fn start_chat(&self, user: i64, encrypted: bool) -> Result<()> {
+        if let Err(e) = self.execute(&[&CreateThreadTask::new(user)]).await {
+            tracing::debug!(error = %e, "loading the new chat failed");
+        }
+        if !encrypted {
+            return Ok(());
+        }
+        let resp = self
+            .execute(&[&CreateWhatsAppThreadTask {
+                wa_jid: user,
+                offline_thread_key: epoch_id(),
+                thread_type: 15,
+                folder_type: 0,
+                bump_timestamp_ms: now_ms(),
+                tam_thread_subtype: 0,
+            }])
+            .await?;
+        task_outcome(&resp)?;
+        let issued: Vec<IssuedTask> = resp
+            .ls_issue_new_task
+            .iter()
+            .filter_map(|t| {
+                let (payload, queue) = t.create();
+                IssuedTask::new(t.get_label(), queue.to_string(), payload)
+            })
+            .collect();
+        if issued.is_empty() {
+            return Ok(());
+        }
+        let refs: Vec<&(dyn ErasedTask + Sync)> = issued
+            .iter()
+            .map(|t| t as &(dyn ErasedTask + Sync))
+            .collect();
+        let resp = self.execute(&refs).await?;
+        task_outcome(&resp)
     }
 
     /// Next page of the chat list. Returns false when there is nothing more.

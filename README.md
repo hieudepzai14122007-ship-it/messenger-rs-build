@@ -23,6 +23,7 @@ facebook.com's own login page only while you log in.)
 | 3 | End-to-end encrypted chats: read and send text, replies, reactions, edits, unsends, seen | built, not yet tried with a real account |
 | 3c | Photos, videos, voice messages and files in encrypted chats: send, view, play and save | built, not yet tried with a real account |
 | 3b | Older messages of encrypted chats, restored from the Messenger PIN backup | built, not yet tried with a real account |
+| 4 | New chats, mute, mark as unread, delete chats, drafts | built, not yet tried with a real account |
 
 Most 1:1 chats on Messenger have been end-to-end encrypted since late 2023. See
 [Encrypted chats](#encrypted-chats) for what works in them and what does not yet.
@@ -116,7 +117,8 @@ Logging out of Facebook in the browser also ends the session.
 ### Opening fast
 
 The app keeps a cache of your chat list (names, pictures, previews) and the newest
-messages of your recent chats in `cache.json`, next to `session.json`. When you open
+messages of your recent chats in `cache.json`, next to `session.json`, with the
+text you typed and did not send yet. When you open
 the app again, your chats show at once while it connects; then it updates them from
 Messenger, and a chat you open loads its newest messages. The cache is encrypted
 with a key kept in your system keychain (like the encrypted chats' files) and
@@ -216,6 +218,28 @@ If the app says nothing was recorded, the microphone is muted, turned off, or no
 allowed for the app.
 
 ![Playing a voice message (demo data)](docs/screenshots/voice-message.png)
+
+## Your chats
+
+- **New message:** the pencil next to *Chats* (or Ctrl+N, ⌘N on macOS) opens
+  *New message*. Type a name: your chats that match show first, then people on
+  Messenger (its own people search). Click one, or press Enter for the first, to
+  open the chat. With someone you have no chat with yet, a new chat starts: an
+  end-to-end encrypted one, as new one-to-one chats on Messenger are, once this
+  computer is set up for encrypted chats.
+- **Right-click a chat** in the list for:
+  - **Mark as read / Mark as unread.** Messenger has no way to share "unread"
+    marks, so a chat you mark unread stays so on this computer only, until you
+    open it or read it on another device.
+  - **Mute notifications** for 15 minutes, 1 hour, 8 hours, 24 hours or until you
+    turn them back on, and **Unmute**. This is Messenger's own mute, so it applies
+    on your other devices too. Muted chats show a bell with a slash, a grey unread
+    dot, and never notify.
+  - **Delete chat:** after you confirm, it is deleted from your Messenger account
+    on every device. The others in the chat keep their copy.
+- **Drafts:** text you type and don't send stays in its chat when you switch to
+  another one, and the chat list shows it as *Draft: …*. Drafts are kept with the
+  encrypted cache, so they are still there after a restart.
 
 ## Replies, reactions and more
 

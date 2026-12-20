@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 
 use crate::model::{
     AttachmentKind, AttachmentSummary, ChatMessage, ConnState, DecodedAudio, DecodedImage,
-    EncryptionState, ImageKey, MediaSource, Reaction, ReadReceipt, ReplyTo, ThreadKey,
+    EncryptionState, ImageKey, MediaSource, Person, Reaction, ReadReceipt, ReplyTo, ThreadKey,
     ThreadSummary, UiCommand, UiEvent,
 };
 
@@ -200,7 +200,10 @@ impl Demo {
     }
 
     fn handle(&mut self, cmd: UiCommand) {
-        tracing::debug!(?cmd, "demo backend command");
+        // A draft is typed text: not even demo text goes in the log.
+        if !matches!(cmd, UiCommand::SetDraft { .. }) {
+            tracing::debug!(?cmd, "demo backend command");
+        }
         match cmd {
             UiCommand::LoginWithFacebook => {
                 self.handle(UiCommand::Login {
@@ -255,6 +258,40 @@ impl Demo {
                     self.emit(UiEvent::ThreadsUpserted(vec![summary]));
                 }
             }
+            UiCommand::Mute { thread, until_ms } => {
+                if let Some(t) = self.thread_mut(thread) {
+                    t.summary.muted_until_ms = until_ms;
+                    let summary = t.summary.clone();
+                    self.emit(UiEvent::ThreadsUpserted(vec![summary]));
+                }
+            }
+            UiCommand::MarkUnread { thread } => {
+                if let Some(t) = self.thread_mut(thread)
+                    && !t.summary.unread
+                {
+                    t.summary.unread = true;
+                    let summary = t.summary.clone();
+                    self.emit(UiEvent::ThreadsUpserted(vec![summary]));
+                }
+            }
+            UiCommand::DeleteThread { thread } => {
+                self.threads.retain(|t| t.summary.key != thread);
+                self.answering.retain(|&k| k != thread);
+                if self.open == Some(thread) {
+                    self.open = None;
+                }
+                self.emit(UiEvent::ThreadRemoved(thread));
+            }
+            UiCommand::SearchPeople { query } => {
+                let people = self.find_people(&query);
+                self.emit(UiEvent::PeopleFound {
+                    query,
+                    people: Ok(people),
+                });
+            }
+            UiCommand::StartChat { person } => self.start_chat(person),
+            // Demo drafts live in the UI only.
+            UiCommand::SetDraft { .. } => {}
             UiCommand::LoadOlder { thread } => {
                 self.after(Duration::from_millis(900), Action::OlderDone(thread));
             }
@@ -932,6 +969,67 @@ impl Demo {
         Duration::from_millis(17_000 + self.rng.below(6_000) as u64)
     }
 
+    /// Everyone in the one-to-one demo chats, and a few people with no chat
+    /// yet, whose name has `query` in it.
+    fn find_people(&self, query: &str) -> Vec<Person> {
+        let query = query.trim().to_lowercase();
+        let in_chats = self
+            .threads
+            .iter()
+            .filter(|t| !t.summary.is_group)
+            .filter_map(|t| t.people.first())
+            .map(|(id, name)| (*id, name.clone(), "Friends on Messenger"));
+        let others = NEW_PEOPLE
+            .iter()
+            .enumerate()
+            .map(|(i, (name, detail))| (300_000 + i as i64, (*name).to_string(), *detail));
+        in_chats
+            .chain(others)
+            .filter(|(_, name, _)| !query.is_empty() && name.to_lowercase().contains(&query))
+            .map(|(id, name, detail)| Person {
+                id,
+                name,
+                picture_url: None,
+                detail: detail.into(),
+            })
+            .collect()
+    }
+
+    /// Open the chat with someone found: theirs, or a new empty one.
+    fn start_chat(&mut self, person: Person) {
+        let existing = self
+            .threads
+            .iter()
+            .find(|t| !t.summary.is_group && t.people.first().is_some_and(|p| p.0 == person.id))
+            .or_else(|| self.threads.iter().find(|t| t.summary.key == person.id))
+            .map(|t| t.summary.key);
+        if let Some(key) = existing {
+            self.emit(UiEvent::ChatStarted(key));
+            return;
+        }
+        let thread = DemoThread {
+            summary: ThreadSummary {
+                key: person.id,
+                name: person.name.clone(),
+                snippet: String::new(),
+                last_activity_ms: now_ms(),
+                unread: false,
+                is_group: false,
+                encrypted: true,
+                picture_url: None,
+                muted_until_ms: 0,
+            },
+            lang: Lang::En,
+            people: vec![(person.id, person.name)],
+            messages: Vec::new(),
+            older: Vec::new(),
+            receipts: Vec::new(),
+        };
+        self.emit(UiEvent::ThreadsUpserted(vec![thread.summary.clone()]));
+        self.threads.push(thread);
+        self.emit(UiEvent::ChatStarted(person.id));
+    }
+
     fn thread_mut(&mut self, key: ThreadKey) -> Option<&mut DemoThread> {
         self.threads.iter_mut().find(|t| t.summary.key == key)
     }
@@ -1339,6 +1437,14 @@ fn other_attachment(lang: Lang, rng: &mut Rng) -> AttachmentSummary {
         ),
     }
 }
+
+/// People found by the demo's new-chat search who have no chat yet.
+const NEW_PEOPLE: &[(&str, &str)] = &[
+    ("Phạm Quốc Bảo", "Lives in Hà Nội"),
+    ("Emma Wilson", "2 mutual friends"),
+    ("Đỗ Thu Trang", "Works at Viettel"),
+    ("Lucas Martin", "Studied at RMIT University"),
+];
 
 struct Spec {
     name: &'static str,

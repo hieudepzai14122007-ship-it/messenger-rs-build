@@ -376,6 +376,15 @@ pub fn save_e2ee_history(generation: u64, thread: i64, json: &str) -> Result<()>
     write_sealed(&path, &history_name(thread), json)
 }
 
+/// Delete a chat's kept encrypted messages (the chat was deleted).
+pub fn delete_e2ee_history(thread: i64) -> Result<()> {
+    let _generation = e2ee_lock();
+    match fs::remove_file(e2ee_dir()?.join("history").join(format!("{thread}.json"))) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
 /// Forget the encrypted-chat device and every kept encrypted message.
 pub fn delete_e2ee() -> Result<()> {
     let mut generation = e2ee_lock();

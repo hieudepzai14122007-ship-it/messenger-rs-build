@@ -1,0 +1,318 @@
+//! "New message": the pencil button next to the chat list's title, and the
+//! dialog that finds a chat or a person to write to.
+
+use std::time::{Duration, Instant};
+
+use egui::{
+    Align, CornerRadius, FontId, Frame, Id, Margin, RichText, ScrollArea, Sense, TextEdit, pos2,
+    vec2,
+};
+
+use super::{App, fonts, text, theme, widgets};
+use crate::model::{Person, ThreadKey, UiCommand};
+
+/// Wait this long after the last keystroke before asking Messenger.
+const SEARCH_DELAY: Duration = Duration::from_millis(350);
+/// Chats from the list shown above the people found.
+const MAX_CHATS: usize = 5;
+const ROW_HEIGHT: f32 = 52.0;
+const AVATAR_RADIUS: f32 = 18.0;
+
+/// The open "New message" dialog.
+#[derive(Default)]
+pub(super) struct NewChat {
+    query: String,
+    /// When `query` last changed.
+    changed_at: Option<Instant>,
+    /// The query last sent to Messenger.
+    asked: String,
+    /// The answer to `asked`; `None` while waiting.
+    found: Option<Result<Vec<Person>, String>>,
+    focused: bool,
+}
+
+impl NewChat {
+    /// Messenger answered: keep it if it is for the latest query.
+    pub(super) fn answer(&mut self, query: &str, people: Result<Vec<Person>, String>) {
+        if query == self.asked {
+            self.found = Some(people);
+        }
+    }
+
+    /// The query to send now, if the typing has paused on a new one.
+    fn due_query(&mut self, now: Instant) -> Option<String> {
+        let q = self.query.trim();
+        if q.is_empty() || q == self.asked {
+            return None;
+        }
+        if self
+            .changed_at
+            .is_some_and(|at| now.duration_since(at) < SEARCH_DELAY)
+        {
+            return None;
+        }
+        self.asked = q.to_string();
+        self.found = None;
+        Some(self.asked.clone())
+    }
+}
+
+/// What was picked in the dialog.
+enum Pick {
+    Chat(ThreadKey),
+    Person(Person),
+}
+
+impl App {
+    /// The pencil button that opens "New message".
+    pub(super) fn new_chat_button(&mut self, ui: &mut egui::Ui) {
+        let p = theme::palette(ui.ctx());
+        let size = 30.0;
+        let (rect, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click());
+        if resp.hovered() {
+            let hover = ui.visuals().widgets.hovered.weak_bg_fill;
+            ui.painter().circle_filled(rect.center(), size / 2.0, hover);
+        }
+        widgets::compose_icon(ui.painter(), rect.center(), size * 0.55, p.text_weak);
+        if resp
+            .on_hover_text("New message (Ctrl+N)")
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+        {
+            self.new_chat = Some(NewChat::default());
+        }
+    }
+
+    pub(super) fn new_chat_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.new_chat.take() else {
+            return;
+        };
+        let now = Instant::now();
+        if let Some(query) = dialog.due_query(now) {
+            self.send(UiCommand::SearchPeople { query });
+        } else if let Some(at) = dialog.changed_at
+            && dialog.query.trim() != dialog.asked
+        {
+            ctx.request_repaint_after(SEARCH_DELAY.saturating_sub(now.duration_since(at)));
+        }
+
+        let p = theme::palette(ctx);
+        let query = text::fold(dialog.query.trim());
+        // Chats already in the list whose name matches.
+        let chats: Vec<ThreadKey> = if query.is_empty() {
+            Vec::new()
+        } else {
+            let keys = self.store.sorted_keys().to_vec();
+            keys.into_iter()
+                .filter(|k| {
+                    self.store
+                        .thread(*k)
+                        .is_some_and(|t| text::fold(&t.name).contains(&query))
+                })
+                .take(MAX_CHATS)
+                .collect()
+        };
+
+        let mut pick = None;
+        let mut close = false;
+        let frame = Frame::popup(&ctx.global_style())
+            .inner_margin(Margin::same(20))
+            .corner_radius(CornerRadius::same(12));
+        let list_height = (ctx.content_rect().height() - 220.0).clamp(120.0, 360.0);
+        let modal = egui::Modal::new(Id::unique("new_chat"))
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.set_width(380.0);
+                ui.label(
+                    RichText::new("New message")
+                        .font(FontId::new(17.0, fonts::bold()))
+                        .color(p.text),
+                );
+                ui.add_space(10.0);
+                let field = ui.add(
+                    TextEdit::singleline(&mut dialog.query)
+                        .hint_text("To: type a name")
+                        .frame(
+                            Frame::new()
+                                .fill(p.field_bg)
+                                .corner_radius(CornerRadius::same(18))
+                                .inner_margin(Margin::symmetric(14, 8)),
+                        )
+                        .desired_width(f32::INFINITY),
+                );
+                if !dialog.focused {
+                    field.request_focus();
+                    dialog.focused = true;
+                }
+                if field.changed() {
+                    dialog.changed_at = Some(now);
+                }
+                let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                ui.add_space(10.0);
+
+                ScrollArea::vertical()
+                    .max_height(list_height)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        if query.is_empty() {
+                            hint(ui, &p, "Type a name to find a chat or someone to write to.");
+                            return;
+                        }
+                        if !chats.is_empty() {
+                            section(ui, &p, "Chats");
+                            for &key in &chats {
+                                let Some(t) = self.store.thread(key) else {
+                                    continue;
+                                };
+                                let detail = if t.is_group { "Group" } else { "" };
+                                if person_row(ui, &p, &t.name, detail, t.key) {
+                                    pick = Some(Pick::Chat(key));
+                                }
+                            }
+                            ui.add_space(8.0);
+                        }
+                        section(ui, &p, "People on Messenger");
+                        let waiting = dialog.query.trim() != dialog.asked || dialog.found.is_none();
+                        match &dialog.found {
+                            _ if waiting => {
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::Spinner::new().size(14.0));
+                                    ui.label(RichText::new("Searching…").color(p.text_weak));
+                                });
+                            }
+                            Some(Err(e)) => hint(ui, &p, e),
+                            Some(Ok(people)) => {
+                                // People whose chat is listed above are not listed twice.
+                                let new: Vec<&Person> =
+                                    people.iter().filter(|x| !chats.contains(&x.id)).collect();
+                                if new.is_empty() {
+                                    hint(ui, &p, "No one else found.");
+                                }
+                                for person in new {
+                                    if person_row(ui, &p, &person.name, &person.detail, person.id) {
+                                        pick = Some(Pick::Person(person.clone()));
+                                    }
+                                }
+                            }
+                            None => {}
+                        }
+                    });
+                // Enter opens the first chat, or else the first person found.
+                if enter && pick.is_none() {
+                    pick = chats
+                        .first()
+                        .map(|&k| Pick::Chat(k))
+                        .or_else(|| match &dialog.found {
+                            Some(Ok(people)) => people.first().cloned().map(Pick::Person),
+                            _ => None,
+                        });
+                }
+                ui.add_space(14.0);
+                // One row high: a right-to-left layout would take all the
+                // height left, so the dialog would never shrink as results go.
+                let row = vec2(ui.available_width(), 32.0);
+                ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(Align::Center), |ui| {
+                    let cancel = egui::Button::new("Cancel")
+                        .corner_radius(CornerRadius::same(8))
+                        .min_size(vec2(84.0, 32.0));
+                    if ui.add(cancel).clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if modal.should_close() {
+            close = true;
+        }
+        match pick {
+            Some(Pick::Chat(key)) => {
+                self.search.clear();
+                self.select_thread(key);
+            }
+            Some(Pick::Person(person)) => self.send(UiCommand::StartChat { person }),
+            None if !close => self.new_chat = Some(dialog),
+            None => {}
+        }
+    }
+
+    /// The chat asked for is in the list: open it.
+    pub(super) fn chat_started(&mut self, key: ThreadKey) {
+        self.search.clear();
+        self.select_thread(key);
+    }
+}
+
+fn section(ui: &mut egui::Ui, p: &theme::Palette, title: &str) {
+    ui.label(
+        RichText::new(title)
+            .font(FontId::new(12.5, fonts::bold()))
+            .color(p.text_weak),
+    );
+    ui.add_space(4.0);
+}
+
+fn hint(ui: &mut egui::Ui, p: &theme::Palette, text: &str) {
+    ui.add_space(4.0);
+    ui.label(RichText::new(text).color(p.text_weak));
+    ui.add_space(4.0);
+}
+
+/// One chat or person: avatar, name, a line about them. True when clicked.
+fn person_row(ui: &mut egui::Ui, p: &theme::Palette, name: &str, detail: &str, seed: i64) -> bool {
+    let width = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, ROW_HEIGHT), Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return resp.clicked();
+    }
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let painter = ui.painter_at(rect);
+    if resp.hovered() {
+        painter.rect_filled(rect, CornerRadius::same(10), p.row_hover);
+    }
+    let avatar = pos2(rect.left() + 8.0 + AVATAR_RADIUS, rect.center().y);
+    widgets::avatar(&painter, avatar, AVATAR_RADIUS, name, seed);
+    let left = avatar.x + AVATAR_RADIUS + 12.0;
+    let max = (rect.right() - 8.0 - left).max(10.0);
+    let name_galley = widgets::one_line(ui, name, FontId::proportional(15.0), p.text, max);
+    if detail.is_empty() {
+        let y = rect.center().y - name_galley.size().y / 2.0;
+        painter.galley(pos2(left, y), name_galley, p.text);
+    } else {
+        let y = rect.center().y - 9.0 - name_galley.size().y / 2.0;
+        painter.galley(pos2(left, y), name_galley, p.text);
+        let detail_galley =
+            widgets::one_line(ui, detail, FontId::proportional(12.5), p.text_weak, max);
+        let y = rect.center().y + 9.0 - detail_galley.size().y / 2.0;
+        painter.galley(pos2(left, y), detail_galley, p.text_weak);
+    }
+    resp.clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_search_goes_out_once_the_typing_pauses_and_only_once() {
+        let start = Instant::now();
+        let mut d = NewChat {
+            query: "minh".into(),
+            changed_at: Some(start),
+            ..Default::default()
+        };
+        assert_eq!(d.due_query(start + Duration::from_millis(100)), None);
+        let later = start + SEARCH_DELAY;
+        assert_eq!(d.due_query(later).as_deref(), Some("minh"));
+        assert_eq!(d.due_query(later), None);
+
+        // An answer for an older query is dropped; one for this query is kept.
+        d.answer("min", Ok(Vec::new()));
+        assert!(d.found.is_none());
+        d.answer("minh", Ok(Vec::new()));
+        assert!(matches!(d.found, Some(Ok(_))));
+
+        // Clearing the field sends nothing.
+        d.query = "  ".into();
+        assert_eq!(d.due_query(later + SEARCH_DELAY), None);
+    }
+}

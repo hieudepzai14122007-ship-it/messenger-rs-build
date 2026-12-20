@@ -46,7 +46,7 @@ pub fn epoch_id() -> i64 {
 
 /// One kind of task: a label (numeric string), a queue and a JSON payload.
 pub trait Task: Serialize {
-    fn label(&self) -> &'static str;
+    fn label(&self) -> &str;
     fn queue_name(&self) -> String;
 }
 
@@ -135,7 +135,7 @@ impl SendMessageTask {
 }
 
 impl Task for SendMessageTask {
-    fn label(&self) -> &'static str {
+    fn label(&self) -> &str {
         "46"
     }
     fn queue_name(&self) -> String {
@@ -191,7 +191,7 @@ impl SendReactionTask {
 }
 
 impl Task for SendReactionTask {
-    fn label(&self) -> &'static str {
+    fn label(&self) -> &str {
         "29"
     }
     fn queue_name(&self) -> String {
@@ -214,7 +214,7 @@ pub struct DeleteMessageTask {
 }
 
 impl Task for DeleteMessageTask {
-    fn label(&self) -> &'static str {
+    fn label(&self) -> &str {
         "33"
     }
     fn queue_name(&self) -> String {
@@ -230,7 +230,7 @@ pub struct EditMessageTask {
 }
 
 impl Task for EditMessageTask {
-    fn label(&self) -> &'static str {
+    fn label(&self) -> &str {
         "742"
     }
     fn queue_name(&self) -> String {
@@ -251,7 +251,7 @@ pub struct UpdatePresenceTask {
 }
 
 impl Task for UpdatePresenceTask {
-    fn label(&self) -> &'static str {
+    fn label(&self) -> &str {
         "3"
     }
     fn queue_name(&self) -> String {
@@ -268,11 +268,182 @@ pub struct ThreadMarkReadTask {
 }
 
 impl Task for ThreadMarkReadTask {
-    fn label(&self) -> &'static str {
+    fn label(&self) -> &str {
         "21"
     }
     fn queue_name(&self) -> String {
         self.thread_id.to_string()
+    }
+}
+
+/// Mute a thread's notifications: until `mute_expire_time_ms` (ms since the
+/// epoch), -1 until unmuted, 0 to unmute. Go: `MuteThreadTask` (socket/threads.go).
+#[derive(Debug, Clone, Serialize)]
+pub struct MuteThreadTask {
+    pub thread_key: i64,
+    /// 0
+    pub mailbox_type: i64,
+    pub mute_expire_time_ms: i64,
+    /// 1, or 95 for an encrypted chat (named by its Facebook key).
+    pub sync_group: i64,
+}
+
+impl Task for MuteThreadTask {
+    fn label(&self) -> &str {
+        "144"
+    }
+    fn queue_name(&self) -> String {
+        self.thread_key.to_string()
+    }
+}
+
+/// Mute a thread's calls; MX sends it together with `MuteThreadTask`.
+/// Go: `MuteCallsFromThreadTask` (socket/threads.go).
+#[derive(Debug, Clone, Serialize)]
+pub struct MuteCallsFromThreadTask {
+    pub thread_key: i64,
+    pub mailbox_type: i64,
+    pub mute_calls_expire_time_ms: i64,
+    pub request_id: String,
+    pub sync_group: i64,
+}
+
+impl Task for MuteCallsFromThreadTask {
+    fn label(&self) -> &str {
+        "229"
+    }
+    fn queue_name(&self) -> String {
+        self.thread_key.to_string()
+    }
+}
+
+/// Delete a chat (for us). Go: `DeleteThreadTask` (socket/threads.go).
+#[derive(Debug, Clone, Serialize)]
+pub struct DeleteThreadTask {
+    pub thread_key: i64,
+    /// 0
+    pub remove_type: i64,
+    /// 1, or 95 for an encrypted chat (named by its Facebook key).
+    pub sync_group: i64,
+}
+
+impl Task for DeleteThreadTask {
+    fn label(&self) -> &str {
+        "146"
+    }
+    fn queue_name(&self) -> String {
+        self.thread_key.to_string()
+    }
+}
+
+/// Search people (and chats) by name. Go: `SearchUserTask` (socket/contacts.go).
+/// MX sends a secondary copy of each search too, and ignores its answer.
+#[derive(Debug, Clone, Serialize)]
+pub struct SearchUserTask {
+    pub query: String,
+    /// `table::SearchType` values.
+    pub supported_types: Vec<i64>,
+    /// null
+    pub session_id: Option<serde_json::Value>,
+    pub surface_type: i64,
+    /// null
+    pub selected_participants: Option<Vec<i64>>,
+    pub group_id: Option<i64>,
+    pub community_id: Option<i64>,
+    pub query_id: Option<i64>,
+    #[serde(skip)]
+    pub secondary: bool,
+}
+
+impl SearchUserTask {
+    /// The search MX's `SearchUsers` sends (pkg/connector/startchat.go): contacts,
+    /// groups, pages, non-contacts, the four Instagram kinds and community chats.
+    pub fn people(query: &str) -> Self {
+        Self {
+            query: query.to_string(),
+            supported_types: vec![1, 3, 4, 2, 6, 7, 8, 9, 13],
+            session_id: None,
+            surface_type: 5,
+            selected_participants: None,
+            group_id: None,
+            community_id: None,
+            query_id: None,
+            secondary: false,
+        }
+    }
+}
+
+impl Task for SearchUserTask {
+    fn label(&self) -> &str {
+        if self.secondary { "31" } else { "30" }
+    }
+    fn queue_name(&self) -> String {
+        if self.secondary {
+            "search_secondary".to_string()
+        } else {
+            format!(r#"["search_primary",{}]"#, now_ms())
+        }
+    }
+}
+
+/// Start an encrypted one-to-one chat with `wa_jid` (the person's id). The
+/// answer issues more tasks (`LSIssueNewTask`) to run next.
+/// Go: `CreateWhatsAppThreadTask` (socket/threads.go).
+#[derive(Debug, Clone, Serialize)]
+pub struct CreateWhatsAppThreadTask {
+    pub wa_jid: i64,
+    pub offline_thread_key: i64,
+    /// 15: `ENCRYPTED_OVER_WA_ONE_TO_ONE`.
+    pub thread_type: i64,
+    /// 0: `INBOX`.
+    pub folder_type: i64,
+    pub bump_timestamp_ms: i64,
+    /// 0
+    pub tam_thread_subtype: i64,
+}
+
+impl Task for CreateWhatsAppThreadTask {
+    fn label(&self) -> &str {
+        "388"
+    }
+    fn queue_name(&self) -> String {
+        self.offline_thread_key.to_string()
+    }
+}
+
+/// A task the server asked us to run (`LSIssueNewTask`), sent back as it came:
+/// its label, queue and raw JSON payload. Go: `LSIssueNewTask.Create`.
+#[derive(Debug, Clone)]
+pub struct IssuedTask {
+    pub label: String,
+    pub queue: String,
+    pub payload: Box<serde_json::value::RawValue>,
+}
+
+impl IssuedTask {
+    /// `None` when the payload is not JSON.
+    pub fn new(label: String, queue: String, payload: &str) -> Option<Self> {
+        let payload = serde_json::value::RawValue::from_string(payload.to_string()).ok()?;
+        Some(Self {
+            label,
+            queue,
+            payload,
+        })
+    }
+}
+
+impl Serialize for IssuedTask {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.payload.serialize(s)
+    }
+}
+
+impl Task for IssuedTask {
+    fn label(&self) -> &str {
+        &self.label
+    }
+    fn queue_name(&self) -> String {
+        self.queue.clone()
     }
 }
 
@@ -288,7 +459,7 @@ pub struct FetchMessagesTask {
 }
 
 impl Task for FetchMessagesTask {
-    fn label(&self) -> &'static str {
+    fn label(&self) -> &str {
         "228"
     }
     fn queue_name(&self) -> String {
@@ -322,7 +493,7 @@ impl CreateThreadTask {
 }
 
 impl Task for CreateThreadTask {
-    fn label(&self) -> &'static str {
+    fn label(&self) -> &str {
         "209"
     }
     fn queue_name(&self) -> String {
@@ -338,7 +509,7 @@ pub struct GetContactsFullTask {
 }
 
 impl Task for GetContactsFullTask {
-    fn label(&self) -> &'static str {
+    fn label(&self) -> &str {
         "207"
     }
     fn queue_name(&self) -> String {
@@ -361,7 +532,7 @@ pub struct FetchThreadsTask {
 }
 
 impl Task for FetchThreadsTask {
-    fn label(&self) -> &'static str {
+    fn label(&self) -> &str {
         "145"
     }
     fn queue_name(&self) -> String {
@@ -759,5 +930,81 @@ mod tests {
         let e = epoch_id();
         let ms = e >> 22;
         assert!((now_ms() - ms).abs() < 5_000);
+    }
+
+    #[test]
+    fn chat_action_tasks_match_messagix() {
+        let mute = MuteThreadTask {
+            thread_key: 5,
+            mailbox_type: 0,
+            mute_expire_time_ms: -1,
+            sync_group: 1,
+        };
+        assert_eq!(
+            serde_json::to_string(&mute).unwrap(),
+            r#"{"thread_key":5,"mailbox_type":0,"mute_expire_time_ms":-1,"sync_group":1}"#
+        );
+        assert_eq!((mute.label(), mute.queue_name().as_str()), ("144", "5"));
+
+        let calls = MuteCallsFromThreadTask {
+            thread_key: 5,
+            mailbox_type: 0,
+            mute_calls_expire_time_ms: -1,
+            request_id: "r".into(),
+            sync_group: 95,
+        };
+        assert_eq!(
+            serde_json::to_string(&calls).unwrap(),
+            r#"{"thread_key":5,"mailbox_type":0,"mute_calls_expire_time_ms":-1,"request_id":"r","sync_group":95}"#
+        );
+        assert_eq!((calls.label(), calls.queue_name().as_str()), ("229", "5"));
+
+        let delete = DeleteThreadTask {
+            thread_key: 5,
+            remove_type: 0,
+            sync_group: 1,
+        };
+        assert_eq!(
+            serde_json::to_string(&delete).unwrap(),
+            r#"{"thread_key":5,"remove_type":0,"sync_group":1}"#
+        );
+        assert_eq!((delete.label(), delete.queue_name().as_str()), ("146", "5"));
+
+        let search = SearchUserTask::people("bob");
+        assert_eq!(
+            serde_json::to_string(&search).unwrap(),
+            r#"{"query":"bob","supported_types":[1,3,4,2,6,7,8,9,13],"session_id":null,"surface_type":5,"selected_participants":null,"group_id":null,"community_id":null,"query_id":null}"#
+        );
+        assert_eq!(search.label(), "30");
+        assert!(search.queue_name().starts_with(r#"["search_primary","#));
+        let mut secondary = search.clone();
+        secondary.secondary = true;
+        assert_eq!(
+            (secondary.label(), secondary.queue_name().as_str()),
+            ("31", "search_secondary")
+        );
+
+        let create = CreateWhatsAppThreadTask {
+            wa_jid: 5,
+            offline_thread_key: 9,
+            thread_type: 15,
+            folder_type: 0,
+            bump_timestamp_ms: 7,
+            tam_thread_subtype: 0,
+        };
+        assert_eq!(
+            serde_json::to_string(&create).unwrap(),
+            r#"{"wa_jid":5,"offline_thread_key":9,"thread_type":15,"folder_type":0,"bump_timestamp_ms":7,"tam_thread_subtype":0}"#
+        );
+        assert_eq!((create.label(), create.queue_name().as_str()), ("388", "9"));
+    }
+
+    #[test]
+    fn issued_tasks_go_back_as_they_came() {
+        let raw = r#"{"thread_fbid":12,"force_upsert":0}"#;
+        let t = IssuedTask::new("209".into(), "12".into(), raw).unwrap();
+        assert_eq!(serde_json::to_string(&t).unwrap(), raw);
+        assert_eq!((t.label(), t.queue_name().as_str()), ("209", "12"));
+        assert!(IssuedTask::new("1".into(), "q".into(), "not json").is_none());
     }
 }
