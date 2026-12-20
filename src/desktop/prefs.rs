@@ -1,0 +1,102 @@
+//! Settings for the desktop integration, kept in `prefs.json` in the app's data
+//! folder. They are not secret and stay when you log out.
+
+use std::path::PathBuf;
+
+use anyhow::{Context, Result};
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Prefs {
+    /// Show a system notification when a new message arrives.
+    pub notifications: bool,
+    /// Put who wrote and what in the notification (otherwise just "New message").
+    pub notification_preview: bool,
+    /// Closing the window keeps the app running in the tray.
+    pub run_in_background: bool,
+    /// Start the app (hidden in the tray) when you log in to the computer. The
+    /// system's own autostart entry is the truth; this mirrors it.
+    pub start_on_login: bool,
+    /// The "still running in the background" notice was shown once already.
+    pub told_about_tray: bool,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Self {
+            notifications: true,
+            notification_preview: true,
+            run_in_background: true,
+            start_on_login: false,
+            told_about_tray: false,
+        }
+    }
+}
+
+fn path() -> Result<PathBuf> {
+    Ok(crate::backend::store::data_dir()?.join("prefs.json"))
+}
+
+impl Prefs {
+    /// The saved settings, or the defaults when there are none (or they can't be read).
+    pub fn load() -> Self {
+        let Ok(path) = path() else {
+            return Self::default();
+        };
+        match std::fs::read(&path) {
+            Ok(bytes) => Self::from_json(&bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(e) => {
+                tracing::warn!(error = %e, "could not read the settings; using the defaults");
+                Self::default()
+            }
+        }
+    }
+
+    fn from_json(bytes: &[u8]) -> Self {
+        serde_json::from_slice(bytes).unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "the settings file is damaged; using the defaults");
+            Self::default()
+        })
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let json = serde_json::to_vec_pretty(self)?;
+        let path = path()?;
+        crate::backend::store::write_private(&path, &json)
+            .with_context(|| format!("saving {}", path.display()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_notify_and_run_in_background() {
+        let p = Prefs::default();
+        assert!(p.notifications && p.notification_preview && p.run_in_background);
+        assert!(!p.start_on_login);
+    }
+
+    #[test]
+    fn missing_fields_take_defaults_and_damage_is_ignored() {
+        let p = Prefs::from_json(br#"{"notifications": false}"#);
+        assert!(!p.notifications);
+        assert!(p.notification_preview && p.run_in_background);
+        assert_eq!(Prefs::from_json(b"not json"), Prefs::default());
+    }
+
+    #[test]
+    fn round_trips() {
+        let p = Prefs {
+            notifications: false,
+            notification_preview: false,
+            run_in_background: false,
+            start_on_login: true,
+            told_about_tray: true,
+        };
+        let json = serde_json::to_vec(&p).unwrap();
+        assert_eq!(Prefs::from_json(&json), p);
+    }
+}

@@ -45,6 +45,14 @@ impl App {
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if !self.confirm_logout
+                            && ui
+                                .small_button("Settings")
+                                .on_hover_text("Notifications, running in the background")
+                                .clicked()
+                        {
+                            self.desktop.settings_open = true;
+                        }
                         self.logout_controls(ui);
                         self.update_controls(ui);
                         if let Some((notice, _)) = &self.notice {
@@ -137,7 +145,7 @@ impl App {
                     .clicked()
                 {
                     crate::update::restart_on_exit();
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    self.quit(ui.ctx());
                 }
             }
             UpdateState::Failed(reason) => {

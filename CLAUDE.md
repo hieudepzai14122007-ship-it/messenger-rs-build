@@ -47,6 +47,7 @@ Rebuild the map after changing code; an old map can point to code that moved.
   - `stanza.rs`: builds and parses nodes.
   - `convert.rs`: message protobufs to and from the app's types.
   - `history/`: PIN restore of encrypted history.
+- `src/desktop/`: notifications, the tray icon, the unread badge, start with the computer, one copy at a time. Driven from `App::logic` (`src/ui/desktop.rs`), which eframe runs even while the window is hidden.
 - `src/audio/`: voice messages (Opus encoding and decoding, mic recording, playback).
 - `src/update.rs`: the in-app updater, which uses GitHub releases.
 - `src/login_window.rs`: "Log in with Facebook" (`--login-window` child process; Windows and macOS).

@@ -15,6 +15,8 @@ BIN_DIR="${XDG_BIN_HOME:-$HOME/.local/bin}"
 APPS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 BIN="$BIN_DIR/messenger-native"
 DESKTOP="$APPS_DIR/messenger-native.desktop"
+# Written by the app when "Start when I log in" is on.
+AUTOSTART="${XDG_CONFIG_HOME:-$HOME/.config}/autostart/messenger-native.desktop"
 
 say() { printf '%s\n' "$*"; }
 fail() { printf 'install.sh: %s\n' "$*" >&2; exit 1; }
@@ -26,7 +28,7 @@ refresh_menu() {
 }
 
 if [ "${1:-}" = "--uninstall" ]; then
-    rm -f "$BIN" "$BIN_DIR/.messenger-native.update" "$DESKTOP"
+    rm -f "$BIN" "$BIN_DIR/.messenger-native.update" "$DESKTOP" "$AUTOSTART"
     refresh_menu
     say "Messenger Native is uninstalled."
     say "Your data (session, encrypted chats, cache) stays in ~/.local/share/messenger-native;"

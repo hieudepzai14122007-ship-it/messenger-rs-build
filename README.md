@@ -121,6 +121,41 @@ Messenger, and a chat you open loads its newest messages. The cache is encrypted
 with a key kept in your system keychain (like the encrypted chats' files) and
 *Log out* deletes it.
 
+## Notifications and running in the background
+
+- **New messages notify you** with your system's notifications: the chat's name
+  and the message (in a group, who wrote it). Click one to open the chat. Your own
+  messages, muted chats, and the chat you are reading don't notify, and older
+  messages loaded from history never do. When many arrive at once, only the
+  first few pop up.
+- **Turn them on or off** in *Settings* (in the status bar) or with the
+  *Notifications* item in the tray icon's menu. *Show who wrote and what they
+  said* off shows only "New message", for a screen others can see.
+- **Unread chats** (not counting muted ones) show as *(3)* in the window title, a
+  red dot on the tray icon, and a badge on the Dock icon on macOS. A new message
+  flashes the taskbar button on Windows when the window is in the background.
+- **Closing the window keeps the app running** in the tray (the notification area
+  on Windows, the menu bar on macOS), so notifications still come. Click the tray
+  icon, or its *Open Messenger*, to bring the window back; *Quit* in its menu (or
+  in *Settings*, or Ctrl+Q) quits. Turn this off in *Settings* to make closing
+  quit. Starting the app again while it runs shows its window instead of opening
+  a second copy.
+- **Start when I log in to this computer** (in *Settings*) starts the app hidden in
+  the tray. It uses the system's own per-user setting: the *Run* key on Windows
+  (*Settings → Apps → Startup* lists it), a login item in
+  `~/Library/LaunchAgents` on macOS, and `~/.config/autostart` on Linux.
+
+On Linux, notifications need a notification service (every desktop has one) and
+the tray needs a StatusNotifierItem host: KDE Plasma, Cinnamon, XFCE, LXQt and
+others have one; GNOME needs the *AppIndicator and KStatusNotifierItem Support*
+extension (Ubuntu ships it). Without a tray, closing the window quits as before.
+Under Wayland a window can't hide itself, so closing minimizes it instead. On
+macOS, bring a hidden window back from the menu bar icon (clicking the Dock icon
+doesn't yet).
+
+The settings are kept in `prefs.json` next to `session.json`. Notification text
+goes only to your system's notification service on this computer.
+
 ## Photos and videos
 
 ![Sending a photo (demo data)](docs/screenshots/sending-photo.png)

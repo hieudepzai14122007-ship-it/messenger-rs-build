@@ -2,6 +2,7 @@
 
 mod chat_list;
 mod conversation;
+pub mod desktop;
 mod fonts;
 mod login;
 mod media;
@@ -59,6 +60,8 @@ pub struct App {
     pin: String,
     /// A newer version of the app, and where installing it stands.
     update: UpdateState,
+    /// Notifications, the tray, the unread badge, running in the background.
+    desktop: desktop::Desktop,
 }
 
 impl App {
@@ -66,10 +69,12 @@ impl App {
         cc: &eframe::CreationContext<'_>,
         tx: Sender<UiCommand>,
         rx: Receiver<UiEvent>,
+        launch: desktop::Launch,
     ) -> Self {
         fonts::install(&cc.egui_ctx);
         theme::install(&cc.egui_ctx);
         Self {
+            desktop: desktop::Desktop::new(&cc.egui_ctx, launch),
             ctx: cc.egui_ctx.clone(),
             tx,
             rx,
@@ -156,6 +161,8 @@ impl App {
                     ConnState::LoggedOut | ConnState::Failed(_) => {
                         self.reset_session();
                         self.login.stop_waiting();
+                        let ctx = self.ctx.clone();
+                        self.show_if_hidden(&ctx);
                     }
                     ConnState::Connected => {
                         self.login.clear_secrets();
@@ -182,6 +189,7 @@ impl App {
                 }
             }
             UiEvent::MessagesUpserted { thread, messages } => {
+                self.notify_new_messages(thread, &messages);
                 self.store.upsert_messages(thread, messages);
             }
             UiEvent::MessageRemoved { thread, id } => self.store.remove_message(thread, &id),
@@ -282,12 +290,15 @@ impl eframe::App for App {
         self.tx = std::sync::mpsc::channel().0;
     }
 
-    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events();
+        self.desktop_tick(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.handle_close_request(&ctx);
+        self.quit_shortcut(&ctx);
         self.check_fonts(&ctx);
         self.media.begin_frame();
         self.voice.begin_frame();
@@ -320,6 +331,7 @@ impl eframe::App for App {
                 } else {
                     self.main_ui(ui);
                     self.viewer_ui(&ctx);
+                    self.settings_dialog(&ctx);
                 }
             }
         }

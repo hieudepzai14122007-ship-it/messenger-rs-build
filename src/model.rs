@@ -21,6 +21,17 @@ pub struct ThreadSummary {
     /// server and are kept on this computer (the server keeps no history of them).
     pub encrypted: bool,
     pub picture_url: Option<String>,
+    /// Notifications for this chat are muted: 0 when not, -1 until unmuted,
+    /// otherwise until this time (ms since the epoch), as Messenger gives it.
+    #[serde(default)]
+    pub muted_until_ms: i64,
+}
+
+impl ThreadSummary {
+    /// Muted at `now_ms` (ms since the epoch).
+    pub fn is_muted(&self, now_ms: i64) -> bool {
+        self.muted_until_ms < 0 || self.muted_until_ms > now_ms
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

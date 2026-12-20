@@ -19,7 +19,7 @@ use anyhow::{Context, Result};
 
 use crate::proto::http::Cookies;
 
-pub(super) fn data_dir() -> Result<PathBuf> {
+pub(crate) fn data_dir() -> Result<PathBuf> {
     let dir = dirs::data_local_dir()
         .context("no data folder on this system")?
         .join("messenger-native");
@@ -46,7 +46,7 @@ pub fn make_private_dir(dir: &std::path::Path) {
 
 /// Write a file only the current user can read (0600 on Unix; on Windows the
 /// per-user AppData folder is already private).
-fn write_private(path: &PathBuf, data: &[u8]) -> Result<()> {
+pub(crate) fn write_private(path: &PathBuf, data: &[u8]) -> Result<()> {
     let tmp = path.with_extension("tmp");
     {
         let mut opts = fs::OpenOptions::new();

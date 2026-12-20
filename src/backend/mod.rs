@@ -6,7 +6,7 @@ mod encrypted;
 mod history;
 mod mapper;
 mod media;
-mod store;
+pub(crate) mod store;
 
 use std::sync::Arc;
 use std::time::Duration;
