@@ -53,6 +53,11 @@ impl Events {
         (Self { tx, ctx }, rx)
     }
 
+    /// Runs the UI's logic soon, to look at shared state again.
+    pub fn wake(&self) {
+        self.ctx.request_repaint();
+    }
+
     pub fn send(&self, event: DesktopEvent) {
         tracing::debug!(?event, "desktop event");
         if self.tx.send(event).is_ok() {

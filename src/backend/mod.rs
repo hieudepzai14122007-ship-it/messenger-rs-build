@@ -3,6 +3,8 @@
 
 pub mod demo;
 mod encrypted;
+/// Shown for an encrypted message that could not be read (yet).
+pub(crate) use encrypted::UNDECRYPTABLE_TEXT;
 mod history;
 mod mapper;
 mod media;

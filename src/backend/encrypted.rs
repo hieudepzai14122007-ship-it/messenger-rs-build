@@ -37,7 +37,7 @@ const MESSENGER_WEB_APP_ID: i64 = 2_220_391_788_200_892;
 const MAX_READ_IDS: usize = 50;
 
 /// Shown for a message this computer could not decrypt.
-pub(super) const UNDECRYPTABLE_TEXT: &str = "This encrypted message couldn't be read on this \
+pub(crate) const UNDECRYPTABLE_TEXT: &str = "This encrypted message couldn't be read on this \
      computer. It may have been sent before this computer was set up for encrypted chats.";
 
 /// What the Messenger page gives to start encrypted chats.

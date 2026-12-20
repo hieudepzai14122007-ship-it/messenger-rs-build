@@ -3,6 +3,7 @@
 //! closing to the tray, and the Settings dialog that turns these on and off.
 
 use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
 
 use egui::{Align, Color32, CornerRadius, FontId, Frame, Id, Margin, RichText, vec2};
 
@@ -12,6 +13,10 @@ use crate::desktop::prefs::Prefs;
 use crate::desktop::tray::Tray;
 use crate::desktop::{self, DesktopEvent, Events, autostart, badge, instance};
 use crate::model::{ChatMessage, ConnState, ThreadKey};
+
+/// Started with the computer while the panel's tray isn't up yet: how long to
+/// stay hidden waiting for it before showing the window after all.
+const TRAY_WAIT: Duration = Duration::from_secs(20);
 
 /// The window title; "(3) " goes in front with unread chats.
 pub const TITLE: &str = "Messenger (native)";
@@ -34,8 +39,15 @@ pub(super) struct Desktop {
     _instance: Option<instance::Primary>,
     start_hidden: bool,
     started: bool,
+    /// Hidden at start while no tray shows the icon yet: show the window if
+    /// none comes by then.
+    tray_deadline: Option<Instant>,
     /// The window is hidden in the tray (or minimized, where it can't hide).
     hidden: bool,
+    /// When it was hidden.
+    hidden_at: Option<Instant>,
+    /// Whether the window had the focus at the last tick (`None` before the first).
+    was_focused: Option<bool>,
     /// Closing for real: don't hide.
     quitting: bool,
     /// The unread count last shown, to change the title only when it changes.
@@ -66,7 +78,10 @@ impl Desktop {
             _instance: instance,
             start_hidden: launch.background,
             started: false,
+            tray_deadline: None,
             hidden: false,
+            hidden_at: None,
+            was_focused: None,
             quitting: false,
             shown_unread: None,
             settings_open: false,
@@ -79,10 +94,10 @@ impl Desktop {
         }
     }
 
-    /// Closing the window can keep the app running: there is a tray icon to
-    /// bring it back (or, on Wayland, the minimized window).
+    /// Closing the window can keep the app running: a tray shows the icon that
+    /// brings it back (or, on Wayland, the window is only minimized).
     pub fn can_run_in_background(&self) -> bool {
-        self.tray.is_some()
+        self.tray.as_ref().is_some_and(Tray::is_online)
     }
 }
 
@@ -91,11 +106,56 @@ impl App {
     pub(super) fn desktop_tick(&mut self, ctx: &egui::Context) {
         if !self.desktop.started {
             self.desktop.started = true;
-            if self.desktop.start_hidden && self.desktop.can_run_in_background() {
+            // Logged out: the login screen must be seen, tray or not.
+            let logged_out = matches!(
+                self.state,
+                Some(ConnState::LoggedOut | ConnState::Failed(_))
+            );
+            if self.desktop.start_hidden && self.desktop.tray.is_some() && !logged_out {
                 tracing::info!("starting in the background");
                 self.hide_window(ctx);
+                if !self.desktop.can_run_in_background() {
+                    self.desktop.tray_deadline = Some(Instant::now() + TRAY_WAIT);
+                    // A hidden window runs `logic` only when woken from
+                    // another thread: a delayed repaint asked for here would
+                    // not come.
+                    let events = self.desktop.events.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("tray-wait".into())
+                        .spawn(move || {
+                            std::thread::sleep(TRAY_WAIT + Duration::from_millis(100));
+                            events.wake();
+                        });
+                }
             }
         }
+        if let Some(deadline) = self.desktop.tray_deadline {
+            if self.desktop.can_run_in_background() || !self.desktop.hidden {
+                self.desktop.tray_deadline = None;
+            } else if Instant::now() >= deadline {
+                tracing::info!("no tray came up: showing the window");
+                self.desktop.tray_deadline = None;
+                self.show_window(ctx);
+            }
+        }
+        // Where hiding only minimizes (Wayland), the user brings the window back
+        // from the taskbar or dock, not through us: it is shown once it gets
+        // the focus. Only a change counts, and not right after hiding, while
+        // the window may still be getting or losing the focus it had.
+        let focused = ctx.input(|i| i.viewport().focused == Some(true));
+        let settled = self
+            .desktop
+            .hidden_at
+            .is_some_and(|at| at.elapsed() > Duration::from_secs(1));
+        if focused
+            && self.desktop.was_focused == Some(false)
+            && self.desktop.hidden
+            && settled
+            && !desktop::can_hide_window()
+        {
+            self.desktop.hidden = false;
+        }
+        self.desktop.was_focused = Some(focused);
         while let Ok(event) = self.desktop.rx.try_recv() {
             match event {
                 DesktopEvent::Show => self.show_window(ctx),
@@ -126,12 +186,14 @@ impl App {
         }
     }
 
-    /// Unread chats that are not muted.
+    /// Unread chats that are not muted. The chat open in the shown window
+    /// counts as read, as in the chat list.
     fn unread_unmuted(&self) -> usize {
         let now = text::now_ms();
+        let reading = self.selected.filter(|_| !self.desktop.hidden);
         self.store
             .threads()
-            .filter(|t| t.unread && !t.is_muted(now))
+            .filter(|t| t.unread && !t.is_muted(now) && Some(t.key) != reading)
             .count()
     }
 
@@ -194,7 +256,14 @@ impl App {
         if let Some(thread) = self.selected {
             self.stop_typing(thread);
         }
+        // The recording is only watched while the window shows: never keep the
+        // microphone on behind the user's back.
+        if self.voice.recording.is_some() {
+            self.voice.cancel_recording();
+            self.notice = Some(("Voice message discarded.".into(), Instant::now()));
+        }
         self.desktop.hidden = true;
+        self.desktop.hidden_at = Some(Instant::now());
         if desktop::can_hide_window() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         } else {
@@ -211,6 +280,7 @@ impl App {
 
     /// The session ended while the window was hidden: show the login screen.
     pub(super) fn show_if_hidden(&mut self, ctx: &egui::Context) {
+        self.desktop.start_hidden = false;
         if self.desktop.hidden {
             self.show_window(ctx);
         }
@@ -247,7 +317,13 @@ impl App {
         let alert = self.desktop.filter.check(
             store.thread(thread),
             messages,
-            |id| store.message(thread, id).is_some(),
+            // A placeholder for an encrypted message not decrypted yet doesn't
+            // count: its decrypted version (same id) is the news.
+            |id| {
+                store
+                    .message(thread, id)
+                    .is_some_and(|m| m.text != crate::backend::UNDECRYPTABLE_TEXT)
+            },
             situation,
         );
         if let Some(alert) = alert {
@@ -314,7 +390,7 @@ impl App {
                         "Keep running in the tray when the window is closed",
                     )
                     .on_disabled_hover_text(
-                        "This desktop has no tray (notification area) to keep the app in.",
+                        "No tray (notification area) shows the app's icon on this desktop.",
                     );
                 });
                 if !can_background {
@@ -369,7 +445,7 @@ impl App {
             if let Err(e) = autostart::set_enabled(after.start_on_login) {
                 self.notice = Some((
                     format!("Could not change starting with the computer: {e}"),
-                    std::time::Instant::now(),
+                    Instant::now(),
                 ));
             }
             self.desktop.prefs.start_on_login = autostart::is_enabled();

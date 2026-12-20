@@ -4,8 +4,9 @@
 //!
 //! Windows and macOS: `tray-icon`, made on the main thread (the UI's). Linux: a
 //! StatusNotifierItem over D-Bus (`ksni`), shown by KDE, Cinnamon, XFCE, and
-//! GNOME with the AppIndicator extension. Without one the tray is not there,
-//! and closing the window quits as before.
+//! GNOME with the AppIndicator extension. When there is none yet (at login the
+//! app can start before the panel) the item waits for one, and is reported
+//! offline until it comes.
 
 use super::{DesktopEvent, Events};
 
@@ -40,6 +41,11 @@ impl Tray {
         }
     }
 
+    /// A tray shows the icon now, so a hidden window can be brought back.
+    pub fn is_online(&self) -> bool {
+        self.inner.is_online()
+    }
+
     /// Keeps the menu's check item in step with the setting.
     pub fn set_notifications(&mut self, on: bool) {
         if on != self.notifications {
@@ -59,6 +65,9 @@ fn tooltip(unread: usize) -> String {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 mod platform {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use ksni::blocking::{Handle, TrayMethods};
     use ksni::menu::{CheckmarkItem, StandardItem};
 
@@ -69,6 +78,8 @@ mod platform {
         events: Events,
         unread: usize,
         notifications: bool,
+        /// A StatusNotifierWatcher (the panel's tray) has the item.
+        online: Arc<AtomicBool>,
     }
 
     impl ksni::Tray for SniTray {
@@ -106,6 +117,20 @@ mod platform {
             self.events.send(DesktopEvent::Show);
         }
 
+        fn watcher_online(&self) {
+            tracing::info!("tray available");
+            self.online.store(true, Ordering::SeqCst);
+            self.events.wake();
+        }
+
+        fn watcher_offline(&self, reason: ksni::OfflineReason) -> bool {
+            tracing::info!(?reason, "tray gone");
+            self.online.store(false, Ordering::SeqCst);
+            self.events.wake();
+            // Keep the item: it registers again when a tray comes back.
+            true
+        }
+
         fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
             vec![
                 StandardItem {
@@ -134,26 +159,46 @@ mod platform {
         }
     }
 
-    pub struct Inner(Handle<SniTray>);
+    pub struct Inner {
+        handle: Handle<SniTray>,
+        online: Arc<AtomicBool>,
+    }
 
     impl Inner {
         pub fn start(events: Events, notifications: bool) -> Result<Self, String> {
-            SniTray {
-                events,
+            let make = |online: &Arc<AtomicBool>| SniTray {
+                events: events.clone(),
                 unread: 0,
                 notifications,
-            }
-            .spawn()
-            .map(Inner)
-            .map_err(|e| e.to_string())
+                online: online.clone(),
+            };
+            let online = Arc::new(AtomicBool::new(true));
+            let handle = match make(&online).spawn() {
+                Ok(handle) => handle,
+                // A D-Bus session but no tray (yet): wait for one.
+                Err(e @ (ksni::Error::Watcher(_) | ksni::Error::WontShow)) => {
+                    tracing::info!(error = %e, "no tray yet; waiting for one");
+                    online.store(false, Ordering::SeqCst);
+                    make(&online)
+                        .assume_sni_available(true)
+                        .spawn()
+                        .map_err(|e| e.to_string())?
+                }
+                Err(e) => return Err(e.to_string()),
+            };
+            Ok(Self { handle, online })
+        }
+
+        pub fn is_online(&self) -> bool {
+            self.online.load(Ordering::SeqCst)
         }
 
         pub fn set_unread(&mut self, unread: usize) {
-            self.0.update(|t| t.unread = unread);
+            self.handle.update(|t| t.unread = unread);
         }
 
         pub fn set_notifications(&mut self, on: bool) {
-            self.0.update(|t| t.notifications = on);
+            self.handle.update(|t| t.notifications = on);
         }
     }
 }
@@ -231,6 +276,10 @@ mod platform {
                 icon,
                 notifications: check,
             })
+        }
+
+        pub fn is_online(&self) -> bool {
+            true
         }
 
         pub fn set_unread(&mut self, unread: usize) {

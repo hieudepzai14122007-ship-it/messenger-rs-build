@@ -321,7 +321,12 @@ pub fn restart_if_asked() {
     let Ok(exe) = exe() else {
         return;
     };
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // The user clicked Restart in the open window: the new copy shows its
+    // window even when this one was started hidden with the computer.
+    let args: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|a| a != crate::desktop::autostart::BACKGROUND_ARG)
+        .collect();
     if let Err(e) = std::process::Command::new(exe).args(args).spawn() {
         tracing::warn!(error = %e, "could not start the updated app");
     }

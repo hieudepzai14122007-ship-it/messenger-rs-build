@@ -63,7 +63,8 @@ impl Filter {
     }
 
     /// Messages just upserted into a chat (`thread`, when known), before the UI
-    /// stores them; `known` says whether the UI already has a message. Returns
+    /// stores them; `known` says whether the UI already has a message (an
+    /// undecryptable placeholder doesn't count). Returns
     /// the notification to show, if any: one per batch, for its newest new
     /// message.
     pub fn check(
@@ -75,6 +76,11 @@ impl Filter {
     ) -> Option<Alert> {
         let mut fresh: Vec<&ChatMessage> = Vec::new();
         for m in messages {
+            // An encrypted message not decrypted yet: its retry, under the same
+            // id, is the one to notify about.
+            if m.text == crate::backend::UNDECRYPTABLE_TEXT {
+                continue;
+            }
             let first_time = !known(&m.id) && self.remember(&m.id);
             if first_time
                 && !m.outgoing
@@ -495,6 +501,17 @@ mod tests {
             f.check(Some(&t), &[msg("a", START + 1, "x")], |_| false, now()),
             None
         );
+    }
+
+    #[test]
+    fn an_undecryptable_placeholder_waits_for_its_decrypted_version() {
+        let mut f = Filter::new(START);
+        let t = thread(false, 0);
+        let placeholder = msg("e1", START + 1, crate::backend::UNDECRYPTABLE_TEXT);
+        assert_eq!(f.check(Some(&t), &[placeholder], |_| false, now()), None);
+        let decrypted = msg("e1", START + 1, "the real text");
+        let a = f.check(Some(&t), &[decrypted], |_| false, now()).unwrap();
+        assert_eq!(a.body, "the real text");
     }
 
     #[test]
