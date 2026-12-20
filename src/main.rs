@@ -9,6 +9,7 @@
 
 mod audio;
 mod backend;
+mod desktop;
 mod e2ee;
 mod login_window;
 mod model;
@@ -40,13 +41,16 @@ fn main() -> eframe::Result {
         std::process::exit(login_window::run());
     }
     let mut mode = Mode::Real;
+    let mut background = false;
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
             "--demo" => mode = Mode::Demo,
+            desktop::autostart::BACKGROUND_ARG => background = true,
             "--demo-login" => mode = Mode::DemoLogin,
             "-h" | "--help" => {
                 println!(
-                    "Usage: messenger-native [--demo]\n\n  --demo   run with fake data (no network)\n\n\
+                    "Usage: messenger-native [--demo] [--background]\n\n  --demo         run with fake data (no network)\n  \
+                     --background   start hidden in the tray (used when starting with the computer)\n\n\
                      Logs go to stderr and to {}.\nSet MESSENGER_LOG (e.g. MESSENGER_LOG=debug) to change the log level.",
                     log_file_path()
                         .map(|p| p.display().to_string())
@@ -67,9 +71,19 @@ fn main() -> eframe::Result {
     );
     update::init();
 
+    // One copy at a time: a second one shows the first one's window and quits.
+    // The demo has no account to share, so it may run beside the real app.
+    let instance = match mode {
+        Mode::Real => match desktop::instance::claim() {
+            Some(primary) => primary,
+            None => return Ok(()),
+        },
+        Mode::Demo | Mode::DemoLogin => None,
+    };
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Messenger (native)")
+            .with_title(ui::desktop::TITLE)
             .with_app_id("messenger-native")
             .with_inner_size([1000.0, 700.0])
             .with_min_inner_size([640.0, 420.0]),
@@ -86,7 +100,11 @@ fn main() -> eframe::Result {
                 Mode::Demo => backend::demo::spawn(ctx),
                 Mode::DemoLogin => backend::demo::spawn_logged_out(ctx),
             };
-            Ok(Box::new(ui::App::new(cc, tx, rx)))
+            let launch = ui::desktop::Launch {
+                background,
+                instance,
+            };
+            Ok(Box::new(ui::App::new(cc, tx, rx, launch)))
         }),
     );
     // Let the backend save the cache and kept messages before the process ends.

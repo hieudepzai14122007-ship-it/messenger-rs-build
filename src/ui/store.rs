@@ -57,6 +57,10 @@ impl Store {
         !self.threads.is_empty()
     }
 
+    pub fn threads(&self) -> impl Iterator<Item = &ThreadSummary> {
+        self.threads.values()
+    }
+
     pub fn unread_count(&self) -> usize {
         self.threads.values().filter(|t| t.unread).count()
     }
@@ -328,6 +332,7 @@ mod tests {
             is_group: false,
             encrypted: false,
             picture_url: None,
+            muted_until_ms: 0,
         }
     }
 

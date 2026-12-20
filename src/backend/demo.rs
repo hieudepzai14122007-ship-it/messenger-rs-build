@@ -958,6 +958,7 @@ impl Demo {
                     is_group: spec.people.len() > 1,
                     encrypted: spec.encrypted,
                     picture_url: None,
+                    muted_until_ms: 0,
                 },
                 lang: spec.lang,
                 people,

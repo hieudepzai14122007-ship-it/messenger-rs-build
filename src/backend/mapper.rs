@@ -57,6 +57,7 @@ struct ThreadInput<'a> {
     last_activity_ms: i64,
     read_watermark_ms: i64,
     picture: &'a str,
+    mute_expire_time_ms: i64,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -160,7 +161,7 @@ const CACHED_CHATS_WITH_MESSAGES: usize = 60;
 /// Newest messages kept per chat in the cache.
 const CACHED_MESSAGES: usize = 40;
 /// Bumped when the cache's layout changes: an older cache is ignored.
-const CACHE_VERSION: u32 = 1;
+const CACHE_VERSION: u32 = 2;
 
 /// What the app keeps between runs so it opens with the chat list (names,
 /// pictures, previews) and the newest messages of recent chats, before
@@ -685,6 +686,7 @@ impl Mapper {
             is_group: !one_to_one,
             encrypted: is_encrypted_type(t.thread_type),
             picture_url: picture,
+            muted_until_ms: t.mute_expire_time_ms,
         };
         self.threads.insert(
             key,
@@ -821,6 +823,7 @@ impl Mapper {
                 last_activity_ms: th.last_activity_timestamp_ms,
                 read_watermark_ms: th.last_read_watermark_timestamp_ms,
                 picture: &th.thread_picture_url,
+                mute_expire_time_ms: th.mute_expire_time_ms,
             });
             changed_threads.insert(th.thread_key);
         }
@@ -833,6 +836,7 @@ impl Mapper {
                 last_activity_ms: th.last_activity_timestamp_ms,
                 read_watermark_ms: th.last_read_watermark_timestamp_ms,
                 picture: &th.thread_picture_url,
+                mute_expire_time_ms: th.mute_expire_time_ms,
             });
             changed_threads.insert(th.thread_key);
         }
@@ -841,6 +845,12 @@ impl Mapper {
                 row.summary.snippet = s.snippet.clone();
                 row.guessed_snippet = false;
                 changed_threads.insert(s.thread_key);
+            }
+        }
+        for m in &t.ls_update_thread_mute_setting {
+            if let Some(row) = self.threads.get_mut(&m.thread_key) {
+                row.summary.muted_until_ms = m.mute_expire_time_ms;
+                changed_threads.insert(m.thread_key);
             }
         }
         for n in &t.ls_sync_update_thread_name {
@@ -1386,6 +1396,7 @@ impl Mapper {
                 is_group,
                 encrypted: true,
                 picture_url: contact.picture,
+                muted_until_ms: 0,
             },
             own_name: String::new(),
             read_watermark_ms: 0,
