@@ -1,0 +1,252 @@
+//! What the user does to whole chats: mute, mark unread, delete, start a new
+//! one with someone found by a search, and drafts.
+
+use std::collections::HashSet;
+
+use super::{Backend, Internal, store};
+use crate::model::{Person, ThreadKey, UiEvent};
+use crate::proto::socket::now_ms;
+use crate::proto::table::LsInsertSearchResult;
+
+/// Shown when something needs the connection and there is none.
+const OFFLINE: &str = "Not connected to Messenger: try again once connected.";
+
+/// What came back from Messenger for a chat action.
+#[derive(Debug)]
+pub(super) enum Done {
+    Muted {
+        thread: ThreadKey,
+        /// The mute before, put back if this failed.
+        before: i64,
+        result: Result<(), String>,
+    },
+    Deleted {
+        thread: ThreadKey,
+        result: Result<(), String>,
+    },
+    PeopleFound {
+        query: String,
+        result: Result<Vec<Person>, String>,
+    },
+    ChatStartFailed(String),
+}
+
+/// The people a search found that a chat can be started with, each once (MX
+/// `SearchUsers`): one-to-one results that can be messaged.
+pub(super) fn people_from(rows: &[LsInsertSearchResult]) -> Vec<Person> {
+    let mut seen = HashSet::new();
+    rows.iter()
+        .filter(|r| {
+            let can_message =
+                r.can_viewer_message || (r.other_user_id != 0 && r.blocked_by_viewer_status == 0);
+            r.thread_type.is_one_to_one() && can_message
+        })
+        .filter_map(|r| {
+            let id = r.get_fbid();
+            (id != 0 && seen.insert(id)).then(|| Person {
+                id,
+                name: r.display_name.clone(),
+                picture_url: (!r.profile_pic_url.is_empty()).then(|| r.profile_pic_url.clone()),
+                detail: r.context_line.clone(),
+            })
+        })
+        .collect()
+}
+
+impl Backend {
+    /// Mute (or unmute) a chat. It shows at once and is put back if Messenger
+    /// refuses.
+    pub(super) fn mute(&mut self, thread: ThreadKey, until_ms: i64) {
+        let Some(client) = self.client().cloned() else {
+            return self.emit(UiEvent::Notice(OFFLINE.into()));
+        };
+        let Some((key, sync_group)) = self.mapper.request_key(thread) else {
+            return self.emit(UiEvent::Notice(
+                "This chat can't be muted from here yet.".into(),
+            ));
+        };
+        let before = self.mapper.thread(thread).map_or(0, |t| t.muted_until_ms);
+        if let Some(ev) = self.mapper.set_muted(thread, until_ms) {
+            self.emit(ev);
+        }
+        let tx = self.internal_tx.clone();
+        tokio::spawn(async move {
+            let result = client
+                .mute(key, sync_group, until_ms)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Internal::Chats(Done::Muted {
+                thread,
+                before,
+                result,
+            }));
+        });
+    }
+
+    /// Show a chat as unread again, on this computer.
+    pub(super) fn mark_unread(&mut self, thread: ThreadKey) {
+        if let Some(ev) = self.mapper.mark_unread(thread) {
+            self.emit(ev);
+        }
+    }
+
+    /// Delete a chat on Messenger; it leaves the list once Messenger says so.
+    pub(super) fn delete_thread(&mut self, thread: ThreadKey) {
+        let Some(client) = self.client().cloned() else {
+            return self.emit(UiEvent::Notice(OFFLINE.into()));
+        };
+        // An encrypted chat with no known Facebook key goes by its own key,
+        // as MX does.
+        let (key, sync_group) = self.mapper.request_key(thread).unwrap_or((thread, 1));
+        let tx = self.internal_tx.clone();
+        tokio::spawn(async move {
+            let result = client
+                .delete_thread(key, sync_group)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Internal::Chats(Done::Deleted { thread, result }));
+        });
+    }
+
+    pub(super) fn search_people(&mut self, query: String) {
+        let Some(client) = self.client().cloned() else {
+            return self.emit(UiEvent::PeopleFound {
+                query,
+                people: Err(OFFLINE.into()),
+            });
+        };
+        let tx = self.internal_tx.clone();
+        tokio::spawn(async move {
+            let result = client
+                .search_people(&query)
+                .await
+                .map(|rows| people_from(&rows))
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Internal::Chats(Done::PeopleFound { query, result }));
+        });
+    }
+
+    /// Open the chat with `person`: the one in the list, or a new one. A new
+    /// chat is encrypted when this computer can send encrypted messages, as
+    /// new one-to-one chats on Messenger are.
+    pub(super) fn start_chat(&mut self, person: Person) {
+        let key = person.id;
+        if self.mapper.thread(key).is_some() {
+            return self.emit(UiEvent::ChatStarted(key));
+        }
+        let Some(client) = self.client().cloned() else {
+            return self.emit(UiEvent::Notice(OFFLINE.into()));
+        };
+        let encrypted = self.e2ee_client().is_some();
+        let ev = self.mapper.start_chat(&person, encrypted, now_ms());
+        self.emit(ev);
+        self.emit(UiEvent::ChatStarted(key));
+        let tx = self.internal_tx.clone();
+        tokio::spawn(async move {
+            if let Err(e) = client.start_chat(key, encrypted).await {
+                let _ = tx.send(Internal::Chats(Done::ChatStartFailed(format!("{e:#}"))));
+            }
+        });
+    }
+
+    pub(super) fn set_draft(&mut self, thread: ThreadKey, text: String) {
+        if self.mapper.set_draft(thread, text) {
+            self.cache_dirty.set(true);
+        }
+    }
+
+    pub(super) fn on_chats(&mut self, done: Done) {
+        match done {
+            Done::Muted {
+                thread,
+                before,
+                result: Err(e),
+            } => {
+                tracing::warn!(thread, error = %e, "mute failed");
+                if let Some(ev) = self.mapper.set_muted(thread, before) {
+                    self.emit(ev);
+                }
+                self.emit(UiEvent::Notice("Could not change the chat's mute.".into()));
+            }
+            Done::Muted { .. } => {}
+            Done::Deleted {
+                thread,
+                result: Ok(()),
+            } => {
+                let encrypted = self.is_encrypted(thread);
+                if let Some(ev) = self.mapper.remove_thread(thread) {
+                    self.emit(ev);
+                }
+                if encrypted {
+                    self.kept.forget(thread);
+                    if let Err(e) = store::delete_e2ee_history(thread) {
+                        tracing::warn!(thread, error = %e, "could not delete the chat's messages");
+                    }
+                }
+            }
+            Done::Deleted {
+                thread,
+                result: Err(e),
+            } => {
+                tracing::warn!(thread, error = %e, "delete failed");
+                self.emit(UiEvent::Notice("Could not delete the chat.".into()));
+            }
+            Done::PeopleFound { query, result } => {
+                if let Err(e) = &result {
+                    tracing::warn!(error = %e, "people search failed");
+                }
+                self.emit(UiEvent::PeopleFound {
+                    query,
+                    people: result.map_err(|_| "The search failed.".to_string()),
+                });
+            }
+            Done::ChatStartFailed(e) => {
+                tracing::warn!(error = %e, "starting the chat failed");
+                self.emit(UiEvent::Notice(
+                    "Messenger did not start the chat: your first message may not arrive.".into(),
+                ));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::table::{SearchType, ThreadType};
+
+    fn result(id: &str, other: i64, kind: ThreadType, can_message: bool) -> LsInsertSearchResult {
+        LsInsertSearchResult {
+            result_id: id.into(),
+            other_user_id: other,
+            thread_type: kind,
+            type_: SearchType::CONTACT,
+            display_name: format!("Person {id}"),
+            profile_pic_url: String::new(),
+            context_line: "Friends".into(),
+            can_viewer_message: can_message,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn people_are_one_to_one_results_that_can_be_messaged_once_each() {
+        let rows = vec![
+            result("10", 0, ThreadType::ONE_TO_ONE, true),
+            // The same person again, from another section.
+            result("10", 0, ThreadType::ONE_TO_ONE, true),
+            // A group is not a person.
+            result("20", 0, ThreadType::GROUP_THREAD, true),
+            // Can't be messaged, and not reachable through other_user_id.
+            result("30", 0, ThreadType::ONE_TO_ONE, false),
+            // Reachable: other_user_id set and not blocked.
+            result("x", 40, ThreadType::ONE_TO_ONE, false),
+        ];
+        let people = people_from(&rows);
+        let ids: Vec<i64> = people.iter().map(|p| p.id).collect();
+        assert_eq!(ids, [10, 40]);
+        assert_eq!(people[0].name, "Person 10");
+        assert_eq!(people[0].picture_url, None);
+        assert_eq!(people[0].detail, "Friends");
+    }
+}

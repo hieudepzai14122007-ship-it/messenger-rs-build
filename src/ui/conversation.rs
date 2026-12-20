@@ -94,6 +94,8 @@ pub struct ThreadView {
     pub(super) replying_to: Option<ReplyTo>,
     /// Editing one of our messages: its id, and the draft to put back afterwards.
     editing: Option<(String, String)>,
+    /// The draft as the backend last heard it (kept with the cache).
+    saved_draft: String,
     /// Search in this chat (Ctrl+F).
     pub(super) search: Option<Search>,
     /// Scroll this message into view on the next frame.
@@ -153,6 +155,33 @@ impl ThreadView {
         self.draft = m.text.clone();
         self.focus_composer = true;
         self.cursor_to_end = true;
+    }
+
+    /// The chat's draft: while a message is being edited, the text put aside
+    /// for it (the edited text is not a draft).
+    pub(super) fn kept_draft(&self) -> &str {
+        match &self.editing {
+            Some((_, saved)) => saved,
+            None => &self.draft,
+        }
+    }
+
+    /// The draft, if it changed since the last call.
+    pub(super) fn take_draft_change(&mut self) -> Option<String> {
+        if self.kept_draft() == self.saved_draft {
+            return None;
+        }
+        self.saved_draft = self.kept_draft().to_string();
+        Some(self.saved_draft.clone())
+    }
+
+    /// A draft kept from the last run; what was typed since wins.
+    pub(super) fn restore_draft(&mut self, text: String) {
+        if self.draft.is_empty() && self.editing.is_none() {
+            self.draft = text.clone();
+            self.cursor_to_end = true;
+        }
+        self.saved_draft = text;
     }
 
     /// Leave edit mode and put the earlier draft back.

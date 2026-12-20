@@ -1,11 +1,13 @@
 //! egui user interface. Talks to the backend only through `UiCommand` / `UiEvent`.
 
 mod chat_list;
+mod chats;
 mod conversation;
 pub mod desktop;
 mod fonts;
 mod login;
 mod media;
+mod new_chat;
 mod reactions;
 mod search;
 mod settings;
@@ -62,6 +64,10 @@ pub struct App {
     update: UpdateState,
     /// Notifications, the tray, the unread badge, running in the background.
     desktop: desktop::Desktop,
+    /// The "New message" dialog, while open.
+    new_chat: Option<new_chat::NewChat>,
+    /// A chat waiting for the "delete this chat?" answer.
+    confirm_delete: Option<ThreadKey>,
 }
 
 impl App {
@@ -95,6 +101,8 @@ impl App {
             history: HistoryState::Unavailable,
             pin: String::new(),
             update: UpdateState::None,
+            new_chat: None,
+            confirm_delete: None,
         }
     }
 
@@ -137,6 +145,8 @@ impl App {
         self.views.clear();
         self.selected = None;
         self.confirm_logout = false;
+        self.new_chat = None;
+        self.confirm_delete = None;
         self.viewer = None;
         self.voice.reset();
     }
@@ -183,6 +193,13 @@ impl App {
                 self.state = Some(state);
             }
             UiEvent::Me { user_id, name } => self.store.me = Some((user_id, name)),
+            UiEvent::PeopleFound { query, people } => {
+                if let Some(dialog) = &mut self.new_chat {
+                    dialog.answer(&query, people);
+                }
+            }
+            UiEvent::ChatStarted(key) => self.chat_started(key),
+            UiEvent::Drafts(drafts) => self.restore_drafts(drafts),
             UiEvent::Update(update) => self.update = update,
             UiEvent::ThreadsUpserted(threads) => self.store.upsert_threads(threads),
             UiEvent::ThreadRemoved(key) => {
@@ -335,6 +352,9 @@ impl eframe::App for App {
                     self.main_ui(ui);
                     self.viewer_ui(&ctx);
                     self.settings_dialog(&ctx);
+                    self.delete_dialog(&ctx);
+                    self.new_chat_dialog(&ctx);
+                    self.sync_drafts();
                 }
             }
         }

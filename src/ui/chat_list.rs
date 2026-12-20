@@ -1,10 +1,12 @@
 //! Left panel: search box and the list of chats.
 
+use egui::text::LayoutJob;
 use egui::{
-    CornerRadius, FontId, Frame, Key, KeyboardShortcut, Margin, Modifiers, RichText, Sense,
-    TextEdit, pos2, vec2,
+    Align, CornerRadius, FontId, Frame, Key, KeyboardShortcut, Layout, Margin, Modifiers, RichText,
+    Sense, TextEdit, TextFormat, pos2, vec2,
 };
 
+use super::chats::{RowAction, chat_menu};
 use super::{App, fonts, text, theme, widgets};
 
 const ROW_HEIGHT: f32 = 68.0;
@@ -39,7 +41,15 @@ impl App {
                     if unread > 0 {
                         ui.label(super::weak(format!("{unread} unread"), ui.ctx()));
                     }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        self.new_chat_button(ui);
+                    });
                 });
+                if ui.input_mut(|i| {
+                    i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::N))
+                }) {
+                    self.new_chat = Some(super::new_chat::NewChat::default());
+                }
                 ui.add_space(6.0);
                 let search_id = egui::Id::unique("chat_search");
                 // Ctrl+F searches the open chat (if it can be searched); Ctrl+K
@@ -102,25 +112,37 @@ impl App {
                     });
                 }
                 for key in keys {
-                    if self.chat_row(ui, key, now, &p) {
-                        self.select_thread(key);
+                    if let Some(action) = self.chat_row(ui, key, now, &p) {
+                        self.row_action(key, action);
                     }
                 }
                 ui.add_space(8.0);
             });
     }
 
-    /// One chat in the list. Returns true when clicked.
-    fn chat_row(&self, ui: &mut egui::Ui, key: i64, now: i64, p: &theme::Palette) -> bool {
-        let Some(t) = self.store.thread(key) else {
-            return false;
-        };
+    /// One chat in the list: what was done to it (a click opens it; a right
+    /// click opens its menu).
+    fn chat_row(
+        &self,
+        ui: &mut egui::Ui,
+        key: i64,
+        now: i64,
+        p: &theme::Palette,
+    ) -> Option<RowAction> {
+        let t = self.store.thread(key)?;
         let selected = self.selected == Some(key);
         let unread = t.unread && !selected;
+        let muted = t.is_muted(now);
         let width = ui.available_width();
         let (rect, response) = ui.allocate_exact_size(vec2(width, ROW_HEIGHT), Sense::click());
+        let mut action = response.clicked().then_some(RowAction::Open);
+        response.context_menu(|ui| {
+            if let Some(picked) = chat_menu(ui, t, unread, now) {
+                action = Some(picked);
+            }
+        });
         if !ui.is_rect_visible(rect) {
-            return response.clicked();
+            return action;
         }
         let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
 
@@ -156,7 +178,9 @@ impl App {
         let time_w = time_galley.size().x;
         painter.galley(time_pos, time_galley, time_color);
         if unread {
-            painter.circle_filled(pos2(right - 5.0, line2_y), 5.0, p.accent);
+            // Grey for a muted chat, as Messenger does.
+            let dot = if muted { p.text_weak } else { p.accent };
+            painter.circle_filled(pos2(right - 5.0, line2_y), 5.0, dot);
         }
 
         // Name (+ lock for E2EE chats).
@@ -166,7 +190,8 @@ impl App {
             FontId::proportional(15.0)
         };
         let lock_w = if t.encrypted { 16.0 } else { 0.0 };
-        let name_max = (right - time_w - 10.0 - text_left - lock_w).max(10.0);
+        let muted_w = if muted { 18.0 } else { 0.0 };
+        let name_max = (right - time_w - 10.0 - text_left - lock_w - muted_w).max(10.0);
         let name_galley = widgets::one_line(ui, &t.name, name_font, p.text, name_max);
         let name_size = name_galley.size();
         painter.galley(
@@ -182,6 +207,14 @@ impl App {
                 p.text_weak,
             );
         }
+        if muted {
+            widgets::muted_icon(
+                &painter,
+                pos2(text_left + name_size.x + lock_w + 10.0, line1_y),
+                12.0,
+                p.text_weak,
+            );
+        }
 
         // Snippet.
         let (snippet_font, snippet_color) = if unread {
@@ -190,7 +223,11 @@ impl App {
             (FontId::proportional(13.5), p.text_weak)
         };
         let snippet_max = (right - text_left - if unread { 18.0 } else { 0.0 }).max(10.0);
-        let snippet = widgets::one_line(ui, &t.snippet, snippet_font, snippet_color, snippet_max);
+        let draft = (!selected).then(|| self.draft_of(key)).flatten();
+        let snippet = match draft {
+            Some(draft) => draft_line(ui, draft, p, snippet_max),
+            None => widgets::one_line(ui, &t.snippet, snippet_font, snippet_color, snippet_max),
+        };
         let snippet_h = snippet.size().y;
         painter.galley(
             pos2(text_left, line2_y - snippet_h / 2.0),
@@ -198,6 +235,29 @@ impl App {
             snippet_color,
         );
 
-        response.clicked()
+        action
     }
+}
+
+/// "Draft: <its first line>", on one line, for a chat with text not sent yet.
+fn draft_line(
+    ui: &egui::Ui,
+    draft: &str,
+    p: &theme::Palette,
+    max_width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let first = draft.trim().lines().next().unwrap_or_default();
+    let mut job = LayoutJob::default();
+    job.append(
+        "Draft: ",
+        0.0,
+        TextFormat::simple(FontId::new(13.5, fonts::bold()), p.error),
+    );
+    job.append(
+        first,
+        0.0,
+        TextFormat::simple(FontId::proportional(13.5), p.text_weak),
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_width.max(1.0));
+    ui.painter().layout_job(job)
 }

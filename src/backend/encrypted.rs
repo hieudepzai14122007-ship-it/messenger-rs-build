@@ -179,6 +179,13 @@ pub(super) struct Kept {
     last_write: Option<tokio::task::JoinHandle<()>>,
 }
 
+impl Kept {
+    /// The chat was deleted: nothing of it is left to write.
+    pub(super) fn forget(&mut self, thread: ThreadKey) {
+        self.dirty.remove(&thread);
+    }
+}
+
 struct Cat {
     token: String,
     /// Unix seconds; 0 when unknown.
@@ -854,7 +861,7 @@ impl Backend {
     }
 
     /// The encrypted-chat client, when connected.
-    fn e2ee_client(&self) -> Option<Client> {
+    pub(super) fn e2ee_client(&self) -> Option<Client> {
         self.session
             .as_ref()
             .and_then(|s| s.encrypted.as_ref())
@@ -1142,12 +1149,13 @@ impl Backend {
     /// An encrypted chat was opened: tell the others what we read.
     pub(super) fn open_encrypted(&mut self, thread: ThreadKey) {
         let unread = self.mapper.unread_from_others(thread);
-        if unread.is_empty() {
-            return;
-        }
+        // Shown read even with no receipt to send (a chat marked unread here).
         let read_to = self.mapper.thread(thread).map_or(0, |t| t.last_activity_ms);
         if let Some(ev) = self.mapper.mark_read(thread, read_to) {
             self.emit(ev);
+        }
+        if unread.is_empty() {
+            return;
         }
         let Some(client) = self.e2ee_client() else {
             return;

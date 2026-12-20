@@ -258,6 +258,67 @@ pub fn gear_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
     }
 }
 
+/// A pencil writing on a sheet (the "new chat" button), `size` points across.
+pub fn compose_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    let r = size / 2.0;
+    let stroke = Stroke::new(size * 0.11, color);
+    // The sheet: a square open at its top right, where the pencil is.
+    let (l, t, rt, b) = (
+        center.x - r * 0.85,
+        center.y - r * 0.6,
+        center.x + r * 0.6,
+        center.y + r * 0.85,
+    );
+    painter.line_segment([pos2(center.x - r * 0.05, t), pos2(l, t)], stroke);
+    painter.line_segment([pos2(l, t), pos2(l, b)], stroke);
+    painter.line_segment([pos2(l, b), pos2(rt, b)], stroke);
+    painter.line_segment([pos2(rt, b), pos2(rt, center.y + r * 0.05)], stroke);
+    // The pencil, from its tip in the sheet to the top right corner.
+    let tip = center + vec2(-r * 0.2, r * 0.2);
+    let end = center + vec2(r * 0.9, -r * 0.9);
+    painter.line_segment([tip, end], Stroke::new(size * 0.17, color));
+}
+
+/// A bell with a slash (notifications muted), `size` points across.
+pub fn muted_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    let r = size / 2.0;
+    let stroke = Stroke::new(size * 0.12, color);
+    // Dome and sides.
+    let top = center + vec2(0.0, -r * 0.45);
+    painter.circle_stroke(top + vec2(0.0, r * 0.2), r * 0.42, stroke);
+    painter.line_segment(
+        [
+            center + vec2(-r * 0.42, -r * 0.05),
+            center + vec2(-r * 0.6, r * 0.5),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            center + vec2(r * 0.42, -r * 0.05),
+            center + vec2(r * 0.6, r * 0.5),
+        ],
+        stroke,
+    );
+    // Rim and clapper.
+    painter.line_segment(
+        [
+            center + vec2(-r * 0.75, r * 0.5),
+            center + vec2(r * 0.75, r * 0.5),
+        ],
+        stroke,
+    );
+    painter.circle_filled(center + vec2(0.0, r * 0.78), r * 0.16, color);
+    // The slash.
+    painter.line_segment(
+        [
+            center + vec2(-r * 0.9, -r * 0.9),
+            center + vec2(r * 0.9, r * 0.9),
+        ],
+        Stroke::new(size * 0.12, color),
+    );
+}
+
 /// Three dots in a row (the "more" button), `size` points across.
 pub fn dots_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
     for i in -1..=1 {

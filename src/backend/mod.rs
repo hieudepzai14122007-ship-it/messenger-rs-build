@@ -1,6 +1,7 @@
 //! Backend: runs the protocol on a tokio runtime in a background thread and talks
 //! to the UI through two channels of `model` types.
 
+mod chats;
 pub mod demo;
 mod encrypted;
 /// Shown for an encrypted message that could not be read (yet).
@@ -194,6 +195,8 @@ enum Internal {
     },
     /// Time to write the changed encrypted chats to disk.
     SaveKept,
+    /// A chat action (mute, delete, search, new chat) came back.
+    Chats(chats::Done),
     /// From restoring encrypted chat history (`session` drops stale answers).
     History {
         session: u64,
@@ -537,6 +540,10 @@ impl Backend {
             return;
         };
         let Some(client) = self.client().cloned() else {
+            // Offline: Messenger can't be told, but a mark made here ends.
+            if let Some(ev) = self.mapper.mark_read(thread, 0) {
+                self.emit(ev);
+            }
             return;
         };
         if let Some(ev) = self.mapper.mark_read(thread, ts) {
@@ -731,6 +738,12 @@ impl Backend {
                 self.mark_read(thread);
             }
             UiCommand::MarkRead { thread } => self.mark_read(thread),
+            UiCommand::MarkUnread { thread } => self.mark_unread(thread),
+            UiCommand::Mute { thread, until_ms } => self.mute(thread, until_ms),
+            UiCommand::DeleteThread { thread } => self.delete_thread(thread),
+            UiCommand::SearchPeople { query } => self.search_people(query),
+            UiCommand::StartChat { person } => self.start_chat(person),
+            UiCommand::SetDraft { thread, text } => self.set_draft(thread, text),
             UiCommand::LoadOlder { thread } => {
                 if self.is_encrypted(thread) {
                     // Older messages come from the backup, once restored.
@@ -1089,6 +1102,7 @@ impl Backend {
 
     fn on_internal(&mut self, ev: Internal) {
         match ev {
+            Internal::Chats(done) => self.on_chats(done),
             Internal::UpdateChecked { found, asked } => match found {
                 Ok(Some(release)) => {
                     if self.updating {

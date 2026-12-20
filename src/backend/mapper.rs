@@ -4,8 +4,8 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::model::{
-    AttachmentKind, AttachmentSummary, ChatMessage, ReadReceipt, ReplyTo, ThreadKey, ThreadSummary,
-    UiEvent,
+    AttachmentKind, AttachmentSummary, ChatMessage, Person, ReadReceipt, ReplyTo, ThreadKey,
+    ThreadSummary, UiEvent,
 };
 use crate::proto::table::LsTable;
 
@@ -70,6 +70,26 @@ struct ThreadRow {
     thread_type: i64,
     /// The preview was taken from our messages, not given by the server.
     guessed_snippet: bool,
+    /// Marked unread here (Messenger has no such mark): unread until read.
+    #[serde(default)]
+    marked_unread: bool,
+}
+
+impl ThreadRow {
+    fn refresh_unread(&mut self) {
+        self.summary.unread =
+            self.marked_unread || self.summary.last_activity_ms > self.read_watermark_ms;
+    }
+
+    /// Read up to `ms` (here or on another device): a newer read also ends a
+    /// mark as unread.
+    fn read_to(&mut self, ms: i64) {
+        if ms > self.read_watermark_ms {
+            self.read_watermark_ms = ms;
+            self.marked_unread = false;
+        }
+        self.refresh_unread();
+    }
 }
 
 /// The message columns the UI needs, from any kind of message row.
@@ -152,6 +172,8 @@ pub struct Mapper {
     /// Stale chats whose newest page was asked for: the next messages for
     /// them replace the cached ones.
     refreshing: HashSet<ThreadKey>,
+    /// Text typed in a chat and not sent yet.
+    drafts: HashMap<ThreadKey, String>,
 }
 
 /// Chats kept in the cache, newest first.
@@ -161,7 +183,7 @@ const CACHED_CHATS_WITH_MESSAGES: usize = 60;
 /// Newest messages kept per chat in the cache.
 const CACHED_MESSAGES: usize = 40;
 /// Bumped when the cache's layout changes: an older cache is ignored.
-const CACHE_VERSION: u32 = 2;
+const CACHE_VERSION: u32 = 3;
 
 /// What the app keeps between runs so it opens with the chat list (names,
 /// pictures, previews) and the newest messages of recent chats, before
@@ -179,6 +201,7 @@ pub struct Snapshot {
     receipts: HashMap<ThreadKey, HashMap<i64, i64>>,
     hybrid: HashMap<ThreadKey, ThreadKey>,
     wa_types: HashMap<ThreadKey, i64>,
+    drafts: HashMap<ThreadKey, String>,
 }
 
 impl Snapshot {
@@ -264,6 +287,7 @@ impl Mapper {
                 .filter(|(k, _)| keys.contains(k))
                 .map(|(k, v)| (*k, *v))
                 .collect(),
+            drafts: self.drafts.clone(),
         }
     }
 
@@ -279,6 +303,7 @@ impl Mapper {
         m.hybrid = s.hybrid;
         m.wa_types = s.wa_types;
         m.has_more_before = s.has_more_before;
+        m.drafts = s.drafts;
         for t in s.threads {
             m.threads.insert(t.summary.key, t);
         }
@@ -300,6 +325,12 @@ impl Mapper {
             m.threads.values().map(|t| t.summary.clone()).collect();
         summaries.sort_by_key(|t| std::cmp::Reverse(t.last_activity_ms));
         let mut events = vec![UiEvent::ThreadsUpserted(summaries)];
+        if !m.drafts.is_empty() {
+            let mut drafts: Vec<(ThreadKey, String)> =
+                m.drafts.iter().map(|(k, d)| (*k, d.clone())).collect();
+            drafts.sort_unstable();
+            events.push(UiEvent::Drafts(drafts));
+        }
         let mut keys: Vec<ThreadKey> = m.messages.keys().copied().collect();
         keys.sort_unstable();
         for thread in keys {
@@ -673,6 +704,7 @@ impl Mapper {
         // their messages.
         let old = self.threads.get(&key);
         let guessed = t.snippet.is_empty() && old.is_some_and(|r| r.guessed_snippet);
+        let marked_unread = old.is_some_and(|r| r.marked_unread);
         let snippet = match old {
             Some(r) if guessed => r.summary.snippet.clone(),
             _ => t.snippet.to_string(),
@@ -682,7 +714,7 @@ impl Mapper {
             name,
             snippet,
             last_activity_ms: t.last_activity_ms,
-            unread: t.last_activity_ms > t.read_watermark_ms,
+            unread: marked_unread || t.last_activity_ms > t.read_watermark_ms,
             is_group: !one_to_one,
             encrypted: is_encrypted_type(t.thread_type),
             picture_url: picture,
@@ -696,6 +728,7 @@ impl Mapper {
                 read_watermark_ms: t.read_watermark_ms,
                 thread_type: t.thread_type,
                 guessed_snippet: guessed,
+                marked_unread,
             },
         );
     }
@@ -864,10 +897,7 @@ impl Mapper {
         }
         for r in &t.ls_mark_thread_read {
             if let Some(row) = self.threads.get_mut(&r.thread_key) {
-                row.read_watermark_ms = row
-                    .read_watermark_ms
-                    .max(r.last_read_watermark_timestamp_ms);
-                row.summary.unread = row.summary.last_activity_ms > row.read_watermark_ms;
+                row.read_to(r.last_read_watermark_timestamp_ms);
                 changed_threads.insert(r.thread_key);
             }
         }
@@ -882,8 +912,7 @@ impl Mapper {
                 }
             } else if let Some(row) = self.threads.get_mut(&r.thread_key) {
                 // Our own read receipt from another device.
-                row.read_watermark_ms = row.read_watermark_ms.max(r.read_watermark_timestamp_ms);
-                row.summary.unread = row.summary.last_activity_ms > row.read_watermark_ms;
+                row.read_to(r.read_watermark_timestamp_ms);
                 changed_threads.insert(r.thread_key);
             }
         }
@@ -999,9 +1028,9 @@ impl Mapper {
                     row.summary.snippet = m.text.to_string();
                 }
                 if outgoing {
-                    row.read_watermark_ms = row.read_watermark_ms.max(m.timestamp_ms);
+                    row.read_to(m.timestamp_ms);
                 }
-                row.summary.unread = row.summary.last_activity_ms > row.read_watermark_ms;
+                row.refresh_unread();
                 changed_threads.insert(m.thread_key);
             }
         }
@@ -1403,6 +1432,7 @@ impl Mapper {
             // Messenger's encrypted one-to-one and group thread types.
             thread_type: if is_group { 16 } else { 15 },
             guessed_snippet: false,
+            marked_unread: false,
         });
         let mut changed = false;
         // The chat list may know this chat as an unencrypted one (from before
@@ -1419,9 +1449,9 @@ impl Mapper {
             row.summary.snippet = snippet_of(&msg);
             row.guessed_snippet = false;
             if msg.outgoing {
-                row.read_watermark_ms = row.read_watermark_ms.max(msg.timestamp_ms);
+                row.read_to(msg.timestamp_ms);
             }
-            row.summary.unread = row.summary.last_activity_ms > row.read_watermark_ms;
+            row.refresh_unread();
             changed = true;
         } else if row.summary.snippet.is_empty() || row.guessed_snippet {
             // An older message (restored from the backup): the chat list has no
@@ -1493,12 +1523,98 @@ impl Mapper {
         let row = self.threads.get_mut(&thread)?;
         let was_unread = row.summary.unread;
         row.read_watermark_ms = row.read_watermark_ms.max(ms);
-        row.summary.unread = row.summary.last_activity_ms > row.read_watermark_ms;
+        row.marked_unread = false;
+        row.refresh_unread();
         (was_unread != row.summary.unread)
             .then(|| UiEvent::ThreadsUpserted(vec![row.summary.clone()]))
     }
 
     /// The others' messages we have not read yet: (sender, id), oldest first.
+    /// Show a chat as unread until it is read (kept on this computer only).
+    pub fn mark_unread(&mut self, thread: ThreadKey) -> Option<UiEvent> {
+        let row = self.threads.get_mut(&thread)?;
+        if row.summary.unread {
+            return None;
+        }
+        row.marked_unread = true;
+        row.refresh_unread();
+        Some(UiEvent::ThreadsUpserted(vec![row.summary.clone()]))
+    }
+
+    /// The chat's mute changed (see `ThreadSummary::muted_until_ms`).
+    pub fn set_muted(&mut self, thread: ThreadKey, until_ms: i64) -> Option<UiEvent> {
+        let row = self.threads.get_mut(&thread)?;
+        if row.summary.muted_until_ms == until_ms {
+            return None;
+        }
+        row.summary.muted_until_ms = until_ms;
+        Some(UiEvent::ThreadsUpserted(vec![row.summary.clone()]))
+    }
+
+    /// The Facebook key that names this chat in Messenger's requests, and the
+    /// sync group of those requests: an encrypted chat goes by the Facebook key
+    /// of its hybrid row in group 95 (MX `HandleMute`), when one is known.
+    pub fn request_key(&self, thread: ThreadKey) -> Option<(ThreadKey, i64)> {
+        let row = self.threads.get(&thread)?;
+        if !row.summary.encrypted {
+            return Some((thread, 1));
+        }
+        self.hybrid
+            .iter()
+            .find(|(_, own)| **own == thread)
+            .map(|(fb, _)| (*fb, 95))
+    }
+
+    /// The chat was deleted: forget it and its messages.
+    pub fn remove_thread(&mut self, thread: ThreadKey) -> Option<UiEvent> {
+        self.threads.remove(&thread)?;
+        self.messages.remove(&thread);
+        self.drafts.remove(&thread);
+        self.stale.remove(&thread);
+        self.hybrid.retain(|_, own| *own != thread);
+        Some(UiEvent::ThreadRemoved(thread))
+    }
+
+    /// A new one-to-one chat with someone found by a search, shown until
+    /// Messenger sends its row (which then replaces this one). Encrypted when
+    /// it was started as an encrypted chat.
+    pub fn start_chat(&mut self, person: &Person, encrypted: bool, now_ms: i64) -> UiEvent {
+        let key = person.id;
+        let row = self.threads.entry(key).or_insert_with(|| ThreadRow {
+            summary: ThreadSummary {
+                key,
+                name: person.name.clone(),
+                snippet: String::new(),
+                last_activity_ms: now_ms,
+                unread: false,
+                is_group: false,
+                encrypted,
+                picture_url: person.picture_url.clone(),
+                muted_until_ms: 0,
+            },
+            own_name: String::new(),
+            read_watermark_ms: now_ms,
+            // `ENCRYPTED_OVER_WA_ONE_TO_ONE`, or `ONE_TO_ONE`.
+            thread_type: if encrypted { 15 } else { 1 },
+            guessed_snippet: false,
+            marked_unread: false,
+        });
+        UiEvent::ThreadsUpserted(vec![row.summary.clone()])
+    }
+
+    /// Keep (or, empty, forget) the text typed in a chat and not sent yet.
+    /// True when it changed.
+    pub fn set_draft(&mut self, thread: ThreadKey, text: String) -> bool {
+        if text.trim().is_empty() {
+            return self.drafts.remove(&thread).is_some();
+        }
+        if self.drafts.get(&thread) == Some(&text) {
+            return false;
+        }
+        self.drafts.insert(thread, text);
+        true
+    }
+
     pub fn unread_from_others(&self, thread: ThreadKey) -> Vec<(i64, String)> {
         let Some(row) = self.threads.get(&thread) else {
             return Vec::new();
@@ -2561,5 +2677,122 @@ mod tests {
         m.reconnected(ME + 1);
         assert!(m.thread(BOB).is_none(), "another account starts empty");
         assert_eq!(m.me(), ME + 1);
+    }
+
+    #[test]
+    fn a_chat_marked_unread_stays_so_until_it_is_read() {
+        let mut m = Mapper::new(ME);
+        m.apply(&thread(BOB, ThreadType::ONE_TO_ONE, "", 100, 100));
+        assert!(!m.thread(BOB).unwrap().unread);
+        assert!(matches!(
+            m.mark_unread(BOB),
+            Some(UiEvent::ThreadsUpserted(_))
+        ));
+        assert!(m.thread(BOB).unwrap().unread);
+        assert!(m.mark_unread(BOB).is_none(), "already unread");
+
+        // Messenger sends the row again with the same read position: still unread.
+        m.apply(&thread(BOB, ThreadType::ONE_TO_ONE, "", 100, 100));
+        assert!(m.thread(BOB).unwrap().unread);
+        // ... and the mark is kept in the cache.
+        let (mut m, _) = Mapper::from_snapshot(through_disk(&m)).unwrap();
+        assert!(m.thread(BOB).unwrap().unread);
+
+        // Read on another device, later than before: the mark ends.
+        let mut t = LsTable::default();
+        t.ls_mark_thread_read.push(LsMarkThreadRead {
+            thread_key: BOB,
+            last_read_watermark_timestamp_ms: 150,
+            ..Default::default()
+        });
+        m.apply(&t);
+        assert!(!m.thread(BOB).unwrap().unread);
+
+        // Opening it here ends it too.
+        m.mark_unread(BOB);
+        assert!(m.mark_read(BOB, 100).is_some());
+        assert!(!m.thread(BOB).unwrap().unread);
+    }
+
+    #[test]
+    fn mute_delete_and_the_key_of_requests() {
+        const FB: i64 = 777_000;
+        let mut m = Mapper::new(ME);
+        m.apply(&thread(GROUP, ThreadType::GROUP_THREAD, "Team", 100, 100));
+        let mut t = thread(FB, ThreadType::ONE_TO_ONE, "", 50, 10);
+        t.ls_verify_hybrid_thread_exists
+            .push(LsVerifyHybridThreadExists {
+                thread_key: FB,
+                thread_jid: BOB,
+                thread_type: ThreadType::ENCRYPTED_OVER_WA_ONE_TO_ONE,
+                ..Default::default()
+            });
+        t.ls_insert_message.push(message(FB, "m1", BOB, "hi", 50));
+        m.apply(&t);
+
+        // A normal chat goes by its own key in group 1; an encrypted one by
+        // its Facebook key in group 95.
+        assert_eq!(m.request_key(GROUP), Some((GROUP, 1)));
+        assert_eq!(m.request_key(BOB), Some((FB, 95)));
+        assert_eq!(m.request_key(12345), None);
+
+        assert!(m.set_muted(GROUP, -1).is_some());
+        assert!(m.thread(GROUP).unwrap().is_muted(0));
+        assert!(m.set_muted(GROUP, -1).is_none(), "no change");
+
+        m.set_draft(BOB, "half a thought".into());
+        assert!(matches!(
+            m.remove_thread(BOB),
+            Some(UiEvent::ThreadRemoved(BOB))
+        ));
+        assert!(m.thread(BOB).is_none());
+        assert!(m.messages_of(BOB).is_empty());
+        assert!(m.snapshot().drafts.is_empty(), "its draft goes too");
+        assert!(m.remove_thread(BOB).is_none());
+    }
+
+    #[test]
+    fn a_new_chat_is_shown_until_its_row_arrives_and_an_old_one_is_kept() {
+        let person = Person {
+            id: BOB,
+            name: "Bob".into(),
+            picture_url: None,
+            detail: String::new(),
+        };
+        let mut m = Mapper::new(ME);
+        let UiEvent::ThreadsUpserted(list) = m.start_chat(&person, true, 5_000) else {
+            panic!("a new chat is shown");
+        };
+        assert_eq!(list[0].key, BOB);
+        assert_eq!(list[0].name, "Bob");
+        assert!(list[0].encrypted && !list[0].unread && !list[0].is_group);
+        // Its Facebook row does not make it unencrypted.
+        m.apply(&thread(BOB, ThreadType::ONE_TO_ONE, "", 5_000, 5_000));
+        assert!(m.thread(BOB).unwrap().encrypted);
+
+        let mut m = Mapper::new(ME);
+        m.apply(&thread(BOB, ThreadType::ONE_TO_ONE, "", 100, 50));
+        m.start_chat(&person, true, 5_000);
+        let t = m.thread(BOB).unwrap();
+        assert!(
+            !t.encrypted && t.unread,
+            "an existing chat is left as it is"
+        );
+    }
+
+    #[test]
+    fn drafts_are_kept_with_the_cache() {
+        let mut m = cached_world();
+        assert!(m.set_draft(BOB, "see you".into()));
+        assert!(!m.set_draft(BOB, "see you".into()), "unchanged");
+        assert!(!m.set_draft(300, "  ".into()), "blank is no draft");
+        let (_, events) = Mapper::from_snapshot(through_disk(&m)).unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|e| *e == UiEvent::Drafts(vec![(BOB, "see you".into())]))
+        );
+        assert!(m.set_draft(BOB, String::new()), "sent: forgotten");
+        assert!(m.snapshot().drafts.is_empty());
     }
 }

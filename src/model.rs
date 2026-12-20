@@ -338,6 +338,36 @@ pub enum UiCommand {
         filename: String,
         save: bool,
     },
+    /// Mute a chat's notifications until `until_ms` (ms since the epoch), -1
+    /// until unmuted, 0 to unmute.
+    Mute {
+        thread: ThreadKey,
+        until_ms: i64,
+    },
+    /// Show a chat as unread again. Messenger has no way to say this, so it
+    /// stays on this computer, until the chat is opened.
+    MarkUnread {
+        thread: ThreadKey,
+    },
+    /// Delete a chat, on Messenger too.
+    DeleteThread {
+        thread: ThreadKey,
+    },
+    /// Find people to start a chat with; answered with `PeopleFound`.
+    SearchPeople {
+        query: String,
+    },
+    /// Open the chat with someone found by `SearchPeople`, starting it if there
+    /// is none yet; answered with `ChatStarted`.
+    StartChat {
+        person: Person,
+    },
+    /// The text typed in a chat and not sent yet (empty: none), kept with
+    /// the cache so it is still there after a restart.
+    SetDraft {
+        thread: ThreadKey,
+        text: String,
+    },
     /// Reconnect now after a failure.
     Retry,
     /// Look for a newer build now (the app also looks on its own).
@@ -417,6 +447,26 @@ pub enum UiEvent {
     Update(UpdateState),
     /// Short message, shown as a toast at the bottom of the window.
     Notice(String),
+    /// The answer to `SearchPeople`: the people found, or why the search failed.
+    PeopleFound {
+        query: String,
+        people: Result<Vec<Person>, String>,
+    },
+    /// The chat asked for with `StartChat` is in the list now: open it.
+    ChatStarted(ThreadKey),
+    /// Drafts kept from the last run.
+    Drafts(Vec<(ThreadKey, String)>),
+}
+
+/// Someone found by a people search.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Person {
+    /// Their user id, which is also the key of a one-to-one chat with them.
+    pub id: i64,
+    pub name: String,
+    pub picture_url: Option<String>,
+    /// A line about them from Messenger ("Friends", a mutual friend, ...).
+    pub detail: String,
 }
 
 /// A newer version of the app, from its GitHub releases.
