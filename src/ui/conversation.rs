@@ -556,6 +556,8 @@ impl App {
         let mut record = false;
         let mut edit_last = false;
         let mut typed = false;
+        let mut sticker = None;
+        let mut need = None;
         let composer_id = Id::unique(("composer", key));
         let mention_list = self.mention_keys(ui.ctx(), thread, composer_id);
         let view = self.views.entry(key).or_default();
@@ -650,20 +652,44 @@ impl App {
                 }
             });
 
-            let smile = voice::round_button(ui, p.field_bg, "Emoji");
+            let smile = voice::round_button(ui, p.field_bg, "Emoji and stickers");
             widgets::smiley_icon(ui.painter(), smile.rect.center(), 18.0, p.accent);
             let opened = smile.clicked();
+            if opened {
+                self.stickers.retry_failed();
+            }
+            // Stickers only where Messenger's sticker ids work: not in encrypted chats.
+            let source = (!thread.encrypted).then(|| emoji::StickerSource {
+                shelf: &self.stickers,
+                recent: &self.desktop.prefs.recent_stickers,
+            });
             let picked = egui::Popup::menu(&smile)
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .align(egui::RectAlign::TOP_END)
-                .show(|ui| emoji::picker(ui, opened))
+                .show(|ui| emoji::picker(ui, opened, source))
                 .and_then(|r| r.inner);
-            if let Some(e) = picked {
-                insert_at_cursor(ui.ctx(), Id::unique(("composer", key)), &mut view.draft, &e);
-                typed = true;
+            match picked {
+                Some(emoji::Picked::Emoji(e)) => {
+                    insert_at_cursor(ui.ctx(), Id::unique(("composer", key)), &mut view.draft, &e);
+                    typed = true;
+                }
+                Some(emoji::Picked::Sticker(s)) => sticker = Some(s),
+                Some(emoji::Picked::Need(n)) => need = Some(n),
+                None => {}
             }
 
             let can_send = !view.draft.trim().is_empty();
+            if !can_send && !editing {
+                // An empty message box: Like, as in Messenger.
+                let like = egui::Button::new(RichText::new("👍").size(20.0).color(p.accent))
+                    .fill(p.field_bg)
+                    .corner_radius(CornerRadius::same(18))
+                    .min_size(button_size);
+                if ui.add(like).on_hover_text("Send a Like").clicked() {
+                    sticker = Some(super::stickers::like());
+                }
+                return;
+            }
             let button = egui::Button::new(
                 RichText::new(if editing { "Save" } else { "Send" })
                     .font(FontId::new(14.0, fonts::bold()))
@@ -680,6 +706,16 @@ impl App {
                 send_now = true;
             }
         });
+        if let Some(n) = need {
+            self.stickers.asked(&n);
+            self.send(match n {
+                super::stickers::Need::Packs => UiCommand::LoadStickerPacks,
+                super::stickers::Need::Pack(id) => UiCommand::LoadStickerPack { id },
+            });
+        }
+        if let Some(s) = sticker {
+            self.send_sticker(key, s);
+        }
         if let Some(rect) = field_rect
             && !mention_list.is_empty()
             && let Some(i) = mention_popup(ui, rect, &mention_list, self.view(key).mention_sel)
@@ -1305,6 +1341,26 @@ impl App {
             otid,
             reply_to,
             mentions,
+        });
+    }
+
+    /// Send a sticker (or Like), as a reply when one is being written.
+    pub(super) fn send_sticker(&mut self, key: ThreadKey, sticker: crate::model::Sticker) {
+        let view = self.view(key);
+        let reply_to = view.replying_to.take().map(|r| r.message_id);
+        view.scroll_to_bottom = true;
+        view.new_since = None;
+        self.stop_typing(key);
+        let before = self.desktop.prefs.recent_stickers.clone();
+        super::stickers::remember(&mut self.desktop.prefs.recent_stickers, &sticker);
+        if before != self.desktop.prefs.recent_stickers {
+            self.desktop.save_prefs();
+        }
+        self.send(UiCommand::SendSticker {
+            thread: key,
+            otid: crate::model::new_otid(),
+            sticker,
+            reply_to,
         });
     }
 

@@ -30,8 +30,8 @@ use std::time::{Duration, Instant};
 
 use crate::model::{
     AttachmentKind, AttachmentSummary, ChatMessage, ConnState, DecodedAudio, DecodedImage,
-    EncryptionState, ImageKey, MediaSource, Person, Reaction, ReadReceipt, ReplyTo, ThreadKey,
-    ThreadSummary, UiCommand, UiEvent,
+    EncryptionState, ImageKey, LIKE_STICKER_ID, MediaSource, Person, Reaction, ReadReceipt,
+    ReplyTo, Sticker, StickerPack, ThreadKey, ThreadSummary, UiCommand, UiEvent,
 };
 
 /// The chat whose latest message follows a voice message.
@@ -329,6 +329,93 @@ impl Demo {
                     self.open = None;
                 }
                 self.emit(UiEvent::ThreadRemoved(thread));
+            }
+            UiCommand::LoadStickerPacks => {
+                let packs = DEMO_STICKER_PACKS
+                    .iter()
+                    .map(|(id, name)| StickerPack {
+                        id: (*id).into(),
+                        name: (*name).into(),
+                    })
+                    .collect();
+                self.emit(UiEvent::StickerPacks(Ok(packs)));
+            }
+            UiCommand::LoadStickerPack { id } => {
+                let label = DEMO_STICKER_PACKS
+                    .iter()
+                    .find(|(p, _)| *p == id)
+                    .map_or("Sticker", |(_, name)| name);
+                let stickers = (1..=16)
+                    .map(|n| Sticker {
+                        id: format!("{id}{n:02}"),
+                        label: format!("{label} {n}"),
+                        url: format!("demo:sticker/{id}-{n}?240x240"),
+                        width: 240,
+                        height: 240,
+                    })
+                    .collect();
+                self.emit(UiEvent::StickerPackLoaded {
+                    id,
+                    stickers: Ok(stickers),
+                });
+            }
+            UiCommand::SendSticker {
+                thread,
+                otid,
+                sticker,
+                reply_to,
+            } => {
+                let reply_to = reply_to.and_then(|id| self.quote(thread, &id));
+                let like = sticker.id == LIKE_STICKER_ID.to_string();
+                let attachment = if like {
+                    demo_media(
+                        AttachmentKind::Sticker,
+                        "Like",
+                        "sticker/thumbs-up",
+                        (120, 120),
+                    )
+                } else {
+                    let url = Some(sticker.url.clone());
+                    AttachmentSummary {
+                        preview_url: url.clone(),
+                        width: 240,
+                        height: 240,
+                        ..AttachmentSummary::new(AttachmentKind::Sticker, sticker.label, url)
+                    }
+                };
+                let pending = ChatMessage {
+                    id: otid.clone(),
+                    otid: Some(otid.clone()),
+                    thread,
+                    sender_id: MY_ID,
+                    sender_name: MY_NAME.into(),
+                    text: if like { "👍".into() } else { String::new() },
+                    timestamp_ms: now_ms(),
+                    outgoing: true,
+                    pending: true,
+                    attachments: if like {
+                        Vec::new()
+                    } else {
+                        vec![attachment.clone()]
+                    },
+                    reply_to: reply_to.clone(),
+                    ..Default::default()
+                };
+                self.emit(UiEvent::MessagesUpserted {
+                    thread,
+                    messages: vec![pending],
+                });
+                self.after(
+                    SEND_DELAY,
+                    Action::SendDone {
+                        thread,
+                        otid,
+                        text: String::new(),
+                        attachments: vec![attachment],
+                        reply_to,
+                        fail: !self.connected,
+                    },
+                );
             }
             UiCommand::SearchPeople { query } => {
                 let people = self.find_people(&query);
@@ -1600,6 +1687,13 @@ fn other_attachment(lang: Lang, rng: &mut Rng) -> AttachmentSummary {
     }
 }
 
+/// The demo's sticker tray: (pack id, name).
+const DEMO_STICKER_PACKS: &[(&str, &str)] = &[
+    ("1001", "Happy faces"),
+    ("1002", "Cool cats"),
+    ("1003", "Party time"),
+];
+
 /// People found by the demo's new-chat search who have no chat yet.
 const NEW_PEOPLE: &[(&str, &str)] = &[
     ("Phạm Quốc Bảo", "Lives in Hà Nội"),
@@ -2013,8 +2107,12 @@ fn draw_demo_picture(spec: &str, max_side: u32) -> DecodedImage {
                     [0.0, 0.0, 0.0, 0.0]
                 } else if eye || smile {
                     [0.25, 0.15, 0.05, 1.0]
-                } else {
+                } else if name.contains("thumbs") {
                     [1.0, 0.8, 0.2, 1.0]
+                } else {
+                    // The picker's stickers: one colour each.
+                    let c = hsv(hue, 0.55, 1.0);
+                    [c[0], c[1], c[2], 1.0]
                 }
             } else {
                 let hills = 0.62 + 0.08 * (fx * 9.0 + seed as f32).sin();

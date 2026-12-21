@@ -1,5 +1,6 @@
 //! The emoji picker next to the message box: categories, a search field and the
-//! emoji used lately in this session.
+//! emoji used lately in this session. Its last tab holds stickers
+//! ([`super::stickers`]).
 //!
 //! The emoji list comes from the `emojis` crate (Unicode CLDR data). Only emoji the
 //! bundled fonts can draw as one glyph are offered: egui does not shape text, so
@@ -9,7 +10,9 @@ use std::sync::Arc;
 
 use egui::{Align2, FontId, Id, Key, RichText, Sense, TextEdit, Ui, vec2};
 
+use super::stickers::{self, Need, Shelf};
 use super::{reactions, text, theme};
+use crate::model::Sticker;
 
 /// One emoji the picker offers.
 #[derive(Debug, Clone)]
@@ -43,6 +46,9 @@ const TABS: [(emojis::Group, &str, &str); 8] = [
     (emojis::Group::Symbols, "\u{2764}", "Symbols"),
 ];
 
+/// The Stickers tab's icon.
+const STICKERS_ICON: &str = "\u{1f431}";
+
 /// How many recently picked emoji are remembered.
 const RECENT_MAX: usize = 24;
 const COLUMNS: usize = 9;
@@ -55,6 +61,24 @@ struct State {
     /// `None`: recently used (or Smileys when nothing was picked yet).
     tab: Option<emojis::Group>,
     recent: Vec<String>,
+    /// The Stickers tab is open.
+    stickers: bool,
+    /// The sticker pack shown (`None`: the recent ones).
+    pack: Option<String>,
+}
+
+/// What the picker answered.
+pub enum Picked {
+    Emoji(String),
+    Sticker(Sticker),
+    /// The Stickers tab needs this loaded.
+    Need(Need),
+}
+
+/// The stickers the picker can offer (none in an encrypted chat).
+pub struct StickerSource<'a> {
+    pub shelf: &'a Shelf,
+    pub recent: &'a [Sticker],
 }
 
 /// Every emoji from `all` the fonts can draw as a single glyph.
@@ -135,35 +159,50 @@ pub fn replace_chars(text: &mut String, start: usize, end: usize, insert: &str) 
 /// The picker's contents. Returns the emoji the user clicked, if any. `opened`: the
 /// picker has just been opened, so the search starts empty and takes the keyboard.
 /// Esc closes it (egui's popup).
-pub fn picker(ui: &mut Ui, opened: bool) -> Option<String> {
+pub fn picker(ui: &mut Ui, opened: bool, sticker_source: Option<StickerSource>) -> Option<Picked> {
     let p = theme::palette(ui.ctx());
     let id = Id::unique("emoji_picker");
     let mut state: State = ui.ctx().data(|d| d.get_temp(id)).unwrap_or_default();
     if opened {
         state.search.clear();
     }
+    if sticker_source.is_none() {
+        state.stickers = false;
+    }
     let list = catalog(ui.ctx());
     let mut chosen = None;
     let width = COLUMNS as f32 * CELL;
     ui.set_width(width);
 
-    let field = ui.add(
-        TextEdit::singleline(&mut state.search)
-            .hint_text("Search emoji")
-            .desired_width(width),
-    );
-    if opened {
-        field.request_focus();
-    }
-    let searching = !state.search.trim().is_empty();
+    let field = if state.stickers {
+        None
+    } else {
+        let field = ui.add(
+            TextEdit::singleline(&mut state.search)
+                .hint_text("Search emoji")
+                .desired_width(width),
+        );
+        if opened {
+            field.request_focus();
+        }
+        Some(field)
+    };
+    let searching = !state.stickers && !state.search.trim().is_empty();
 
     if !searching {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
-            let tab_w = width / (TABS.len() + 1) as f32;
+            let tabs = TABS.len() + 1 + usize::from(sticker_source.is_some());
+            let tab_w = width / tabs as f32;
             let mut tab = |ui: &mut Ui, group: Option<emojis::Group>, icon: &str, name: &str| {
                 let (rect, resp) = ui.allocate_exact_size(vec2(tab_w, 30.0), Sense::click());
-                let selected = state.tab == group;
+                // The Stickers tab is the one with no group and the sticker icon.
+                let is_stickers = icon == STICKERS_ICON;
+                let selected = if is_stickers {
+                    state.stickers
+                } else {
+                    !state.stickers && state.tab == group
+                };
                 if selected {
                     ui.painter().rect_filled(
                         egui::Rect::from_min_size(
@@ -185,14 +224,48 @@ pub fn picker(ui: &mut Ui, opened: bool) -> Option<String> {
                     color,
                 );
                 if resp.on_hover_text(name).clicked() {
-                    state.tab = group;
+                    state.stickers = is_stickers;
+                    if !is_stickers {
+                        state.tab = group;
+                    }
                 }
             };
             tab(ui, None, "\u{1f552}", "Recently used");
             for (group, icon, name) in TABS {
                 tab(ui, Some(group), icon, name);
             }
+            if sticker_source.is_some() {
+                tab(ui, None, STICKERS_ICON, "Stickers");
+            }
         });
+    }
+
+    if state.stickers
+        && let Some(source) = &sticker_source
+    {
+        let result = stickers::tab(
+            ui,
+            width,
+            CELL * 7.0 - 26.0,
+            source.shelf,
+            source.recent,
+            &mut state.pack,
+        );
+        ui.label(
+            RichText::new("Click a sticker to send it")
+                .size(12.0)
+                .color(p.text_weak),
+        );
+        ui.ctx().data_mut(|d| d.insert_temp(id, state));
+        return match (result.picked, result.need) {
+            (Some(s), _) => {
+                // A sticker is sent at once: the picker's job is done.
+                ui.close();
+                Some(Picked::Sticker(s))
+            }
+            (None, Some(need)) => Some(Picked::Need(need)),
+            (None, None) => None,
+        };
     }
 
     let shown: Vec<&Entry> = if searching {
@@ -263,7 +336,9 @@ pub fn picker(ui: &mut Ui, opened: bool) -> Option<String> {
 
     // Enter picks the first search hit.
     if searching
-        && (field.has_focus() || field.lost_focus())
+        && field
+            .as_ref()
+            .is_some_and(|f| f.has_focus() || f.lost_focus())
         && ui.input(|i| i.key_pressed(Key::Enter))
     {
         chosen = shown.first().map(|e| e.emoji.clone());
@@ -272,10 +347,12 @@ pub fn picker(ui: &mut Ui, opened: bool) -> Option<String> {
         remember(&mut state.recent, e);
         // A click on the grid takes the keyboard from the search field: give it back,
         // so typing goes on searching.
-        field.request_focus();
+        if let Some(f) = &field {
+            f.request_focus();
+        }
     }
     ui.ctx().data_mut(|d| d.insert_temp(id, state));
-    chosen
+    chosen.map(Picked::Emoji)
 }
 
 #[cfg(test)]

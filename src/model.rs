@@ -52,6 +52,12 @@ pub enum AttachmentKind {
     Other,
 }
 
+pub use crate::proto::stickers::{Sticker, StickerPack};
+
+/// Messenger's Like (the thumbs-up of the Send button), the sticker id
+/// messagix knows as `facebookThumbsUpSmallStickerID`.
+pub const LIKE_STICKER_ID: i64 = 369_239_263_222_822;
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AttachmentSummary {
     pub kind: AttachmentKind,
@@ -410,6 +416,19 @@ pub enum UiCommand {
     LeaveGroup {
         thread: ThreadKey,
     },
+    /// Send a sticker (Messenger's Like is `LIKE_STICKER_ID`).
+    SendSticker {
+        thread: ThreadKey,
+        otid: String,
+        sticker: Sticker,
+        reply_to: Option<String>,
+    },
+    /// Load the sticker packs in the user's tray; answered with `StickerPacks`.
+    LoadStickerPacks,
+    /// Load the stickers in a pack; answered with `StickerPackLoaded`.
+    LoadStickerPack {
+        id: String,
+    },
     /// Find people to start a chat with; answered with `PeopleFound`.
     SearchPeople {
         query: String,
@@ -504,6 +523,13 @@ pub enum UiEvent {
     Update(UpdateState),
     /// Short message, shown as a toast at the bottom of the window.
     Notice(String),
+    /// The answer to `LoadStickerPacks`.
+    StickerPacks(Result<Vec<StickerPack>, String>),
+    /// The answer to `LoadStickerPack`.
+    StickerPackLoaded {
+        id: String,
+        stickers: Result<Vec<Sticker>, String>,
+    },
     /// The answer to `SearchPeople`: the people found, or why the search failed.
     PeopleFound {
         query: String,

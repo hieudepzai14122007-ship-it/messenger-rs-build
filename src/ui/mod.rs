@@ -21,6 +21,7 @@ mod reactions;
 mod search;
 mod search_all;
 mod settings;
+mod stickers;
 mod store;
 mod text;
 mod theme;
@@ -90,6 +91,8 @@ pub struct App {
     group_confirm: Option<group::Confirm>,
     /// The group name being typed in the details panel.
     group_rename: Option<(ThreadKey, String)>,
+    /// The sticker tray, loaded when the picker's Stickers tab opens.
+    stickers: stickers::Shelf,
 }
 
 impl App {
@@ -129,6 +132,7 @@ impl App {
             confirm_delete: None,
             group_confirm: None,
             group_rename: None,
+            stickers: stickers::Shelf::default(),
             scroll_list_to: None,
             forward: None,
             info_open: false,
@@ -185,6 +189,7 @@ impl App {
         self.confirm_delete = None;
         self.group_confirm = None;
         self.group_rename = None;
+        self.stickers.clear();
         self.viewer = None;
         self.voice.reset();
     }
@@ -282,6 +287,10 @@ impl App {
                 name,
                 typing,
             } => self.store.set_typing(thread, user_id, name, typing),
+            UiEvent::StickerPacks(packs) => self.stickers.packs_loaded(packs),
+            UiEvent::StickerPackLoaded { id, stickers } => {
+                self.stickers.pack_loaded(id, stickers);
+            }
             UiEvent::ReadReceipts { thread, receipts } => {
                 self.store.set_receipts(thread, receipts);
             }

@@ -119,7 +119,6 @@ struct MessageRow<'a> {
     mention_offsets: &'a str,
     mention_lengths: &'a str,
     mention_types: &'a str,
-    sticker_id: i64,
 }
 
 macro_rules! message_row_from {
@@ -143,7 +142,6 @@ macro_rules! message_row_from {
                 mention_offsets: &m.mention_offsets,
                 mention_lengths: &m.mention_lengths,
                 mention_types: &m.mention_types,
-                sticker_id: m.sticker_id,
             }
         }
     };
@@ -1380,6 +1378,33 @@ impl Mapper {
             .entry(thread)
             .or_default()
             .insert(msg.id.clone(), msg.clone());
+        msg
+    }
+
+    /// A sticker being sent, shown at once: Like as a big 👍, another sticker
+    /// as its picture.
+    pub fn pending_sticker(
+        &mut self,
+        thread: ThreadKey,
+        otid: &str,
+        sticker: &crate::model::Sticker,
+        reply_to: Option<&str>,
+    ) -> ChatMessage {
+        let like = sticker.id == crate::model::LIKE_STICKER_ID.to_string();
+        let mut msg = self.pending_message(thread, otid, if like { "👍" } else { "" }, reply_to);
+        if !like {
+            let url = Some(sticker.url.clone()).filter(|u| !u.is_empty());
+            msg.attachments = vec![AttachmentSummary {
+                preview_url: url.clone(),
+                width: dimension(sticker.width),
+                height: dimension(sticker.height),
+                ..AttachmentSummary::new(AttachmentKind::Sticker, sticker.label.clone(), url)
+            }];
+            self.messages
+                .entry(thread)
+                .or_default()
+                .insert(msg.id.clone(), msg.clone());
+        }
         msg
     }
 

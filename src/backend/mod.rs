@@ -9,6 +9,7 @@ pub(crate) use encrypted::UNDECRYPTABLE_TEXT;
 mod history;
 mod mapper;
 mod media;
+mod stickers;
 pub(crate) mod store;
 
 use std::sync::Arc;
@@ -816,6 +817,14 @@ impl Backend {
                 self.change_group(thread, GroupChange::Remove(user_id));
             }
             UiCommand::LeaveGroup { thread } => self.change_group(thread, GroupChange::Leave),
+            UiCommand::SendSticker {
+                thread,
+                otid,
+                sticker,
+                reply_to,
+            } => self.send_sticker(thread, otid, sticker, reply_to),
+            UiCommand::LoadStickerPacks => self.load_sticker_packs(),
+            UiCommand::LoadStickerPack { id } => self.load_sticker_pack(id),
             UiCommand::SearchPeople { query } => self.search_people(query),
             UiCommand::StartChat { person } => self.start_chat(person),
             UiCommand::SetDraft { thread, text } => self.set_draft(thread, text),

@@ -19,6 +19,8 @@ pub const SOURCE_MESSENGER_INBOX_IN_THREAD: i64 = 65537;
 /// `send_type` values.
 pub const SEND_TYPE_TEXT: i64 = 1;
 pub const SEND_TYPE_MEDIA: i64 = 3;
+/// MX `table.STICKER`.
+pub const SEND_TYPE_STICKER: i64 = 2;
 /// `initiating_source`: the Facebook inbox.
 pub const INITIATING_SOURCE_FACEBOOK_INBOX: i64 = 1;
 
@@ -121,6 +123,16 @@ impl SendMessageTask {
             multitab_env: 0,
             url: String::new(),
             attribution_app_id: 0,
+        }
+    }
+
+    /// A sticker from the user's tray, as MX `ToMeta` sends it (`SendType`
+    /// STICKER and its id).
+    pub fn sticker(thread: ThreadKey, otid: i64, sticker_id: i64) -> Self {
+        Self {
+            send_type: SEND_TYPE_STICKER,
+            sticker_id,
+            ..Self::text(thread, otid, "")
         }
     }
 
@@ -1052,6 +1064,17 @@ mod tests {
             r#"{"wa_jid":5,"offline_thread_key":9,"thread_type":15,"folder_type":0,"bump_timestamp_ms":7,"tam_thread_subtype":0}"#
         );
         assert_eq!((create.label(), create.queue_name().as_str()), ("388", "9"));
+    }
+
+    #[test]
+    fn sticker_send_task_has_the_sticker_type_and_id() {
+        let task = SendMessageTask::sticker(5, 7, 369_239_263_222_822);
+        let v = serde_json::to_value(&task).unwrap();
+        assert_eq!(v["send_type"], 2);
+        assert_eq!(v["sticker_id"], 369_239_263_222_822_i64);
+        assert_eq!(v["otid"], "7");
+        assert!(v.get("text").is_none());
+        assert_eq!(task.queue_name(), "5");
     }
 
     #[test]

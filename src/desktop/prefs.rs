@@ -25,6 +25,8 @@ pub struct Prefs {
     pub chat_filter: ChatFilter,
     /// Chats pinned to the top of the list, top first (kept on this computer).
     pub pinned: Vec<i64>,
+    /// Stickers sent lately, newest first, for the picker's Recent row.
+    pub recent_stickers: Vec<crate::model::Sticker>,
 }
 
 /// Which chats the list shows.
@@ -61,6 +63,7 @@ impl Default for Prefs {
             theme: ThemeChoice::System,
             chat_filter: ChatFilter::All,
             pinned: Vec::new(),
+            recent_stickers: Vec::new(),
         }
     }
 }
@@ -137,6 +140,13 @@ mod tests {
             theme: ThemeChoice::Dark,
             chat_filter: ChatFilter::Groups,
             pinned: vec![3, 1],
+            recent_stickers: vec![crate::model::Sticker {
+                id: "5".into(),
+                label: "Cat".into(),
+                url: "https://x/5.png".into(),
+                width: 240,
+                height: 240,
+            }],
         };
         let json = serde_json::to_vec(&p).unwrap();
         assert_eq!(Prefs::from_json(&json), p);

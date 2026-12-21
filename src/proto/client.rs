@@ -506,6 +506,19 @@ impl Client {
         self.send_message(task, otid).await
     }
 
+    /// Send a sticker, maybe as a reply; returns the message id.
+    pub async fn send_sticker(
+        &self,
+        thread: ThreadKey,
+        otid: &str,
+        sticker_id: i64,
+        reply_to: Option<&str>,
+    ) -> Result<String> {
+        let otid_num: i64 = otid.parse().context("bad otid")?;
+        let task = SendMessageTask::sticker(thread, otid_num, sticker_id).replying_to(reply_to);
+        self.send_message(task, otid).await
+    }
+
     /// Send uploaded media (ids from `HttpClient::upload_media`), maybe as a reply;
     /// returns the message id.
     pub async fn send_media(
