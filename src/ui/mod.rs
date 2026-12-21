@@ -21,6 +21,7 @@ mod reactions;
 mod search;
 mod search_all;
 mod settings;
+mod spell;
 mod stickers;
 mod store;
 mod text;
@@ -93,6 +94,8 @@ pub struct App {
     group_rename: Option<(ThreadKey, String)>,
     /// The sticker tray, loaded when the picker's Stickers tab opens.
     stickers: stickers::Shelf,
+    /// Spell check for the message box (its dictionaries load the first time).
+    spell: crate::spell::Speller,
 }
 
 impl App {
@@ -133,6 +136,7 @@ impl App {
             group_confirm: None,
             group_rename: None,
             stickers: stickers::Shelf::default(),
+            spell: crate::spell::Speller::default(),
             scroll_list_to: None,
             forward: None,
             info_open: false,

@@ -27,6 +27,14 @@ pub struct Prefs {
     pub pinned: Vec<i64>,
     /// Stickers sent lately, newest first, for the picker's Recent row.
     pub recent_stickers: Vec<crate::model::Sticker>,
+    /// Underline misspelled words in the message box.
+    pub spell_check: bool,
+    /// Check against the English dictionary.
+    pub spell_english: bool,
+    /// Check against the Vietnamese dictionary.
+    pub spell_vietnamese: bool,
+    /// Words added with "Add to dictionary".
+    pub dictionary: Vec<String>,
 }
 
 /// Which chats the list shows.
@@ -64,6 +72,10 @@ impl Default for Prefs {
             chat_filter: ChatFilter::All,
             pinned: Vec::new(),
             recent_stickers: Vec::new(),
+            spell_check: true,
+            spell_english: true,
+            spell_vietnamese: true,
+            dictionary: Vec::new(),
         }
     }
 }
@@ -73,6 +85,14 @@ fn path() -> Result<PathBuf> {
 }
 
 impl Prefs {
+    /// The dictionaries spell check uses.
+    pub fn spell_langs(&self) -> crate::spell::Langs {
+        crate::spell::Langs {
+            english: self.spell_english,
+            vietnamese: self.spell_vietnamese,
+        }
+    }
+
     /// The saved settings, or the defaults when there are none (or they can't be read).
     pub fn load() -> Self {
         let Ok(path) = path() else {
@@ -127,6 +147,9 @@ mod tests {
         assert_eq!(Prefs::from_json(b"not json"), Prefs::default());
         let p = Prefs::from_json(br#"{"chat_filter": "unread", "pinned": [5]}"#);
         assert_eq!((p.chat_filter, p.pinned), (ChatFilter::Unread, vec![5]));
+        let p = Prefs::from_json(br#"{"spell_vietnamese": false}"#);
+        assert!(p.spell_check && p.spell_english && !p.spell_vietnamese);
+        assert!(p.dictionary.is_empty());
     }
 
     #[test]
@@ -147,6 +170,10 @@ mod tests {
                 width: 240,
                 height: 240,
             }],
+            spell_check: false,
+            spell_english: true,
+            spell_vietnamese: false,
+            dictionary: vec!["Coucou".into()],
         };
         let json = serde_json::to_vec(&p).unwrap();
         assert_eq!(Prefs::from_json(&json), p);

@@ -135,6 +135,11 @@ with a key kept in your system keychain (like the encrypted chats' files) and
 - **Turn them on or off** in *Settings* (the gear in the top-left corner) or with the
   *Notifications* item in the tray icon's menu. *Show who wrote and what they
   said* off shows only "New message", for a screen others can see.
+- **Reply from the notification:** on Windows and macOS a notification has a reply
+  box (on macOS, *Reply* in its menu): type and press Enter to send the text to the
+  chat, which is then marked read, without opening the window. On Linux the
+  *Reply* button opens the chat ready to type. An @mention of you notifies even in
+  a muted chat, as on Messenger.
 - **Unread chats** (not counting muted ones) show as *(3)* in the window title, a
   red dot on the tray icon, and a badge on the Dock icon on macOS. A new message
   flashes the taskbar button on Windows when the window is in the background.
@@ -169,7 +174,9 @@ goes only to your system's notification service on this computer.
   25 MB each (Messenger's own limit). Each file shows in the chat at once, with its
   upload progress; if it fails, click *Failed to send* to try again.
 - **View:** click a photo to see it large. *Save* puts it in your Downloads folder,
-  *Open* opens it in your default photo app; Esc or a click outside closes it.
+  *Open* opens it in your default photo app; Esc or a click outside closes it. The
+  ‹ and › buttons (or ← and →) move to the chat's previous and next photo, among
+  the messages loaded so far.
 - **Videos** play in your default video player: click one to open it. Right-click
   any photo or video for *Open in default app* and *Save to Downloads*.
 - The app shows JPEG, PNG, GIF (first frame) and WebP pictures itself. A video you
@@ -228,6 +235,17 @@ allowed for the app.
   open the chat. With someone you have no chat with yet, a new chat starts: an
   end-to-end encrypted one, as new one-to-one chats on Messenger are, once this
   computer is set up for encrypted chats.
+- **Profile pictures:** people and groups show their Messenger picture, downloaded
+  like other images and kept in the encrypted cache; initials show until it is in.
+- **Filters:** *All*, *Unread*, *Groups* and *Requests* above the list. The ✓✓
+  next to the unread count marks every chat read.
+- **Pin chat** (right-click a chat) keeps it at the top of the list, in the order
+  you pinned them, with a pin icon. Pins are kept on this computer.
+- **New messages line:** opening a chat with unread messages shows a *New messages*
+  line above the first one, and opens the chat there when there are many.
+- **Message requests:** chats from people who are not your friends wait in the
+  *Requests* tab. Opening one shows who wrote with *Accept* and *Delete*. Until you
+  accept (or reply, which accepts too), they don't see that you read it or type.
 - **Right-click a chat** in the list for:
   - **Mark as read / Mark as unread.** Messenger has no way to share "unread"
     marks, so a chat you mark unread stays so on this computer only, until you
@@ -252,6 +270,11 @@ allowed for the app.
   name, opens a panel on the right with the people in a group, the photos and
   videos, files and links shared in the messages loaded so far, and buttons to
   mute (or unmute), search and delete the chat.
+- **Groups:** in a group's details panel, click its name to rename it, *+ Add
+  people* to pick people to add, the × next to a member (shown on hover) to remove
+  them, and *Leave group* at the bottom. Removing someone and leaving ask first.
+  These are not offered in encrypted groups yet, which use WhatsApp's group
+  protocol.
 - **Light or dark:** *Settings → Appearance* follows the system's theme, or keeps
   the app light or dark.
 
@@ -264,6 +287,7 @@ allowed for the app.
 | Ctrl+K | Find a chat (the search field of the list) |
 | Ctrl+N | New message |
 | Ctrl+F | Search in the open chat |
+| ← / → in the photo viewer | Previous / next photo of the chat |
 | ↑ in an empty message box | Edit your last message |
 | Esc | Close what is open (menu, dialog, reply, search bar), else the chat |
 
@@ -299,6 +323,20 @@ Hover over a message to see three buttons next to it: **react**, **reply** and
   first). Click as many as you like: each goes where the text cursor is. Only
   emoji the app's font can draw are offered, so flags and joined emoji (families,
   skin tones) are not there.
+- **Like and stickers:** with an empty message box, *Send* becomes 👍, which sends
+  Messenger's Like. The smiley's picker has a 🐱 *Stickers* tab with the packs in
+  your Messenger sticker tray (loaded when you open the tab) and the stickers you
+  sent lately (kept on this computer). Encrypted chats get a 👍 emoji for Like and
+  no stickers yet.
+- **@mentions:** in a group, type `@` and a name to pick someone from the list
+  (↑/↓ and Enter or Tab, Esc closes it). Mentioned names show in bold in the
+  message. It works in encrypted groups too.
+- **Spell check:** misspelled words get a red wavy line in the message box (the
+  word you are still typing is left alone, and so are links, @mentions and
+  numbers). Right-click one for up to five suggestions, *Add to dictionary* or
+  *Ignore*. *Settings → Spelling* turns it off or picks English, Vietnamese or both.
+  The dictionaries come with the app and nothing is sent anywhere; your added
+  words are kept in `prefs.json`.
 - **Forward:** *More → Forward* lists your chats, with a search field; *Send* next
   to each chat sends the message there (Enter sends to the first chat found). The
   app sends it again as your own message: its text and links, then each photo,
@@ -319,7 +357,7 @@ Hover over a message to see three buttons next to it: **react**, **reply** and
 
 ![Searching a chat (demo data)](docs/screenshots/search.png)
 
-All of this works in end-to-end encrypted chats too, except the typing indicator.
+All of this works in end-to-end encrypted chats too, except stickers.
 Search only looks through messages the app has loaded; Messenger's own search of a
 whole chat's history is not used.
 
@@ -386,7 +424,8 @@ Things to know:
 - **Encrypted group chats** work like one-to-one ones: messages, photos, videos,
   voice messages and files can be sent and read. The app asks the server who is in
   the group the first time you send to it, and again when someone joins or leaves.
-- The typing indicator is not sent or shown in encrypted chats.
+- Typing shows and is sent in encrypted chats too. Stickers other than Like can't
+  be sent there yet, and groups can't be renamed or changed from the app.
 - While the encrypted-chat connection is down, encrypted chats show a banner and the
   app retries in the background (*Retry now* in *Settings* also retries it).
 

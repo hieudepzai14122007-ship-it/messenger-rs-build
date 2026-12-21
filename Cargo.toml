@@ -33,6 +33,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 dirs = "7"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
 open = "5.4.5"
+# spell check in the message box (Hunspell dictionaries, pure Rust)
+spellbook = "0.4.2"
 rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
 # voice messages: Opus encoding/decoding, other audio decoding, microphone and speakers
 opus-pure = "0.2.6"

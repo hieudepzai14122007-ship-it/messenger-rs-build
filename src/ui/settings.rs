@@ -100,6 +100,8 @@ impl App {
                         ui.add_space(14.0);
                         self.appearance_section(ui, &p);
                         ui.add_space(14.0);
+                        self.spelling_section(ui, &p);
+                        ui.add_space(14.0);
                         self.notifications_section(ui, &p);
                         ui.add_space(14.0);
                         self.background_section(ui, &p);
@@ -224,6 +226,43 @@ impl App {
             ui.selectable_value(choice, ThemeChoice::Light, "Light");
             ui.selectable_value(choice, ThemeChoice::Dark, "Dark");
         });
+    }
+
+    fn spelling_section(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
+        let prefs = &mut self.desktop.prefs;
+        section(ui, "Spelling", p.text);
+        ui.checkbox(
+            &mut prefs.spell_check,
+            "Underline misspelled words in the message box",
+        );
+        ui.add_enabled_ui(prefs.spell_check, |ui| {
+            ui.horizontal(|ui| {
+                ui.add_space(22.0);
+                ui.checkbox(&mut prefs.spell_english, "English");
+                ui.checkbox(&mut prefs.spell_vietnamese, "Vietnamese");
+            });
+        });
+        let words = prefs.dictionary.len();
+        hint(
+            ui,
+            "Right-click an underlined word for suggestions.",
+            p.text_weak,
+        );
+        if words > 0 {
+            ui.horizontal(|ui| {
+                hint(
+                    ui,
+                    &format!(
+                        "{words} word{} in your dictionary.",
+                        if words == 1 { "" } else { "s" }
+                    ),
+                    p.text_weak,
+                );
+                if ui.small_button("Clear").clicked() {
+                    prefs.dictionary.clear();
+                }
+            });
+        }
     }
 
     fn notifications_section(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {

@@ -129,6 +129,8 @@ pub struct ThreadView {
     mention_sel: usize,
     /// Esc closed the list for the "@" at this char index.
     mention_dismissed: Option<usize>,
+    /// The misspelled word last right-clicked in the draft.
+    spell_target: Option<super::spell::Target>,
 }
 
 /// At least this many messages under the "New messages" line: open the chat
@@ -561,8 +563,17 @@ impl App {
         let mut typed = false;
         let mut sticker = None;
         let mut need = None;
+        let mut spell_action = None;
         let composer_id = Id::unique(("composer", key));
         let mention_list = self.mention_keys(ui.ctx(), thread, composer_id);
+        let spell_on = self.desktop.prefs.spell_check && self.desktop.prefs.spell_langs().any();
+        if spell_on && !self.spell.ready() {
+            let ctx = ui.ctx().clone();
+            self.spell.load(move || ctx.request_repaint());
+        }
+        let langs = self.desktop.prefs.spell_langs();
+        let personal = &self.desktop.prefs.dictionary;
+        let speller = &mut self.spell;
         let view = self.views.entry(key).or_default();
         let editing = view.editing.is_some();
         let mut field_rect = None;
@@ -597,21 +608,75 @@ impl App {
                     .max_height(140.0)
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
-                        let response = ui.add(
-                            TextEdit::multiline(&mut view.draft)
-                                .id(Id::unique(("composer", key)))
-                                .hint_text("Aa")
-                                .desired_rows(1)
-                                .desired_width(text_width)
-                                .return_key(KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter))
-                                .frame(
-                                    Frame::new()
-                                        .fill(p.field_bg)
-                                        .corner_radius(CornerRadius::same(18))
-                                        .inner_margin(Margin::symmetric(14, 8)),
-                                ),
-                        );
+                        let output = TextEdit::multiline(&mut view.draft)
+                            .id(Id::unique(("composer", key)))
+                            .hint_text("Aa")
+                            .desired_rows(1)
+                            .desired_width(text_width)
+                            .return_key(KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter))
+                            .frame(
+                                Frame::new()
+                                    .fill(p.field_bg)
+                                    .corner_radius(CornerRadius::same(18))
+                                    .inner_margin(Margin::symmetric(14, 8)),
+                            )
+                            .show(ui);
+                        let response = &output.response;
                         field_rect = Some(response.rect);
+                        if spell_on {
+                            let cursor =
+                                output
+                                    .cursor_range
+                                    .filter(|_| response.has_focus())
+                                    .map(|r| {
+                                        super::spell::byte_of(
+                                            &view.draft,
+                                            usize::from(r.primary.index),
+                                        )
+                                    });
+                            let skip =
+                                super::spell::mention_ranges(&view.draft, &view.mention_picks);
+                            let bad = super::spell::misspelled(
+                                speller,
+                                &view.draft,
+                                cursor,
+                                langs,
+                                personal,
+                                &skip,
+                            );
+                            super::spell::underline(
+                                ui.painter(),
+                                &output.galley,
+                                output.galley_pos,
+                                &view.draft,
+                                &bad,
+                                p.error,
+                            );
+                            if response.secondary_clicked() {
+                                view.spell_target = response
+                                    .interact_pointer_pos()
+                                    .map(|at| output.galley.cursor_from_pos(at - output.galley_pos))
+                                    .map(|c| {
+                                        super::spell::byte_of(&view.draft, usize::from(c.index))
+                                    })
+                                    .and_then(|at| super::spell::word_at(&bad, at))
+                                    .map(|range| {
+                                        let word = view.draft[range.clone()].to_string();
+                                        super::spell::Target {
+                                            suggestions: speller.suggest(&word, langs),
+                                            range,
+                                            word,
+                                        }
+                                    });
+                            }
+                            if let Some(target) = &view.spell_target {
+                                response.context_menu(|ui| {
+                                    if let Some(a) = super::spell::menu(ui, target, p.text_weak) {
+                                        spell_action = Some((a, target.clone()));
+                                    }
+                                });
+                            }
+                        }
                         if std::mem::take(&mut view.focus_composer) {
                             response.request_focus();
                         }
@@ -709,6 +774,10 @@ impl App {
                 send_now = true;
             }
         });
+        if let Some((action, target)) = spell_action {
+            self.spell_picked(ui.ctx(), key, action, target);
+            typed = true;
+        }
         if let Some(n) = need {
             self.stickers.asked(&n);
             self.send(match n {
@@ -754,6 +823,41 @@ impl App {
         if record && let Err(e) = self.voice.start_recording(key) {
             tracing::warn!(error = %e, "could not start recording");
             self.notice = Some((e, Instant::now()));
+        }
+    }
+
+    /// Does what the spell-check menu asked for `target`.
+    fn spell_picked(
+        &mut self,
+        ctx: &egui::Context,
+        key: ThreadKey,
+        action: super::spell::Action,
+        target: super::spell::Target,
+    ) {
+        let view = self.views.entry(key).or_default();
+        view.spell_target = None;
+        match action {
+            super::spell::Action::Replace(with) => {
+                // Only if the word is still where it was when the menu opened.
+                if view.draft.get(target.range.clone()) == Some(target.word.as_str()) {
+                    let start = view.draft[..target.range.start].chars().count();
+                    view.draft.replace_range(target.range, &with);
+                    // The text cursor goes after the new word.
+                    let id = Id::unique(("composer", key));
+                    let mut state = TextEdit::load_state(ctx, id).unwrap_or_default();
+                    let end = egui::text::CCursor::new(start + with.chars().count());
+                    state
+                        .cursor
+                        .set_char_range(Some(egui::text::CCursorRange::one(end)));
+                    state.store(ctx, id);
+                }
+            }
+            super::spell::Action::Add => {
+                if crate::spell::add_word(&mut self.desktop.prefs.dictionary, &target.word) {
+                    self.desktop.save_prefs();
+                }
+            }
+            super::spell::Action::Ignore => self.spell.ignore(&target.word),
         }
     }
 

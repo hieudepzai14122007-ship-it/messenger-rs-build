@@ -30,5 +30,15 @@ package of mautrix-meta (AGPL-3.0, see above). Its OPAQUE login follows
 bytemare/opaque and bytemare/voprf (https://github.com/bytemare), Copyright (C)
 Daniel Bourdrez, licensed under the MIT License.
 
+Spell check (src/spell.rs) bundles two Hunspell dictionaries, as packaged by
+wooorm/dictionaries (https://github.com/wooorm/dictionaries), in assets/dict/:
+
+- English (en_US), from SCOWL (http://wordlist.aspell.net), Copyright (C) Kevin
+  Atkinson and others, under the permissive licenses in
+  assets/dict/en_US-LICENSE.txt.
+- Vietnamese (vi_VN), from hunspell-vi (https://github.com/1ec5/hunspell-vi),
+  Copyright (C) Ivan Garcia and Nguyễn Xuân Minh, licensed under the GNU General
+  Public License v3.0 (see assets/dict/vi_VN-LICENSE.txt).
+
 This project is not affiliated with, endorsed by or connected to Meta Platforms,
 Inc. "Facebook" and "Messenger" are trademarks of Meta Platforms, Inc.
