@@ -143,6 +143,30 @@ impl Backend {
         });
     }
 
+    /// Remove a message for us only: gone at once, back if Messenger says no.
+    pub(super) fn delete_for_me(&mut self, thread: ThreadKey, message_id: String) {
+        let Some(client) = self.client().cloned() else {
+            return self.emit(UiEvent::Notice(OFFLINE.into()));
+        };
+        let Some(message) = self.mapper.remove_message(thread, &message_id) else {
+            return;
+        };
+        self.emit(UiEvent::MessageRemoved {
+            thread,
+            id: message_id.clone(),
+        });
+        let tx = self.internal_tx.clone();
+        tokio::spawn(async move {
+            if let Err(e) = client.delete_for_me(thread, &message_id).await {
+                tracing::warn!(thread, error = format!("{e:#}"), "delete for me failed");
+                let _ = tx.send(Internal::Undo {
+                    message: Box::new(message),
+                    error: format!("Could not remove the message: {e:#}"),
+                });
+            }
+        });
+    }
+
     /// Accept a message request (MX `HandleMatrixAcceptMessageRequest`: an
     /// encrypted chat goes by its Facebook key, in sync group 95).
     pub(super) fn accept_request(&mut self, thread: ThreadKey) {

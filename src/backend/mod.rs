@@ -930,6 +930,12 @@ impl Backend {
                     }
                 });
             }
+            UiCommand::DeleteForMe { thread, .. } if self.is_encrypted(thread) => {
+                // The UI does not offer it: there is no such request for
+                // encrypted chats in what is ported.
+                tracing::warn!(thread, "delete for me asked in an encrypted chat");
+            }
+            UiCommand::DeleteForMe { thread, message_id } => self.delete_for_me(thread, message_id),
             UiCommand::Edit {
                 thread,
                 message_id,

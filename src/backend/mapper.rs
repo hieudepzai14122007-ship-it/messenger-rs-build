@@ -418,6 +418,11 @@ impl Mapper {
     }
 
     /// Put back a message as it was before an optimistic change.
+    /// Takes a message out of a chat, returning it to be put back if needed.
+    pub fn remove_message(&mut self, thread: ThreadKey, id: &str) -> Option<ChatMessage> {
+        self.messages.get_mut(&thread)?.remove(id)
+    }
+
     pub fn restore(&mut self, msg: ChatMessage) -> ChatMessage {
         self.messages
             .entry(msg.thread)
@@ -3044,6 +3049,22 @@ mod tests {
             !t.encrypted && t.unread,
             "an existing chat is left as it is"
         );
+    }
+
+    #[test]
+    fn a_message_removed_for_us_comes_back_if_messenger_refuses() {
+        let mut m = Mapper::new(ME);
+        m.apply(&thread(GROUP, ThreadType::GROUP_THREAD, "Team", 10, 10));
+        let mut t = LsTable::default();
+        t.ls_insert_message
+            .push(message(GROUP, "mid.1", BOB, "lunch?", 20));
+        m.apply(&t);
+        let gone = m.remove_message(GROUP, "mid.1").expect("it was there");
+        assert!(m.message(GROUP, "mid.1").is_none());
+        assert!(m.remove_message(GROUP, "mid.1").is_none(), "only once");
+        assert!(m.remove_message(GROUP, "mid.9").is_none());
+        m.restore(gone);
+        assert_eq!(m.message(GROUP, "mid.1").unwrap().text, "lunch?");
     }
 
     #[test]

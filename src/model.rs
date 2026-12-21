@@ -359,6 +359,12 @@ pub enum UiCommand {
         thread: ThreadKey,
         message_id: String,
     },
+    /// Remove a message from our own view of the chat; the others still
+    /// see it. Not in encrypted chats.
+    DeleteForMe {
+        thread: ThreadKey,
+        message_id: String,
+    },
     /// Change the text of one of our messages.
     Edit {
         thread: ThreadKey,

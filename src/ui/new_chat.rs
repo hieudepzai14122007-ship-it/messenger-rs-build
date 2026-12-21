@@ -63,7 +63,7 @@ impl NewChat {
     }
 
     /// Switches "New message" to making a group, keeping what was typed.
-    fn to_group(&mut self) {
+    fn switch_to_group(&mut self) {
         self.group = true;
         self.focused = false;
     }
@@ -381,7 +381,7 @@ impl App {
                 self.new_chat = Some(dialog);
             }
             Some(Pick::Group) => {
-                dialog.to_group();
+                dialog.switch_to_group();
                 self.new_chat = Some(dialog);
             }
             Some(Pick::Add) => {
@@ -526,7 +526,7 @@ mod tests {
             ..Default::default()
         };
         assert!(!d.picks_many());
-        d.to_group();
+        d.switch_to_group();
         assert!(d.picks_many());
         assert_eq!(d.query, "lan");
         assert!(!d.focused, "the field takes the focus again");

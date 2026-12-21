@@ -585,6 +585,15 @@ impl Demo {
                     m.edited = false;
                 });
             }
+            UiCommand::DeleteForMe { thread, message_id } => {
+                if let Some(t) = self.thread_mut(thread) {
+                    t.messages.retain(|m| m.id != message_id);
+                }
+                self.emit(UiEvent::MessageRemoved {
+                    thread,
+                    id: message_id,
+                });
+            }
             UiCommand::Edit {
                 thread,
                 message_id,
