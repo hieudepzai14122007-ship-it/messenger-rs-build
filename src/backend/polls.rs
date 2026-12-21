@@ -113,10 +113,17 @@ pub(super) fn apply_vote(poll: &mut Poll, w: &WrappedMessage) -> bool {
     true
 }
 
-/// The poll's full state arrived (MX `ConvertPollSnapshot`): its options,
-/// plus any we had that it lacks; its votes replace ours, since we asked
-/// for them.
-pub(super) fn apply_snapshot(poll: &mut Poll, data: &PollData) {
+/// The poll's full state arrived, which we asked for at `requested_ms` (MX
+/// `ConvertPollSnapshot`, then `ReconcilePollVotes`). Its options, plus any
+/// we had that it lacks. Its votes are taken whole when the poll was not
+/// loaded yet; after that only for people whose vote we have is no newer
+/// than the request. True when the poll changed; a snapshot without
+/// options changes nothing.
+pub(super) fn apply_snapshot(poll: &mut Poll, data: &PollData, requested_ms: i64) -> bool {
+    if poll.id != data.poll_id || data.options.is_empty() {
+        return false;
+    }
+    let before = poll.clone();
     let mut options: Vec<PollOption> = data
         .options
         .iter()
@@ -131,18 +138,48 @@ pub(super) fn apply_snapshot(poll: &mut Poll, data: &PollData) {
         }
     }
     poll.options = options;
-    poll.votes = data
-        .votes
-        .iter()
-        .map(|(&who, chosen)| {
-            let vote = PollVote {
-                options: chosen.clone(),
-                timestamp_ms: data.vote_timestamps.get(&who).copied().unwrap_or(0),
-            };
-            (who, vote)
-        })
-        .collect();
+    if !poll.fetched {
+        poll.votes = data
+            .votes
+            .iter()
+            .map(|(&who, chosen)| {
+                let vote = PollVote {
+                    options: chosen.clone(),
+                    timestamp_ms: data.vote_timestamps.get(&who).copied().unwrap_or(0),
+                };
+                (who, vote)
+            })
+            .collect();
+    }
     poll.fetched = true;
+    reconcile_votes(poll, data, requested_ms);
+    *poll != before
+}
+
+/// MX `ReconcilePollVotes`: the snapshot's choices win over votes we have
+/// from before the request; newer votes stay as they are.
+fn reconcile_votes(poll: &mut Poll, data: &PollData, requested_ms: i64) {
+    for (&who, chosen) in &data.votes {
+        let previous = poll.votes.get(&who).cloned().unwrap_or_default();
+        if previous.timestamp_ms <= requested_ms && previous.options != *chosen {
+            let at = data.vote_timestamps.get(&who).copied().unwrap_or(0);
+            poll.votes.insert(
+                who,
+                PollVote {
+                    options: chosen.clone(),
+                    timestamp_ms: previous.timestamp_ms.max(at),
+                },
+            );
+        }
+    }
+    for (who, vote) in &mut poll.votes {
+        if !data.votes.contains_key(who)
+            && !vote.options.is_empty()
+            && vote.timestamp_ms <= requested_ms
+        {
+            vote.options.clear();
+        }
+    }
 }
 
 /// Our own choices, at once (sorted, without repeats, only options the poll
@@ -155,17 +192,15 @@ pub(super) fn set_choices(poll: &mut Poll, me: i64, options: &[i64], now_ms: i64
         .collect();
     chosen.sort_unstable();
     chosen.dedup();
-    if chosen.is_empty() {
-        poll.votes.remove(&me);
-    } else {
-        poll.votes.insert(
-            me,
-            PollVote {
-                options: chosen.clone(),
-                timestamp_ms: now_ms,
-            },
-        );
-    }
+    // An empty choice is kept with its time, so an older snapshot doesn't
+    // bring the vote back.
+    poll.votes.insert(
+        me,
+        PollVote {
+            options: chosen.clone(),
+            timestamp_ms: now_ms,
+        },
+    );
     chosen
 }
 
@@ -215,9 +250,10 @@ impl super::Backend {
         let Some(client) = self.client().cloned() else {
             return self.emit(UiEvent::Notice(super::chats::OFFLINE.into()));
         };
+        let made_ms = now_ms();
         let Some((before, after, poll, chosen)) =
             self.mapper
-                .set_poll_choices(thread, &message_id, &options, now_ms())
+                .set_poll_choices(thread, &message_id, &options, made_ms)
         else {
             return self.emit(UiEvent::Notice(
                 "The poll is still loading: try again shortly.".into(),
@@ -231,10 +267,13 @@ impl super::Backend {
         tokio::spawn(async move {
             if let Err(e) = client.vote_poll(thread, poll, &chosen).await {
                 tracing::warn!(thread, error = format!("{e:#}"), "poll vote failed");
-                let _ = tx.send(Internal::Undo {
-                    message: Box::new(before),
+                let _ = tx.send(Internal::Chats(Done::VoteRefused {
+                    thread,
+                    message_id,
+                    before,
+                    made_ms,
                     error: format!("Could not vote: {e:#}"),
-                });
+                }));
             }
         });
     }
@@ -242,7 +281,7 @@ impl super::Backend {
     /// Ask for the polls the mapper is missing, each once at a time (MX
     /// `requestPoll`). The answer comes as a table, applied as any other.
     pub(super) fn load_polls(&mut self) {
-        let wanted = self.mapper.take_poll_fetches();
+        let wanted = self.mapper.take_poll_fetches(now_ms());
         let Some(client) = self.client().cloned() else {
             return;
         };
@@ -476,7 +515,7 @@ mod tests {
             id: 9,
             text: "Old".into(),
         });
-        apply_snapshot(&mut poll, &snaps[0]);
+        assert!(apply_snapshot(&mut poll, &snaps[0], 1_000));
         assert!(poll.fetched);
         let ids: Vec<i64> = poll.options.iter().map(|o| o.id).collect();
         assert_eq!(ids, [1, 2, 9]);
@@ -490,13 +529,75 @@ mod tests {
         assert_eq!(poll.count(1), 2);
     }
 
+    /// A snapshot of the poll: (who, option, when) votes.
+    fn snapshot(votes: &[(i64, i64, i64)]) -> PollData {
+        let mut t = LsTable::default();
+        t.ls_handle_placeholder_poll_data
+            .push(LsHandlePlaceholderPollData {
+                poll_id: POLL,
+                ..Default::default()
+            });
+        t.ls_add_poll_option.push(option(1, "Phở", 10));
+        t.ls_add_poll_option.push(option(2, "Bún chả", 20));
+        for &(who, opt, ts) in votes {
+            t.ls_add_poll_vote.push(LsAddPollVote {
+                option_id: opt,
+                poll_id: POLL,
+                contact_id: who,
+                timestamp_ms: ts,
+                ..Default::default()
+            });
+        }
+        t.wrap_poll_data().remove(0)
+    }
+
+    #[test]
+    fn a_later_snapshot_keeps_votes_newer_than_the_request() {
+        let mut poll = the_poll();
+        assert!(poll.fetched);
+        // Bob voted before we asked; we voted after.
+        assert!(apply_vote(&mut poll, &vote(100, &[1], &[])));
+        set_choices(&mut poll, 1, &[2], 600);
+        // Asked at 500: the snapshot has Bob on 2, someone on 1, us on nothing.
+        assert!(apply_snapshot(
+            &mut poll,
+            &snapshot(&[(BOB, 2, 150), (3, 1, 120)]),
+            500
+        ));
+        assert_eq!(poll.choices_of(BOB), [2], "the snapshot wins: older vote");
+        assert_eq!(poll.votes[&BOB].timestamp_ms, 150);
+        assert_eq!(poll.choices_of(3), [1]);
+        assert_eq!(poll.choices_of(1), [2], "ours is newer than the request");
+        // A vote we have from before the request that the snapshot lacks
+        // is taken back.
+        assert!(apply_snapshot(&mut poll, &snapshot(&[(3, 1, 120)]), 500));
+        assert!(poll.choices_of(BOB).is_empty());
+        assert_eq!(poll.choices_of(1), [2]);
+        // Nothing new: unchanged.
+        assert!(!apply_snapshot(&mut poll, &snapshot(&[(3, 1, 120)]), 500));
+    }
+
+    #[test]
+    fn a_snapshot_without_options_or_for_another_poll_changes_nothing() {
+        let mut poll = the_poll();
+        poll.fetched = false;
+        let mut empty = snapshot(&[(BOB, 1, 5)]);
+        empty.options.clear();
+        assert!(!apply_snapshot(&mut poll, &empty, 500));
+        assert!(!poll.fetched);
+        let mut other = snapshot(&[]);
+        other.poll_id = POLL + 1;
+        assert!(!apply_snapshot(&mut poll, &other, 500));
+    }
+
     #[test]
     fn our_choices_are_sorted_and_only_real_options() {
         let mut poll = the_poll();
         assert_eq!(set_choices(&mut poll, 1, &[2, 99, 1, 2], 50), [1, 2]);
         assert_eq!(poll.choices_of(1), [1, 2]);
         assert!(set_choices(&mut poll, 1, &[], 60).is_empty());
-        assert!(!poll.votes.contains_key(&1));
+        assert!(poll.choices_of(1).is_empty());
+        assert_eq!(poll.votes[&1].timestamp_ms, 60, "kept with its time");
     }
 
     #[test]

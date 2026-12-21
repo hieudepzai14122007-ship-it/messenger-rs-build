@@ -4,8 +4,8 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::model::{
-    AttachmentKind, AttachmentSummary, ChatMessage, Mention, Person, Poll, Presence, ReadReceipt,
-    ReplyTo, ThreadKey, ThreadSummary, UiEvent,
+    AttachmentKind, AttachmentSummary, ChatMessage, Mention, Person, Poll, PollVote, Presence,
+    ReadReceipt, ReplyTo, ThreadKey, ThreadSummary, UiEvent,
 };
 use crate::proto::table::{LsTable, PollData, PollEventType, WrappedMessage};
 
@@ -62,13 +62,27 @@ struct ThreadInput<'a> {
     mute_expire_time_ms: i64,
     /// Messenger's folder: "inbox", "pending" (a message request), "spam", ...
     folder: &'a str,
-    /// Why we can't reply, if we can't: "blocked" when we blocked them.
-    cannot_reply_reason: &'a str,
+    /// We blocked the other person (one-to-one chats): `None` when the row
+    /// doesn't say, which keeps what we knew.
+    blocked: Option<bool>,
 }
 
 /// The reason Messenger gives for "can't reply" when we blocked the other
 /// person (mautrix-meta reads `LSChangeViewerStatus` this way).
 const BLOCKED: &str = "blocked";
+/// The folder of one-to-one chats with people we blocked (mautrix-meta
+/// `folderBlocked`).
+const FOLDER_BLOCKED: &str = "blocked";
+
+/// Whether a thread row says we blocked the other person, as mautrix-meta
+/// reads it: the "blocked" folder, else the person's contact row in the same
+/// table (`blocks`), else nothing.
+fn blocked_on_load(folder: &str, key: ThreadKey, blocks: &HashMap<i64, bool>) -> Option<bool> {
+    if folder == FOLDER_BLOCKED {
+        return Some(true);
+    }
+    blocks.get(&key).copied()
+}
 
 /// Messenger's folder of message requests (mautrix-meta `folderPending`).
 const FOLDER_PENDING: &str = "pending";
@@ -203,7 +217,14 @@ pub struct Mapper {
     spam: HashSet<ThreadKey>,
     /// Polls to ask Messenger for in full (chat, poll id), taken by the backend.
     poll_fetches: Vec<(ThreadKey, i64)>,
+    /// Polls asked for in full, and when (MX `pollQueries`): only their
+    /// snapshots are taken.
+    poll_requests: HashMap<i64, i64>,
 }
+
+/// A chat list preview to put back: its text, and whether it was guessed
+/// from our messages.
+pub type Preview = (String, bool);
 
 /// Chats kept in the cache, newest first.
 const CACHED_THREADS: usize = 300;
@@ -428,11 +449,6 @@ impl Mapper {
     }
 
     /// Put back a message as it was before an optimistic change.
-    /// Takes a message out of a chat, returning it to be put back if needed.
-    pub fn remove_message(&mut self, thread: ThreadKey, id: &str) -> Option<ChatMessage> {
-        self.messages.get_mut(&thread)?.remove(id)
-    }
-
     pub fn restore(&mut self, msg: ChatMessage) -> ChatMessage {
         self.messages
             .entry(msg.thread)
@@ -739,6 +755,7 @@ impl Mapper {
         let old = self.threads.get(&key);
         let guessed = t.snippet.is_empty() && old.is_some_and(|r| r.guessed_snippet);
         let marked_unread = old.is_some_and(|r| r.marked_unread);
+        let was_blocked = old.is_some_and(|r| r.summary.blocked);
         let snippet = match old {
             Some(r) if guessed => r.summary.snippet.clone(),
             _ => t.snippet.to_string(),
@@ -755,7 +772,7 @@ impl Mapper {
             muted_until_ms: t.mute_expire_time_ms,
             request: t.folder == FOLDER_PENDING,
             read_watermark_ms: t.read_watermark_ms,
-            blocked: one_to_one && t.cannot_reply_reason == BLOCKED,
+            blocked: one_to_one && t.blocked.unwrap_or(was_blocked),
         };
         self.threads.insert(
             key,
@@ -818,6 +835,18 @@ impl Mapper {
 
         // 1. Contacts first: threads and messages below use their names.
         let mut new_contacts = Vec::new();
+        // Whom we blocked, as the contact rows say (mautrix-meta: the
+        // verify rows, read last, win).
+        let mut blocks: HashMap<i64, bool> = HashMap::new();
+        for c in &t.ls_delete_then_insert_contact {
+            blocks.insert(c.id, c.blocked_by_viewer_status != 0);
+        }
+        for c in &t.ls_verify_contact_row_exists {
+            blocks.insert(
+                c.contact_id,
+                c.is_blocked || c.blocked_by_viewer_status != 0,
+            );
+        }
         for c in &t.ls_verify_contact_row_exists {
             self.contacts.insert(
                 c.contact_id,
@@ -902,7 +931,7 @@ impl Mapper {
                 picture: &th.thread_picture_url,
                 mute_expire_time_ms: th.mute_expire_time_ms,
                 folder: &th.folder_name,
-                cannot_reply_reason: &th.cannot_reply_reason,
+                blocked: blocked_on_load(&th.folder_name, th.thread_key, &blocks),
             });
             changed_threads.insert(th.thread_key);
         }
@@ -924,7 +953,7 @@ impl Mapper {
                 picture: &th.thread_picture_url,
                 mute_expire_time_ms: th.mute_expire_time_ms,
                 folder: &th.folder_name,
-                cannot_reply_reason: &th.cannot_reply_reason,
+                blocked: blocked_on_load(&th.folder_name, th.thread_key, &blocks),
             });
             changed_threads.insert(th.thread_key);
         }
@@ -1784,31 +1813,37 @@ impl Mapper {
             }
             return Some(u.message_id.clone());
         }
+        let pending = self.poll_requests.contains_key(&u.poll_id);
         let (id, poll) = self.poll_mut(u.thread_key, u.poll_id)?;
+        let fetched = poll.fetched;
+        let previous_ms = poll.votes.get(&u.sender_id).map_or(0, |v| v.timestamp_ms);
         let changed = match u.poll_event_type {
             PollEventType::ADD_OPTION => polls::add_options(poll, u),
-            PollEventType::VOTE if poll.fetched => polls::apply_vote(poll, u),
+            PollEventType::VOTE if fetched => polls::apply_vote(poll, u),
             _ => false,
         };
-        // A vote for a poll we don't have in full, or one that names no
-        // choice (MX `fetchPollForVote`): ask for the whole poll.
-        let missed = u.poll_event_type == PollEventType::VOTE && (!poll.fetched || !changed);
+        // MX `fetchPollForVote`: ask for the whole poll when we don't have it
+        // in full, are already asking, or a newer vote names no choice.
+        let blank = u.poll_votes.is_empty() && u.poll_removals.is_empty();
+        let missed = u.poll_event_type == PollEventType::VOTE
+            && (!fetched || pending || (blank && previous_ms < u.timestamp_ms / 1000 * 1000));
         if missed {
             self.poll_fetches.push((u.thread_key, u.poll_id));
         }
         changed.then_some(id)
     }
 
-    /// A poll's full state arrived: applied to its message, in whichever chat.
+    /// A poll's full state arrived: applied to its message, in whichever chat,
+    /// if we asked for it (MX `wrapPollSnapshot`).
     fn apply_poll_snapshot(&mut self, snap: &PollData) -> Option<(ThreadKey, String)> {
+        let requested = self.poll_requests.remove(&snap.poll_id)?;
         let thread = self.messages.iter().find_map(|(k, msgs)| {
             msgs.values()
                 .any(|m| m.poll.as_ref().is_some_and(|p| p.id == snap.poll_id))
                 .then_some(*k)
         })?;
         let (id, poll) = self.poll_mut(thread, snap.poll_id)?;
-        polls::apply_snapshot(poll, snap);
-        Some((thread, id))
+        polls::apply_snapshot(poll, snap, requested).then_some((thread, id))
     }
 
     /// The message that started poll `poll_id` in `thread`, and its poll.
@@ -1822,31 +1857,103 @@ impl Mapper {
             })
     }
 
-    /// Polls to load in full, each once.
-    pub fn take_poll_fetches(&mut self) -> Vec<(ThreadKey, i64)> {
+    /// Polls to load in full, each once; they count as asked for at `now_ms`.
+    pub fn take_poll_fetches(&mut self, now_ms: i64) -> Vec<(ThreadKey, i64)> {
         let mut out = std::mem::take(&mut self.poll_fetches);
         out.sort_unstable();
         out.dedup();
+        for &(_, poll) in &out {
+            self.poll_requests.insert(poll, now_ms);
+        }
         out
     }
 
-    /// Our own choices in a poll, shown at once: the message before and
-    /// after, the poll's id and the choices to send (sorted, real options).
-    /// `None` when the poll is not there or not loaded in full yet.
+    /// Our own choices in a poll, shown at once, made at `now_ms`: our vote
+    /// before, the message after, the poll's id and the choices to send
+    /// (sorted, real options). `None` when the poll is not there or not
+    /// loaded in full yet.
     pub fn set_poll_choices(
         &mut self,
         thread: ThreadKey,
         message_id: &str,
         options: &[i64],
         now_ms: i64,
-    ) -> Option<(ChatMessage, ChatMessage, i64, Vec<i64>)> {
+    ) -> Option<(Option<PollVote>, ChatMessage, i64, Vec<i64>)> {
         let me = self.me;
         let m = self.messages.get_mut(&thread)?.get_mut(message_id)?;
-        let before = m.clone();
         let poll = m.poll.as_mut().filter(|p| p.fetched)?;
+        let before = poll.votes.get(&me).cloned();
         let chosen = polls::set_choices(poll, me, options, now_ms);
         let id = poll.id;
         Some((before, m.clone(), id, chosen))
+    }
+
+    /// Our vote made at `made_ms` was refused: put back our vote from
+    /// before, unless we voted again since. Other people's votes stay. The
+    /// message when it changed.
+    pub fn undo_poll_choices(
+        &mut self,
+        thread: ThreadKey,
+        message_id: &str,
+        before: Option<PollVote>,
+        made_ms: i64,
+    ) -> Option<ChatMessage> {
+        let me = self.me;
+        let m = self.messages.get_mut(&thread)?.get_mut(message_id)?;
+        let poll = m.poll.as_mut()?;
+        if poll.votes.get(&me).map(|v| v.timestamp_ms) != Some(made_ms) {
+            return None;
+        }
+        match before {
+            Some(vote) => poll.votes.insert(me, vote),
+            None => poll.votes.remove(&me),
+        };
+        Some(m.clone())
+    }
+
+    /// Remove a message for us only. When it was the chat's newest, the
+    /// list's preview becomes the newest one left. The message, and the
+    /// preview it had (with whether it was guessed) to put back on failure.
+    pub fn remove_for_me(
+        &mut self,
+        thread: ThreadKey,
+        id: &str,
+    ) -> Option<(ChatMessage, Option<Preview>, Vec<UiEvent>)> {
+        let msgs = self.messages.get_mut(&thread)?;
+        let removed = msgs.remove(id)?;
+        let newest = msgs
+            .values()
+            .filter(|m| !m.pending && !m.failed)
+            .max_by_key(|m| m.timestamp_ms);
+        let was_newest = newest.is_none_or(|n| n.timestamp_ms <= removed.timestamp_ms);
+        let snippet = newest.map(snippet_of).unwrap_or_default();
+        let mut old = None;
+        let mut events = Vec::new();
+        if was_newest
+            && let Some(row) = self.threads.get_mut(&thread)
+            && row.summary.snippet != snippet
+        {
+            old = Some((
+                std::mem::replace(&mut row.summary.snippet, snippet),
+                row.guessed_snippet,
+            ));
+            row.guessed_snippet = true;
+            events.push(UiEvent::ThreadsUpserted(vec![row.summary.clone()]));
+        }
+        Some((removed, old, events))
+    }
+
+    /// Put back a chat's preview (a removal was refused).
+    pub fn put_back_snippet(
+        &mut self,
+        thread: ThreadKey,
+        snippet: String,
+        guessed: bool,
+    ) -> Option<UiEvent> {
+        let row = self.threads.get_mut(&thread)?;
+        row.summary.snippet = snippet;
+        row.guessed_snippet = guessed;
+        Some(UiEvent::ThreadsUpserted(vec![row.summary.clone()]))
     }
 
     /// The person at the other end of a one-to-one chat: the chat's own key,
@@ -3295,8 +3402,8 @@ mod tests {
         assert!(msg.attachments.is_empty(), "the poll's card is the poll");
         // From the card only: it is loaded in full, once.
         assert!(!poll.fetched);
-        assert_eq!(m.take_poll_fetches(), [(GROUP, POLL)]);
-        assert!(m.take_poll_fetches().is_empty());
+        assert_eq!(m.take_poll_fetches(0), [(GROUP, POLL)]);
+        assert!(m.take_poll_fetches(0).is_empty());
         // Votes wait for the full poll (and ask for it again).
         let mut v = LsTable::default();
         v.ls_insert_message
@@ -3311,7 +3418,7 @@ mod tests {
             ..Default::default()
         });
         m.apply(&v);
-        assert_eq!(m.take_poll_fetches(), [(GROUP, POLL)]);
+        assert_eq!(m.take_poll_fetches(0), [(GROUP, POLL)]);
         // The full poll arrives, then the vote counts.
         let mut full = LsTable::default();
         full.ls_handle_placeholder_poll_data
@@ -3344,20 +3451,64 @@ mod tests {
         assert_eq!(kept.choices_of(BOB), [2]);
         assert_eq!(kept.options.len(), 3);
         // Our own vote, at once.
-        let (_, after, id, chosen) = m.set_poll_choices(GROUP, "mid.p", &[3, 1], 99).unwrap();
+        let (before, after, id, chosen) = m.set_poll_choices(GROUP, "mid.p", &[3, 1], 99).unwrap();
+        assert_eq!(before, None);
         assert_eq!((id, chosen.as_slice()), (POLL, &[1, 3][..]));
         assert_eq!(after.poll.unwrap().choices_of(ME), [1, 3]);
+        // Refused: ours is taken back, Bob's stays.
+        assert!(
+            m.undo_poll_choices(GROUP, "mid.p", None, 98).is_none(),
+            "not this vote"
+        );
+        let undone = m.undo_poll_choices(GROUP, "mid.p", None, 99).unwrap();
+        let poll = undone.poll.unwrap();
+        assert!(poll.choices_of(ME).is_empty());
+        assert_eq!(poll.choices_of(BOB), [2]);
     }
 
     #[test]
     fn blocking_shows_from_the_thread_row_and_from_viewer_status() {
         let mut m = Mapper::new(ME);
+        // A thread row's "can't reply" reason says nothing about blocking
+        // (mautrix-meta reads it only from viewer status rows).
         let mut t = thread(BOB, ThreadType::ONE_TO_ONE, "", 10, 10);
         t.ls_delete_then_insert_thread[0].cannot_reply_reason = "blocked".into();
+        assert!(!threads_of(&m.apply(&t))[0].blocked);
+        // The "blocked" folder does.
+        let mut t = thread(BOB, ThreadType::ONE_TO_ONE, "", 10, 10);
+        t.ls_delete_then_insert_thread[0].folder_name = "blocked".into();
         let ev = m.apply(&t);
         assert!(
             threads_of(&ev)[0].blocked,
             "a chat that loads already blocked"
+        );
+        // A row that says nothing keeps it blocked (the next sync).
+        let ev = m.apply(&thread(BOB, ThreadType::ONE_TO_ONE, "", 20, 20));
+        assert!(threads_of(&ev)[0].blocked, "still blocked after a resync");
+        // The person's contact row in the same table says it too.
+        let mut t = thread(BOB, ThreadType::ONE_TO_ONE, "", 30, 30);
+        t.ls_verify_contact_row_exists.push(contact(BOB, "Bob"));
+        assert!(!threads_of(&m.apply(&t))[0].blocked, "unblocked elsewhere");
+        let mut t = thread(BOB, ThreadType::ONE_TO_ONE, "", 40, 40);
+        t.ls_delete_then_insert_contact
+            .push(LsDeleteThenInsertContact {
+                id: BOB,
+                blocked_by_viewer_status: 1,
+                ..Default::default()
+            });
+        assert!(threads_of(&m.apply(&t))[0].blocked);
+        let mut t = thread(BOB, ThreadType::ONE_TO_ONE, "", 50, 50);
+        let mut c = contact(BOB, "Bob");
+        c.is_blocked = true;
+        t.ls_verify_contact_row_exists.push(c);
+        t.ls_delete_then_insert_contact
+            .push(LsDeleteThenInsertContact {
+                id: BOB,
+                ..Default::default()
+            });
+        assert!(
+            threads_of(&m.apply(&t))[0].blocked,
+            "the verify row is read last"
         );
         let status = |reason: &str| {
             let mut t = LsTable::default();
@@ -3455,12 +3606,26 @@ mod tests {
         t.ls_insert_message
             .push(message(GROUP, "mid.1", BOB, "lunch?", 20));
         m.apply(&t);
-        let gone = m.remove_message(GROUP, "mid.1").expect("it was there");
+        t.ls_insert_message
+            .push(message(GROUP, "mid.2", BOB, "phở!", 30));
+        m.apply(&t);
+        // Not the newest: the preview stays.
+        let (gone, old, events) = m.remove_for_me(GROUP, "mid.1").expect("it was there");
+        assert!(old.is_none() && events.is_empty());
         assert!(m.message(GROUP, "mid.1").is_none());
-        assert!(m.remove_message(GROUP, "mid.1").is_none(), "only once");
-        assert!(m.remove_message(GROUP, "mid.9").is_none());
+        assert!(m.remove_for_me(GROUP, "mid.1").is_none(), "only once");
+        assert!(m.remove_for_me(GROUP, "mid.9").is_none());
         m.restore(gone);
         assert_eq!(m.message(GROUP, "mid.1").unwrap().text, "lunch?");
+        // The newest: the preview becomes the one before, and can come back.
+        let before = m.thread(GROUP).unwrap().snippet.clone();
+        let (gone, old, events) = m.remove_for_me(GROUP, "mid.2").unwrap();
+        assert_eq!(threads_of(&events)[0].snippet, "lunch?");
+        let (text, guessed) = old.expect("the old preview");
+        assert_eq!(text, before);
+        m.restore(gone);
+        m.put_back_snippet(GROUP, text, guessed).unwrap();
+        assert_eq!(m.thread(GROUP).unwrap().snippet, before);
     }
 
     #[test]
