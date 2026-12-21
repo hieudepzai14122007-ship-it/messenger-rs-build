@@ -403,14 +403,30 @@ pub enum ViewerAction {
     Close,
     Open,
     Save,
+    /// The previous (-1) or next (1) photo of the chat.
+    Step(i32),
 }
 
-/// Full-window photo viewer. `full` is the large picture if loaded, `thumb` the small one.
+/// Where a photo is among the chat's photos and videos: (index, count), oldest first.
+pub type GalleryPos = (usize, usize);
+
+/// `current`'s place in `gallery` (oldest first), if it is there and not alone.
+pub fn gallery_pos(
+    gallery: &[AttachmentSummary],
+    current: &AttachmentSummary,
+) -> Option<GalleryPos> {
+    let i = gallery.iter().position(|g| g == current)?;
+    (gallery.len() > 1).then_some((i, gallery.len()))
+}
+
+/// Full-window photo viewer. `full` is the large picture if loaded, `thumb` the small
+/// one; `gallery` where it is among the chat's photos (arrows to move).
 pub fn viewer_ui(
     ctx: &egui::Context,
     a: &AttachmentSummary,
     full: Option<Lookup<'_>>,
     thumb: Option<&TextureHandle>,
+    gallery: Option<GalleryPos>,
 ) -> ViewerAction {
     let screen = ctx.content_rect();
     let mut action = ViewerAction::None;
@@ -506,6 +522,48 @@ pub fn viewer_ui(
                     action = ViewerAction::Save;
                 }
             }
+            // Previous / next, and where we are.
+            if let Some((i, n)) = gallery {
+                ui.painter().text(
+                    pos2(rect.center().x, rect.top() + bar_h / 2.0),
+                    Align2::CENTER_CENTER,
+                    format!("{} / {n}", i + 1),
+                    FontId::proportional(14.0),
+                    Color32::from_white_alpha(200),
+                );
+                for (step, x) in [(-1, rect.left() + 40.0), (1, rect.right() - 40.0)] {
+                    let enabled = if step < 0 { i > 0 } else { i + 1 < n };
+                    if !enabled {
+                        continue;
+                    }
+                    let r = Rect::from_center_size(pos2(x, area.center().y), vec2(44.0, 44.0));
+                    let hint = if step < 0 {
+                        "Previous (←)"
+                    } else {
+                        "Next (→)"
+                    };
+                    let resp = ui
+                        .interact(r, egui::Id::unique(("viewer_nav", step)), Sense::click())
+                        .on_hover_text(hint)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let alpha = if resp.hovered() { 70 } else { 36 };
+                    let painter = ui.painter();
+                    painter.circle_filled(r.center(), 22.0, Color32::from_white_alpha(alpha));
+                    let (c, d) = (r.center(), 6.0);
+                    let s = step as f32;
+                    painter.add(egui::Shape::line(
+                        vec![
+                            c + vec2(s * -d * 0.5 + 0.0, -d),
+                            c + vec2(s * d * 0.5, 0.0),
+                            c + vec2(s * -d * 0.5, d),
+                        ],
+                        egui::Stroke::new(2.2, Color32::WHITE),
+                    ));
+                    if resp.clicked() {
+                        action = ViewerAction::Step(step);
+                    }
+                }
+            }
             if backdrop.clicked() && matches!(action, ViewerAction::None) {
                 action = ViewerAction::Close;
             }
@@ -513,12 +571,38 @@ pub fn viewer_ui(
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         action = ViewerAction::Close;
     }
+    if let Some((i, n)) = gallery {
+        let (left, right) = ctx.input_mut(|inp| {
+            (
+                inp.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft),
+                inp.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight),
+            )
+        });
+        if left && i > 0 {
+            action = ViewerAction::Step(-1);
+        } else if right && i + 1 < n {
+            action = ViewerAction::Step(1);
+        }
+    }
     action
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gallery_positions() {
+        let a = |n: &str| {
+            AttachmentSummary::new(AttachmentKind::Image, n, Some(format!("https://x/{n}")))
+        };
+        let gallery = [a("1"), a("2"), a("3")];
+        assert_eq!(gallery_pos(&gallery, &a("1")), Some((0, 3)));
+        assert_eq!(gallery_pos(&gallery, &a("3")), Some((2, 3)));
+        assert_eq!(gallery_pos(&gallery, &a("9")), None);
+        // Alone: no arrows.
+        assert_eq!(gallery_pos(&[a("1")], &a("1")), None);
+    }
 
     fn att(kind: AttachmentKind, w: u32, h: u32) -> AttachmentSummary {
         AttachmentSummary {

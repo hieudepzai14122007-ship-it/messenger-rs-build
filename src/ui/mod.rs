@@ -448,13 +448,35 @@ impl App {
         let Some(a) = self.viewer.clone() else {
             return;
         };
+        // The chat's photos and videos, oldest first, to move through.
+        let mut gallery = self
+            .selected
+            .map(|k| info::shared(self.store.messages(k)).media)
+            .unwrap_or_default();
+        gallery.reverse();
+        let pos = media::gallery_pos(&gallery, &a);
+        // Ask for the neighbours now, so moving to them is instant.
+        if let Some((i, _)) = pos {
+            for n in [i.wrapping_sub(1), i + 1] {
+                if let Some(key) = gallery.get(n).and_then(media::full_key) {
+                    self.media.get(&key);
+                }
+            }
+        }
         let thumb = media::thumb_key(&a);
         let full = media::full_key(&a);
         // Look the thumbnail up first: it is shown while the full photo loads.
         let thumb_tex = thumb.and_then(|k| self.media.peek(&k).cloned());
         let lookup = full.as_ref().map(|k| self.media.get(k));
-        match media::viewer_ui(ctx, &a, lookup, thumb_tex.as_ref()) {
+        match media::viewer_ui(ctx, &a, lookup, thumb_tex.as_ref(), pos) {
             media::ViewerAction::None => {}
+            media::ViewerAction::Step(step) => {
+                if let Some((i, _)) = pos
+                    && let Some(next) = gallery.get(i.wrapping_add_signed(step as isize))
+                {
+                    self.viewer = Some(next.clone());
+                }
+            }
             media::ViewerAction::Close => self.viewer = None,
             media::ViewerAction::Open | media::ViewerAction::Save if a.url.is_none() => {}
             action => {
