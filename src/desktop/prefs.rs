@@ -21,6 +21,22 @@ pub struct Prefs {
     pub told_about_tray: bool,
     /// Light or dark colours, or whichever the system uses.
     pub theme: ThemeChoice,
+    /// The chat list's filter tab.
+    pub chat_filter: ChatFilter,
+    /// Chats pinned to the top of the list, top first (kept on this computer).
+    pub pinned: Vec<i64>,
+}
+
+/// Which chats the list shows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChatFilter {
+    #[default]
+    All,
+    Unread,
+    Groups,
+    /// Message requests (only shown here).
+    Requests,
 }
 
 /// The app's colours.
@@ -43,6 +59,8 @@ impl Default for Prefs {
             start_on_login: false,
             told_about_tray: false,
             theme: ThemeChoice::System,
+            chat_filter: ChatFilter::All,
+            pinned: Vec::new(),
         }
     }
 }
@@ -104,6 +122,8 @@ mod tests {
             ThemeChoice::Dark
         );
         assert_eq!(Prefs::from_json(b"not json"), Prefs::default());
+        let p = Prefs::from_json(br#"{"chat_filter": "unread", "pinned": [5]}"#);
+        assert_eq!((p.chat_filter, p.pinned), (ChatFilter::Unread, vec![5]));
     }
 
     #[test]
@@ -115,6 +135,8 @@ mod tests {
             start_on_login: true,
             told_about_tray: true,
             theme: ThemeChoice::Dark,
+            chat_filter: ChatFilter::Groups,
+            pinned: vec![3, 1],
         };
         let json = serde_json::to_vec(&p).unwrap();
         assert_eq!(Prefs::from_json(&json), p);

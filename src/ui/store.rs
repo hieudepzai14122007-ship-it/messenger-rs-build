@@ -62,8 +62,17 @@ impl Store {
         self.threads.values()
     }
 
+    /// Unread chats, not counting message requests.
     pub fn unread_count(&self) -> usize {
-        self.threads.values().filter(|t| t.unread).count()
+        self.threads
+            .values()
+            .filter(|t| t.unread && !t.request)
+            .count()
+    }
+
+    /// Message requests waiting for an answer.
+    pub fn request_count(&self) -> usize {
+        self.threads.values().filter(|t| t.request).count()
     }
 
     /// Thread keys sorted by last activity, newest first.
@@ -96,6 +105,7 @@ impl Store {
     }
 
     /// Every chat whose messages are here (in no particular order).
+    /// Chats whose messages are loaded.
     pub fn thread_keys(&self) -> impl Iterator<Item = ThreadKey> + '_ {
         self.messages.keys().copied()
     }
@@ -356,6 +366,8 @@ mod tests {
             encrypted: false,
             picture_url: None,
             muted_until_ms: 0,
+            request: false,
+            read_watermark_ms: 0,
         }
     }
 

@@ -406,6 +406,8 @@ mod tests {
             encrypted: false,
             picture_url: None,
             muted_until_ms,
+            request: false,
+            read_watermark_ms: 0,
         }
     }
 

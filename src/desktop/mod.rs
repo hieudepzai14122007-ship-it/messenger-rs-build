@@ -35,6 +35,8 @@ pub enum DesktopEvent {
     /// Turn new-message notifications on if off, off if on (the tray's check
     /// item; the UI then puts the check mark in step).
     ToggleNotifications,
+    /// Mark every unread chat read (the tray's menu).
+    MarkAllRead,
     /// Quit for real, even when closing only hides the window.
     Quit,
 }

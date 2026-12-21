@@ -58,7 +58,14 @@ struct ThreadInput<'a> {
     read_watermark_ms: i64,
     picture: &'a str,
     mute_expire_time_ms: i64,
+    /// Messenger's folder: "inbox", "pending" (a message request), "spam", ...
+    folder: &'a str,
 }
+
+/// Messenger's folder of message requests (mautrix-meta `folderPending`).
+const FOLDER_PENDING: &str = "pending";
+/// Its folder of spam (`folderSpam`): such chats are not shown.
+const FOLDER_SPAM: &str = "spam";
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct ThreadRow {
@@ -77,6 +84,7 @@ struct ThreadRow {
 
 impl ThreadRow {
     fn refresh_unread(&mut self) {
+        self.summary.read_watermark_ms = self.read_watermark_ms;
         self.summary.unread =
             self.marked_unread || self.summary.last_activity_ms > self.read_watermark_ms;
     }
@@ -183,7 +191,7 @@ const CACHED_CHATS_WITH_MESSAGES: usize = 60;
 /// Newest messages kept per chat in the cache.
 const CACHED_MESSAGES: usize = 40;
 /// Bumped when the cache's layout changes: an older cache is ignored.
-const CACHE_VERSION: u32 = 4;
+const CACHE_VERSION: u32 = 5;
 
 /// What the app keeps between runs so it opens with the chat list (names,
 /// pictures, previews) and the newest messages of recent chats, before
@@ -719,6 +727,8 @@ impl Mapper {
             encrypted: is_encrypted_type(t.thread_type),
             picture_url: picture,
             muted_until_ms: t.mute_expire_time_ms,
+            request: t.folder == FOLDER_PENDING,
+            read_watermark_ms: t.read_watermark_ms,
         };
         self.threads.insert(
             key,
@@ -848,6 +858,13 @@ impl Mapper {
 
         // 2. Threads.
         for th in &t.ls_delete_then_insert_thread {
+            // Spam is not shown (as mautrix-meta does not bridge it).
+            if th.folder_name == FOLDER_SPAM {
+                if self.threads.remove(&th.thread_key).is_some() {
+                    events.push(UiEvent::ThreadRemoved(th.thread_key));
+                }
+                continue;
+            }
             self.upsert_thread(ThreadInput {
                 key: th.thread_key,
                 thread_type: i64::from(th.thread_type),
@@ -857,10 +874,18 @@ impl Mapper {
                 read_watermark_ms: th.last_read_watermark_timestamp_ms,
                 picture: &th.thread_picture_url,
                 mute_expire_time_ms: th.mute_expire_time_ms,
+                folder: &th.folder_name,
             });
             changed_threads.insert(th.thread_key);
         }
         for th in &t.ls_update_or_insert_thread {
+            // Spam is not shown (as mautrix-meta does not bridge it).
+            if th.folder_name == FOLDER_SPAM {
+                if self.threads.remove(&th.thread_key).is_some() {
+                    events.push(UiEvent::ThreadRemoved(th.thread_key));
+                }
+                continue;
+            }
             self.upsert_thread(ThreadInput {
                 key: th.thread_key,
                 thread_type: i64::from(th.thread_type),
@@ -870,6 +895,7 @@ impl Mapper {
                 read_watermark_ms: th.last_read_watermark_timestamp_ms,
                 picture: &th.thread_picture_url,
                 mute_expire_time_ms: th.mute_expire_time_ms,
+                folder: &th.folder_name,
             });
             changed_threads.insert(th.thread_key);
         }
@@ -1444,6 +1470,8 @@ impl Mapper {
                 encrypted: true,
                 picture_url: contact.picture,
                 muted_until_ms: 0,
+                request: false,
+                read_watermark_ms: 0,
             },
             own_name: String::new(),
             read_watermark_ms: 0,
@@ -1609,6 +1637,8 @@ impl Mapper {
                 encrypted,
                 picture_url: person.picture_url.clone(),
                 muted_until_ms: 0,
+                request: false,
+                read_watermark_ms: 0,
             },
             own_name: String::new(),
             read_watermark_ms: now_ms,

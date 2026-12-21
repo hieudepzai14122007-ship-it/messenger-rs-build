@@ -166,6 +166,7 @@ impl App {
                 DesktopEvent::ToggleNotifications => {
                     self.set_notifications(!self.desktop.prefs.notifications);
                 }
+                DesktopEvent::MarkAllRead => self.mark_all_read(),
                 DesktopEvent::Quit => self.quit(ctx),
             }
         }
@@ -191,7 +192,7 @@ impl App {
         let reading = self.selected.filter(|_| !self.desktop.hidden);
         self.store
             .threads()
-            .filter(|t| t.unread && !t.is_muted(now) && Some(t.key) != reading)
+            .filter(|t| t.unread && !t.request && !t.is_muted(now) && Some(t.key) != reading)
             .count()
     }
 

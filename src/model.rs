@@ -25,6 +25,13 @@ pub struct ThreadSummary {
     /// otherwise until this time (ms since the epoch), as Messenger gives it.
     #[serde(default)]
     pub muted_until_ms: i64,
+    /// A message request: someone not connected to us wrote, and we have not
+    /// accepted yet (Messenger's "pending" folder).
+    #[serde(default)]
+    pub request: bool,
+    /// Messages up to this time (ms since the epoch) are read by us.
+    #[serde(default)]
+    pub read_watermark_ms: i64,
 }
 
 impl ThreadSummary {

@@ -10,6 +10,7 @@ mod forward;
 mod info;
 mod keys;
 mod link_card;
+mod list_filter;
 mod login;
 mod media;
 mod new_chat;

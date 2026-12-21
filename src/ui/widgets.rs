@@ -329,6 +329,45 @@ pub fn icon_button(
     }
 }
 
+/// A push pin (a pinned chat), `size` points tall, leaning right.
+pub fn pin_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    let r = size / 2.0;
+    let dir = vec2(0.5, -0.866); // up and to the right
+    let side = vec2(-dir.y, dir.x);
+    let head = center + dir * r * 0.35;
+    // The head: a short wide bar with a cap.
+    painter.line_segment(
+        [head - side * r * 0.42, head + side * r * 0.42],
+        Stroke::new(size * 0.16, color),
+    );
+    painter.line_segment(
+        [head, head + dir * r * 0.55],
+        Stroke::new(size * 0.24, color),
+    );
+    // The needle.
+    painter.line_segment(
+        [head, center - dir * r * 0.95],
+        Stroke::new(size * 0.09, color),
+    );
+}
+
+/// Two check marks (mark everything read), `size` points across.
+pub fn double_check_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    let r = size / 2.0;
+    let stroke = Stroke::new(size * 0.1, color);
+    for dx in [-0.28, 0.12] {
+        let c = center + vec2(dx * r, 0.0);
+        painter.add(egui::Shape::line(
+            vec![
+                c + vec2(-0.45 * r, 0.0),
+                c + vec2(-0.12 * r, 0.35 * r),
+                c + vec2(0.55 * r, -0.4 * r),
+            ],
+            stroke,
+        ));
+    }
+}
+
 /// A gear (Settings), `size` points across: a ring with eight teeth.
 pub fn gear_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
     let r = size / 2.0;

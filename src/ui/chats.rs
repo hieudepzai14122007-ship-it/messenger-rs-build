@@ -27,6 +27,8 @@ pub(super) enum RowAction {
     /// Until this time (ms since the epoch), -1 until unmuted, 0 to unmute.
     Mute(i64),
     AskDelete,
+    /// Pin it to the top of the list, or unpin it.
+    TogglePin,
 }
 
 /// The mute that `length` from now means (`None`: until unmuted).
@@ -40,12 +42,24 @@ pub(super) fn chat_menu(
     ui: &mut egui::Ui,
     t: &ThreadSummary,
     shown_unread: bool,
+    pinned: bool,
     now_ms: i64,
 ) -> Option<RowAction> {
     let mut action = None;
     if ui.button("Open").clicked() {
         action = Some(RowAction::Open);
         ui.close();
+    }
+    if !t.request {
+        let label = if pinned { "Unpin chat" } else { "Pin chat" };
+        if ui
+            .button(label)
+            .on_hover_text("Kept on this computer.")
+            .clicked()
+        {
+            action = Some(RowAction::TogglePin);
+            ui.close();
+        }
     }
     if shown_unread {
         if ui.button("Mark as read").clicked() {
@@ -105,6 +119,14 @@ impl App {
                 until_ms,
             }),
             RowAction::AskDelete => self.confirm_delete = Some(key),
+            RowAction::TogglePin => {
+                if super::list_filter::toggle_pin(&mut self.desktop.prefs.pinned, key) {
+                    self.desktop.save_prefs();
+                } else {
+                    let msg = format!("You can pin up to {} chats.", super::list_filter::MAX_PINS);
+                    self.notice = Some((msg, std::time::Instant::now()));
+                }
+            }
         }
     }
 
@@ -173,6 +195,11 @@ impl App {
             self.confirm_delete = None;
             if yes {
                 self.send(UiCommand::DeleteThread { thread: key });
+                let pinned = &mut self.desktop.prefs.pinned;
+                if let Some(i) = pinned.iter().position(|&k| k == key) {
+                    pinned.remove(i);
+                    self.desktop.save_prefs();
+                }
             }
         }
     }
@@ -224,6 +251,8 @@ mod tests {
             encrypted: false,
             picture_url: None,
             muted_until_ms: mute_until(1_000, Some(MINUTE_MS)),
+            request: false,
+            read_watermark_ms: 0,
         };
         assert!(summary.is_muted(1_000));
         assert!(!summary.is_muted(1_000 + MINUTE_MS));
