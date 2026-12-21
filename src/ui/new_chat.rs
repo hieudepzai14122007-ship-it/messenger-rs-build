@@ -166,7 +166,14 @@ impl App {
                                     continue;
                                 };
                                 let detail = if t.is_group { "Group" } else { "" };
-                                if person_row(ui, &p, &t.name, detail, t.key) {
+                                if person_row(
+                                    ui,
+                                    &p,
+                                    &t.name,
+                                    detail,
+                                    t.key,
+                                    t.picture_url.as_deref(),
+                                ) {
                                     pick = Some(Pick::Chat(key));
                                 }
                             }
@@ -190,7 +197,14 @@ impl App {
                                     hint(ui, &p, "No one else found.");
                                 }
                                 for person in new {
-                                    if person_row(ui, &p, &person.name, &person.detail, person.id) {
+                                    if person_row(
+                                        ui,
+                                        &p,
+                                        &person.name,
+                                        &person.detail,
+                                        person.id,
+                                        person.picture_url.as_deref(),
+                                    ) {
                                         pick = Some(Pick::Person(person.clone()));
                                     }
                                 }
@@ -258,7 +272,14 @@ fn hint(ui: &mut egui::Ui, p: &theme::Palette, text: &str) {
 }
 
 /// One chat or person: avatar, name, a line about them. True when clicked.
-fn person_row(ui: &mut egui::Ui, p: &theme::Palette, name: &str, detail: &str, seed: i64) -> bool {
+fn person_row(
+    ui: &mut egui::Ui,
+    p: &theme::Palette,
+    name: &str,
+    detail: &str,
+    seed: i64,
+    picture: Option<&str>,
+) -> bool {
     let width = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(vec2(width, ROW_HEIGHT), Sense::click());
     if !ui.is_rect_visible(rect) {
@@ -270,7 +291,7 @@ fn person_row(ui: &mut egui::Ui, p: &theme::Palette, name: &str, detail: &str, s
         painter.rect_filled(rect, CornerRadius::same(10), p.row_hover);
     }
     let avatar = pos2(rect.left() + 8.0 + AVATAR_RADIUS, rect.center().y);
-    widgets::avatar(&painter, avatar, AVATAR_RADIUS, name, seed);
+    widgets::avatar(&painter, avatar, AVATAR_RADIUS, name, seed, picture);
     let left = avatar.x + AVATAR_RADIUS + 12.0;
     let max = (rect.right() - 8.0 - left).max(10.0);
     let name_galley = widgets::one_line(ui, name, FontId::proportional(15.0), p.text, max);

@@ -166,6 +166,8 @@ pub struct ReadReceipt {
     pub name: String,
     /// Messages up to this time are seen.
     pub watermark_ms: i64,
+    /// Their profile picture.
+    pub picture_url: Option<String>,
 }
 
 /// A photo pasted from the clipboard: RGBA8, not premultiplied.

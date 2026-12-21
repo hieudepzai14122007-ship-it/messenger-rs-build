@@ -204,7 +204,14 @@ impl App {
         }
 
         let avatar_center = pos2(bg_rect.left() + 10.0 + AVATAR_RADIUS, rect.center().y);
-        widgets::avatar(&painter, avatar_center, AVATAR_RADIUS, &t.name, t.key);
+        widgets::avatar(
+            &painter,
+            avatar_center,
+            AVATAR_RADIUS,
+            &t.name,
+            t.key,
+            t.picture_url.as_deref(),
+        );
 
         let text_left = avatar_center.x + AVATAR_RADIUS + 12.0;
         let right = bg_rect.right() - 12.0;

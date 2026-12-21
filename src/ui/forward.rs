@@ -139,7 +139,7 @@ impl App {
                                 continue;
                             };
                             let sent = dialog.sent.contains(&key);
-                            if chat_row(ui, &p, &t.name, key, sent) {
+                            if chat_row(ui, &p, t, sent) {
                                 send_to = Some(key);
                             }
                         }
@@ -186,7 +186,13 @@ impl App {
 }
 
 /// One chat: avatar, name and a Send button (or "Sent"). True when Send is clicked.
-fn chat_row(ui: &mut egui::Ui, p: &theme::Palette, name: &str, seed: i64, sent: bool) -> bool {
+fn chat_row(
+    ui: &mut egui::Ui,
+    p: &theme::Palette,
+    t: &crate::model::ThreadSummary,
+    sent: bool,
+) -> bool {
+    let (name, seed) = (t.name.as_str(), t.key);
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(vec2(width, ROW_HEIGHT), Sense::hover());
     if !ui.is_rect_visible(rect) {
@@ -194,7 +200,14 @@ fn chat_row(ui: &mut egui::Ui, p: &theme::Palette, name: &str, seed: i64, sent: 
     }
     let painter = ui.painter_at(rect);
     let avatar = pos2(rect.left() + 8.0 + AVATAR_RADIUS, rect.center().y);
-    widgets::avatar(&painter, avatar, AVATAR_RADIUS, name, seed);
+    widgets::avatar(
+        &painter,
+        avatar,
+        AVATAR_RADIUS,
+        name,
+        seed,
+        t.picture_url.as_deref(),
+    );
     let button_w = 74.0;
     let left = avatar.x + AVATAR_RADIUS + 12.0;
     let max = (rect.right() - button_w - 16.0 - left).max(10.0);

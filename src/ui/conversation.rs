@@ -1338,6 +1338,7 @@ impl App {
                         .map(|(_, age)| 1.0 - age.as_secs_f32() / FLASH.as_secs_f32()),
                     editing: view.editing.as_ref().is_some_and(|(id, _)| *id == m.id),
                     my_reaction: my_reaction(m),
+                    sender_picture: store.picture_of(thread.key, m.sender_id),
                 };
                 let top = ui.cursor().top();
                 // Far outside the view and unchanged since it was last laid out: only
@@ -1571,7 +1572,14 @@ fn header_ui(ui: &mut egui::Ui, thread: &ThreadSummary, info_open: bool) -> Head
     let mut click = HeaderClick::None;
     ui.horizontal(|ui| {
         let (rect, avatar) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::click());
-        widgets::avatar(ui.painter(), rect.center(), 20.0, &thread.name, thread.key);
+        widgets::avatar(
+            ui.painter(),
+            rect.center(),
+            20.0,
+            &thread.name,
+            thread.key,
+            thread.picture_url.as_deref(),
+        );
         let mut info = avatar
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .clicked();
@@ -1672,6 +1680,8 @@ struct MessageRow<'a> {
     /// Being edited in the composer.
     editing: bool,
     my_reaction: Option<String>,
+    /// The sender's profile picture (incoming messages).
+    sender_picture: Option<&'a str>,
 }
 
 impl MessageRow<'_> {
@@ -1868,6 +1878,7 @@ impl MessageRow<'_> {
                     14.0,
                     &m.sender_name,
                     m.sender_id,
+                    self.sender_picture,
                 );
             }
         }
@@ -2334,6 +2345,7 @@ impl MessageRow<'_> {
                     14.0,
                     &m.sender_name,
                     m.sender_id,
+                    self.sender_picture,
                 );
             }
 
@@ -2566,6 +2578,7 @@ fn seen_line(
             7.0,
             &s.name,
             s.user_id,
+            s.picture_url.as_deref(),
         );
         x -= 16.0;
     }
@@ -2644,6 +2657,7 @@ fn typing_bubble(ui: &mut egui::Ui, p: &theme::Palette, typists: &[Typist], is_g
             14.0,
             &first.name,
             first.user_id,
+            first.picture.as_deref(),
         );
     }
     ui.add_space(6.0);

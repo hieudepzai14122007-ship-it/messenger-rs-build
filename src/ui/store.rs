@@ -23,6 +23,7 @@ pub const UNSENT_QUOTE: &str = "Message unsent";
 pub struct Typist {
     pub user_id: i64,
     pub name: String,
+    pub picture: Option<String>,
     until: Instant,
 }
 
@@ -115,13 +116,30 @@ impl Store {
         self.receipts.insert(thread, receipts);
     }
 
+    /// Someone's profile picture, as seen from a chat: a member's, or in a
+    /// one-to-one chat the other person's (the chat's picture).
+    pub fn picture_of(&self, thread: ThreadKey, user_id: i64) -> Option<&str> {
+        let member = self
+            .receipts(thread)
+            .iter()
+            .find(|r| r.user_id == user_id)
+            .and_then(|r| r.picture_url.as_deref());
+        member.or_else(|| {
+            self.thread(thread)
+                .filter(|t| !t.is_group && t.key == user_id)
+                .and_then(|t| t.picture_url.as_deref())
+        })
+    }
+
     pub fn set_typing(&mut self, thread: ThreadKey, user_id: i64, name: String, typing: bool) {
+        let picture = self.picture_of(thread, user_id).map(str::to_string);
         let list = self.typing.entry(thread).or_default();
         list.retain(|t| t.user_id != user_id);
         if typing {
             list.push(Typist {
                 user_id,
                 name,
+                picture,
                 until: Instant::now() + TYPING_TIMEOUT,
             });
         }

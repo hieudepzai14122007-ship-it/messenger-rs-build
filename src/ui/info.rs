@@ -68,9 +68,17 @@ fn add_link(links: &mut Vec<(String, String)>, title: &str, url: &str) {
     links.push((title, url.to_string()));
 }
 
-/// The people in a chat (name, id): us first (id 0), then the others by name.
-pub(super) fn members(receipts: &[ReadReceipt]) -> Vec<(String, i64)> {
-    let mut people: Vec<(String, i64)> = receipts
+/// Someone in a group chat.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Member {
+    pub name: String,
+    pub id: i64,
+    pub picture: Option<String>,
+}
+
+/// The people in a chat: us first (id 0), then the others by name.
+pub(super) fn members(receipts: &[ReadReceipt]) -> Vec<Member> {
+    let mut people: Vec<Member> = receipts
         .iter()
         .map(|r| {
             let name = if r.name.is_empty() {
@@ -78,11 +86,22 @@ pub(super) fn members(receipts: &[ReadReceipt]) -> Vec<(String, i64)> {
             } else {
                 r.name.clone()
             };
-            (name, r.user_id)
+            Member {
+                name,
+                id: r.user_id,
+                picture: r.picture_url.clone(),
+            }
         })
         .collect();
-    people.sort_by_key(|(n, _)| text::fold(n));
-    people.insert(0, ("You".to_string(), 0));
+    people.sort_by_key(|m| text::fold(&m.name));
+    people.insert(
+        0,
+        Member {
+            name: "You".to_string(),
+            id: 0,
+            picture: None,
+        },
+    );
     people
 }
 
@@ -165,6 +184,7 @@ impl App {
                                 36.0,
                                 &thread.name,
                                 thread.key,
+                                thread.picture_url.as_deref(),
                             );
                             ui.add_space(6.0);
                             ui.label(
@@ -195,8 +215,8 @@ impl App {
 
                         if let Some(members) = &members {
                             section(ui, &p, &format!("Members · {}", members.len()));
-                            for (name, id) in members {
-                                member_row(ui, &p, name, *id);
+                            for m in members {
+                                member_row(ui, &p, m);
                             }
                         }
 
@@ -442,14 +462,15 @@ fn empty(ui: &mut egui::Ui, p: &theme::Palette, text: &str) {
     ui.label(RichText::new(text).color(p.text_weak).small());
 }
 
-fn member_row(ui: &mut egui::Ui, p: &theme::Palette, name: &str, seed: i64) {
+fn member_row(ui: &mut egui::Ui, p: &theme::Palette, member: &Member) {
+    let (name, seed) = (member.name.as_str(), member.id);
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(vec2(width, 36.0), Sense::hover());
     if !ui.is_rect_visible(rect) {
         return;
     }
     let c = pos2(rect.left() + 14.0, rect.center().y);
-    widgets::avatar(ui.painter(), c, 14.0, name, seed);
+    widgets::avatar(ui.painter(), c, 14.0, name, seed, member.picture.as_deref());
     let left = c.x + 22.0;
     let galley = widgets::one_line(
         ui,
@@ -553,17 +574,21 @@ mod tests {
             user_id: id,
             name: name.into(),
             watermark_ms: 0,
+            picture_url: None,
         };
         let names = |rs: &[ReadReceipt]| -> Vec<String> {
-            members(rs).into_iter().map(|(n, _)| n).collect()
+            members(rs).into_iter().map(|m| m.name).collect()
         };
         assert_eq!(
             names(&[r(1, "Zoe"), r(2, "Ánh"), r(3, "")]),
             ["You", "Ánh", "Someone", "Zoe"]
         );
         assert_eq!(
-            members(&[r(7, "Zoe")]),
-            [("You".to_string(), 0), ("Zoe".to_string(), 7)]
+            members(&[r(7, "Zoe")])
+                .iter()
+                .map(|m| (m.name.as_str(), m.id))
+                .collect::<Vec<_>>(),
+            [("You", 0), ("Zoe", 7)]
         );
         assert_eq!(names(&[]), ["You"]);
     }

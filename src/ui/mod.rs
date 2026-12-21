@@ -13,6 +13,7 @@ mod link_card;
 mod login;
 mod media;
 mod new_chat;
+mod pictures;
 mod reactions;
 mod search;
 mod search_all;
@@ -384,6 +385,7 @@ impl eframe::App for App {
                 }
             }
         }
+        pictures::sync(&ctx, &mut self.media);
         for key in self.media.take_requests() {
             self.send(UiCommand::LoadImage(key));
         }

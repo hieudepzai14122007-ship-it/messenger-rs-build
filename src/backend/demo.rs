@@ -1035,8 +1035,8 @@ impl Demo {
             .filter(|(_, name, _)| !query.is_empty() && name.to_lowercase().contains(&query))
             .map(|(id, name, detail)| Person {
                 id,
+                picture_url: demo_face(&name),
                 name,
-                picture_url: None,
                 detail: detail.into(),
             })
             .collect()
@@ -1063,7 +1063,7 @@ impl Demo {
                 unread: false,
                 is_group: false,
                 encrypted: true,
-                picture_url: None,
+                picture_url: person.picture_url.clone(),
                 muted_until_ms: 0,
             },
             lang: Lang::En,
@@ -1111,7 +1111,10 @@ impl Demo {
                     unread: spec.unread,
                     is_group: spec.people.len() > 1,
                     encrypted: spec.encrypted,
-                    picture_url: None,
+                    picture_url: match spec.people {
+                        [one] => demo_face(one),
+                        _ => None,
+                    },
                     muted_until_ms: 0,
                 },
                 lang: spec.lang,
@@ -1180,6 +1183,7 @@ impl Demo {
                     user_id: *id,
                     name: name.clone(),
                     watermark_ms: read_up_to,
+                    picture_url: demo_face(name),
                 })
                 .collect();
             out.push(t);
@@ -1764,6 +1768,16 @@ impl Rng {
     }
 }
 
+/// A made-up profile picture for someone in the demo, drawn by `draw_demo_picture`.
+/// Some people have none, so their initials show, as for real accounts.
+fn demo_face(name: &str) -> Option<String> {
+    let seed = name
+        .bytes()
+        .fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
+    let slug: String = name.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    (seed % 4 != 0).then(|| format!("demo:face-{slug}?128x128"))
+}
+
 /// Answer a `LoadImage` in the demo: local files are decoded for real, `demo:` pictures
 /// are drawn, anything else would need the network.
 fn load_demo_image(key: &ImageKey) -> Result<DecodedImage, String> {
@@ -1883,13 +1897,24 @@ fn draw_demo_picture(spec: &str, max_side: u32) -> DecodedImage {
         .fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
     let hue = (seed % 360) as f32;
     let sticker = name.starts_with("sticker");
+    let face = name.starts_with("face");
     let video = name.starts_with("video");
     let aspect = h as f32 / w as f32;
     let mut px = vec![0u8; (w * h * 4) as usize];
     for y in 0..h {
         for x in 0..w {
             let (fx, fy) = (x as f32 / w as f32, y as f32 / h as f32);
-            let rgba: [f32; 4] = if sticker {
+            let rgba: [f32; 4] = if face {
+                // Head and shoulders on a coloured background.
+                let head = ((fx - 0.5).powi(2) + (fy - 0.4).powi(2)).sqrt() < 0.19;
+                let body = ((fx - 0.5).powi(2) / 0.12 + (fy - 1.02).powi(2) / 0.16) < 1.0;
+                let c = if head || body {
+                    hsv(hue + 30.0, 0.25, 0.97)
+                } else {
+                    hsv(hue, 0.55, 0.75 - 0.2 * fy)
+                };
+                [c[0], c[1], c[2], 1.0]
+            } else if sticker {
                 let (dx, dy) = (fx - 0.5, fy - 0.5);
                 let r = (dx * dx + dy * dy).sqrt();
                 let eye = ((fx - 0.36).powi(2) + (fy - 0.4).powi(2)).sqrt() < 0.05

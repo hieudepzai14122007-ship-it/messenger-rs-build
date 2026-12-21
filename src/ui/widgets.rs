@@ -7,8 +7,20 @@ use egui::{Align2, Color32, FontId, Galley, Painter, Pos2, Rect, Stroke, Ui, pos
 
 use super::{fonts, text, theme};
 
-/// Round avatar with initials.
-pub fn avatar(painter: &Painter, center: Pos2, radius: f32, name: &str, seed: i64) {
+/// Round avatar: the profile picture at `picture` once it is loaded, initials
+/// until then (and when there is none).
+pub fn avatar(
+    painter: &Painter,
+    center: Pos2,
+    radius: f32,
+    name: &str,
+    seed: i64,
+    picture: Option<&str>,
+) {
+    if let Some(pic) = super::pictures::get(painter.ctx(), picture) {
+        painter.add(pic.disc(center, radius));
+        return;
+    }
     painter.circle_filled(center, radius, theme::avatar_color(seed));
     let initials = text::initials(name);
     let size = if initials.chars().count() > 1 {

@@ -139,12 +139,11 @@ impl App {
         if resp.hovered() {
             painter.rect_filled(bg, CornerRadius::same(10), p.row_hover);
         }
-        let name = self
-            .store
-            .thread(hit.thread)
-            .map_or_else(String::new, |t| t.name.clone());
+        let thread = self.store.thread(hit.thread);
+        let name = thread.map_or_else(String::new, |t| t.name.clone());
+        let picture = thread.and_then(|t| t.picture_url.as_deref());
         let avatar = pos2(bg.left() + 10.0 + AVATAR_RADIUS, rect.center().y);
-        widgets::avatar(&painter, avatar, AVATAR_RADIUS, &name, hit.thread);
+        widgets::avatar(&painter, avatar, AVATAR_RADIUS, &name, hit.thread, picture);
         let left = avatar.x + AVATAR_RADIUS + 12.0;
         let right = bg.right() - 12.0;
 

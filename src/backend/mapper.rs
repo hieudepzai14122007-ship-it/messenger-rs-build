@@ -1300,6 +1300,7 @@ impl Mapper {
                 user_id: id,
                 name: self.person_name(id),
                 watermark_ms: w,
+                picture_url: self.contacts.get(&id).and_then(|c| c.picture.clone()),
             })
             .collect();
         out.sort_by_key(|r| (std::cmp::Reverse(r.watermark_ms), r.user_id));
