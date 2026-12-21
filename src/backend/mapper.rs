@@ -1770,6 +1770,53 @@ impl Mapper {
         UiEvent::ThreadsUpserted(vec![row.summary.clone()])
     }
 
+    /// A group we just made, shown until Messenger sends its row: its people
+    /// (named in the list until the group has a name) and `name`.
+    pub fn start_group(
+        &mut self,
+        key: ThreadKey,
+        people: &[Person],
+        name: &str,
+        now_ms: i64,
+    ) -> UiEvent {
+        for p in people {
+            self.contacts.entry(p.id).or_insert_with(|| Contact {
+                name: p.name.clone(),
+                first_name: String::new(),
+                picture: p.picture_url.clone(),
+            });
+            self.receipts
+                .entry(key)
+                .or_default()
+                .entry(p.id)
+                .or_insert(0);
+        }
+        let name = name.trim().to_string();
+        let shown = self.display_name(key, &name, false);
+        let row = self.threads.entry(key).or_insert_with(|| ThreadRow {
+            summary: ThreadSummary {
+                key,
+                name: shown,
+                snippet: String::new(),
+                last_activity_ms: now_ms,
+                unread: false,
+                is_group: true,
+                encrypted: false,
+                picture_url: None,
+                muted_until_ms: 0,
+                request: false,
+                read_watermark_ms: 0,
+            },
+            own_name: name,
+            read_watermark_ms: now_ms,
+            // `GROUP_THREAD`.
+            thread_type: 2,
+            guessed_snippet: false,
+            marked_unread: false,
+        });
+        UiEvent::ThreadsUpserted(vec![row.summary.clone()])
+    }
+
     /// Keep (or, empty, forget) the text typed in a chat and not sent yet.
     /// True when it changed.
     pub fn set_draft(&mut self, thread: ThreadKey, text: String) -> bool {
@@ -2997,6 +3044,41 @@ mod tests {
             !t.encrypted && t.unread,
             "an existing chat is left as it is"
         );
+    }
+
+    #[test]
+    fn a_new_group_is_shown_with_its_people_until_its_row_arrives() {
+        let person = |id, name: &str| Person {
+            id,
+            name: name.into(),
+            picture_url: None,
+            detail: String::new(),
+        };
+        let people = [person(BOB, "Bob Lee"), person(300, "Lan Tran")];
+        let mut m = Mapper::new(ME);
+        let UiEvent::ThreadsUpserted(list) = m.start_group(GROUP, &people, "", 5_000) else {
+            panic!("a new group is shown");
+        };
+        assert!(list[0].is_group && !list[0].encrypted);
+        assert!(
+            list[0].name.contains("Bob") && list[0].name.contains("Lan"),
+            "{}",
+            list[0].name
+        );
+        assert_eq!(m.members(GROUP), [BOB, 300]);
+
+        let mut m = Mapper::new(ME);
+        m.start_group(GROUP, &people, "  Trip  ", 5_000);
+        assert_eq!(m.thread(GROUP).unwrap().name, "Trip");
+        // Messenger's row takes over.
+        m.apply(&thread(
+            GROUP,
+            ThreadType::GROUP_THREAD,
+            "Trip 2026",
+            6_000,
+            6_000,
+        ));
+        assert_eq!(m.thread(GROUP).unwrap().name, "Trip 2026");
     }
 
     #[test]

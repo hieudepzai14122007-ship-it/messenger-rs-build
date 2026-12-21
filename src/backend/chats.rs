@@ -33,6 +33,11 @@ pub(super) enum Done {
         result: Result<Vec<Person>, String>,
     },
     ChatStartFailed(String),
+    GroupCreated {
+        people: Vec<Person>,
+        name: String,
+        result: Result<ThreadKey, String>,
+    },
     Group {
         thread: ThreadKey,
         change: GroupChange,
@@ -206,6 +211,32 @@ impl Backend {
         });
     }
 
+    /// Make a group (MX `CreateGroup`), then name it with a rename. Groups
+    /// made here are not encrypted, as MX makes them.
+    pub(super) fn create_group(&mut self, people: Vec<Person>, name: String) {
+        let Some(client) = self.client().cloned() else {
+            return self.emit(UiEvent::Notice(OFFLINE.into()));
+        };
+        if people.len() < 2 {
+            return self.emit(UiEvent::Notice(
+                "Pick at least two people for a group.".into(),
+            ));
+        }
+        let tx = self.internal_tx.clone();
+        tokio::spawn(async move {
+            let ids: Vec<i64> = people.iter().map(|p| p.id).collect();
+            let result = client
+                .create_group(&ids)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Internal::Chats(Done::GroupCreated {
+                people,
+                name,
+                result,
+            }));
+        });
+    }
+
     /// Open the chat with `person`: the one in the list, or a new one. A new
     /// chat is encrypted when this computer can send encrypted messages, as
     /// new one-to-one chats on Messenger are.
@@ -330,6 +361,22 @@ impl Backend {
                     query,
                     people: result.map_err(|_| "The search failed.".to_string()),
                 });
+            }
+            Done::GroupCreated {
+                people,
+                name,
+                result: Ok(key),
+            } => {
+                let ev = self.mapper.start_group(key, &people, &name, now_ms());
+                self.emit(ev);
+                self.emit(UiEvent::ChatStarted(key));
+                if !name.trim().is_empty() {
+                    self.change_group(key, GroupChange::Rename(name.trim().to_string()));
+                }
+            }
+            Done::GroupCreated { result: Err(e), .. } => {
+                tracing::warn!(error = %e, "creating a group failed");
+                self.emit(UiEvent::Notice(format!("Could not create the group: {e}")));
             }
             Done::ChatStartFailed(e) => {
                 tracing::warn!(error = %e, "starting the chat failed");

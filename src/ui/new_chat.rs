@@ -1,6 +1,6 @@
 //! "New message": the pencil button next to the chat list's title, and the
-//! dialog that finds a chat or a person to write to. The same dialog adds
-//! people to a group, from its details panel.
+//! dialog that finds a chat or a person to write to. The same dialog makes
+//! a new group, and adds people to a group from its details panel.
 
 use std::time::{Duration, Instant};
 
@@ -18,6 +18,8 @@ const SEARCH_DELAY: Duration = Duration::from_millis(350);
 const MAX_CHATS: usize = 5;
 const ROW_HEIGHT: f32 = 52.0;
 const AVATAR_RADIUS: f32 = 18.0;
+/// People besides you that a new group needs.
+const GROUP_MIN: usize = 2;
 
 /// The open "New message" dialog.
 #[derive(Default)]
@@ -32,6 +34,10 @@ pub(super) struct NewChat {
     focused: bool,
     /// Adding people to this group, rather than starting a chat.
     add_to: Option<ThreadKey>,
+    /// Making a new group, rather than starting a chat.
+    group: bool,
+    /// The new group's name; may stay empty.
+    name: String,
     /// The people picked to add, in the order picked.
     chosen: Vec<Person>,
 }
@@ -43,6 +49,23 @@ impl NewChat {
             add_to: Some(thread),
             ..Self::default()
         }
+    }
+
+    /// Picks several people: adding to a group or making one.
+    fn picks_many(&self) -> bool {
+        self.add_to.is_some() || self.group
+    }
+
+    /// Whether what was picked can be acted on.
+    fn ready(&self) -> bool {
+        let least = if self.group { GROUP_MIN } else { 1 };
+        self.chosen.len() >= least
+    }
+
+    /// Switches "New message" to making a group, keeping what was typed.
+    fn to_group(&mut self) {
+        self.group = true;
+        self.focused = false;
     }
 
     /// Picks someone to add, or unpicks them.
@@ -84,8 +107,10 @@ impl NewChat {
 enum Pick {
     Chat(ThreadKey),
     Person(Person),
-    /// Add the chosen people to the group.
+    /// Add the chosen people to the group, or make the group.
     Add,
+    /// Switch to making a group.
+    Group,
 }
 
 impl App {
@@ -124,12 +149,14 @@ impl App {
         let p = theme::palette(ctx);
         let query = text::fold(dialog.query.trim());
         let adding = dialog.add_to.is_some();
+        let grouping = dialog.group;
+        let multi = dialog.picks_many();
         // People already in the group are not offered again.
         let members: Vec<i64> = dialog.add_to.map_or_else(Vec::new, |k| {
             self.store.receipts(k).iter().map(|r| r.user_id).collect()
         });
         // Chats already in the list whose name matches.
-        let chats: Vec<ThreadKey> = if query.is_empty() || adding {
+        let chats: Vec<ThreadKey> = if query.is_empty() || multi {
             Vec::new()
         } else {
             let keys = self.store.sorted_keys().to_vec();
@@ -153,23 +180,45 @@ impl App {
             .frame(frame)
             .show(ctx, |ui| {
                 ui.set_width(380.0);
-                let title = if adding { "Add people" } else { "New message" };
+                let title = if adding {
+                    "Add people"
+                } else if grouping {
+                    "New group"
+                } else {
+                    "New message"
+                };
                 ui.label(
                     RichText::new(title)
                         .font(FontId::new(17.0, fonts::bold()))
                         .color(p.text),
                 );
-                if adding && !dialog.chosen.is_empty() {
+                if multi && !dialog.chosen.is_empty() {
                     ui.add_space(4.0);
                     let names: Vec<&str> = dialog.chosen.iter().map(|c| c.name.as_str()).collect();
+                    let lead = if adding { "Adding" } else { "With" };
                     ui.label(
-                        RichText::new(format!("Adding: {}", names.join(", ")))
+                        RichText::new(format!("{lead}: {}", names.join(", ")))
                             .color(p.text_weak)
                             .small(),
                     );
                 }
                 ui.add_space(10.0);
-                let placeholder = if adding {
+                if grouping {
+                    ui.add(
+                        TextEdit::singleline(&mut dialog.name)
+                            .hint_text("Group name (optional)")
+                            .char_limit(100)
+                            .frame(
+                                Frame::new()
+                                    .fill(p.field_bg)
+                                    .corner_radius(CornerRadius::same(18))
+                                    .inner_margin(Margin::symmetric(14, 8)),
+                            )
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.add_space(8.0);
+                }
+                let placeholder = if multi {
                     "Type a name"
                 } else {
                     "To: type a name"
@@ -200,9 +249,14 @@ impl App {
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
+                        if !multi && query.is_empty() && group_row(ui, &p) {
+                            pick = Some(Pick::Group);
+                        }
                         if query.is_empty() {
                             let text = if adding {
                                 "Type a name to find someone to add."
+                            } else if grouping {
+                                "Type a name to find people for the group."
                             } else {
                                 "Type a name to find a chat or someone to write to."
                             };
@@ -267,12 +321,12 @@ impl App {
                             None => {}
                         }
                     });
-                // Adding: Enter adds the people picked.
-                if enter && adding && pick.is_none() && !dialog.chosen.is_empty() {
+                // Picking several: Enter acts on the people picked.
+                if enter && multi && pick.is_none() && dialog.ready() {
                     pick = Some(Pick::Add);
                 }
                 // Enter opens the first chat, or else the first person found.
-                if enter && !adding && pick.is_none() {
+                if enter && !multi && pick.is_none() {
                     pick = chats
                         .first()
                         .map(|&k| Pick::Chat(k))
@@ -286,10 +340,11 @@ impl App {
                 // height left, so the dialog would never shrink as results go.
                 let row = vec2(ui.available_width(), 32.0);
                 ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(Align::Center), |ui| {
-                    if adding {
-                        let label = match dialog.chosen.len() {
-                            0 | 1 => "Add".to_string(),
-                            n => format!("Add {n}"),
+                    if multi {
+                        let label = match (grouping, dialog.chosen.len()) {
+                            (true, _) => "Create".to_string(),
+                            (false, 0 | 1) => "Add".to_string(),
+                            (false, n) => format!("Add {n}"),
                         };
                         let add = egui::Button::new(
                             RichText::new(label)
@@ -299,7 +354,13 @@ impl App {
                         .fill(p.accent)
                         .corner_radius(CornerRadius::same(8))
                         .min_size(vec2(84.0, 32.0));
-                        if ui.add_enabled(!dialog.chosen.is_empty(), add).clicked() {
+                        let add = ui.add_enabled(dialog.ready(), add);
+                        let add = if grouping {
+                            add.on_disabled_hover_text("Pick at least two people.")
+                        } else {
+                            add
+                        };
+                        if add.clicked() {
                             pick = Some(Pick::Add);
                         }
                     }
@@ -315,14 +376,23 @@ impl App {
             close = true;
         }
         match pick {
-            Some(Pick::Person(person)) if adding => {
+            Some(Pick::Person(person)) if multi => {
                 dialog.toggle(&person);
+                self.new_chat = Some(dialog);
+            }
+            Some(Pick::Group) => {
+                dialog.to_group();
                 self.new_chat = Some(dialog);
             }
             Some(Pick::Add) => {
                 if let Some(thread) = dialog.add_to {
                     let people = dialog.chosen.iter().map(|c| c.id).collect();
                     self.send(UiCommand::AddMembers { thread, people });
+                } else if grouping {
+                    self.send(UiCommand::CreateGroup {
+                        people: dialog.chosen,
+                        name: dialog.name.trim().to_string(),
+                    });
                 }
             }
             Some(Pick::Chat(key)) => {
@@ -349,6 +419,34 @@ fn section(ui: &mut egui::Ui, p: &theme::Palette, title: &str) {
             .color(p.text_weak),
     );
     ui.add_space(4.0);
+}
+
+/// "Create a group", at the top of "New message". True when clicked.
+fn group_row(ui: &mut egui::Ui, p: &theme::Palette) -> bool {
+    let width = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, ROW_HEIGHT), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter_at(rect);
+        if resp.hovered() {
+            painter.rect_filled(rect, CornerRadius::same(10), p.row_hover);
+        }
+        let c = pos2(rect.left() + 8.0 + AVATAR_RADIUS, rect.center().y);
+        painter.circle_filled(c, AVATAR_RADIUS, p.accent);
+        widgets::people_icon(&painter, c, AVATAR_RADIUS * 1.25, egui::Color32::WHITE);
+        let left = c.x + AVATAR_RADIUS + 12.0;
+        let galley = widgets::one_line(
+            ui,
+            "Create a group",
+            FontId::new(15.0, fonts::bold()),
+            p.text,
+            (rect.right() - left).max(10.0),
+        );
+        let y = rect.center().y - galley.size().y / 2.0;
+        painter.galley(pos2(left, y), galley, p.text);
+    }
+    ui.add_space(8.0);
+    resp.clicked()
 }
 
 fn hint(ui: &mut egui::Ui, p: &theme::Palette, text: &str) {
@@ -410,6 +508,45 @@ fn person_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn person(id: i64) -> Person {
+        Person {
+            id,
+            name: format!("P{id}"),
+            picture_url: None,
+            detail: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_new_group_needs_two_people_and_keeps_the_search() {
+        let mut d = NewChat {
+            query: "lan".into(),
+            focused: true,
+            ..Default::default()
+        };
+        assert!(!d.picks_many());
+        d.to_group();
+        assert!(d.picks_many());
+        assert_eq!(d.query, "lan");
+        assert!(!d.focused, "the field takes the focus again");
+        assert!(!d.ready());
+        d.toggle(&person(1));
+        assert!(!d.ready(), "one person is a chat, not a group");
+        d.toggle(&person(2));
+        assert!(d.ready());
+        d.toggle(&person(1));
+        assert!(!d.ready());
+        assert_eq!(d.chosen.iter().map(|c| c.id).collect::<Vec<_>>(), [2]);
+    }
+
+    #[test]
+    fn adding_to_a_group_needs_one_person() {
+        let mut d = NewChat::add_people(5);
+        assert!(d.picks_many() && !d.ready());
+        d.toggle(&person(1));
+        assert!(d.ready());
+    }
 
     #[test]
     fn a_search_goes_out_once_the_typing_pauses_and_only_once() {

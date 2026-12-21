@@ -417,6 +417,29 @@ pub fn gear_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
     }
 }
 
+/// Two people side by side (a group), `size` points across.
+pub fn people_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    let r = size / 2.0;
+    let stroke = Stroke::new(size * 0.09, color);
+    // The one behind, at the right, then the one in front, at the left.
+    for (dx, scale) in [(r * 0.32, 0.8), (-r * 0.22, 1.0)] {
+        let head = center + vec2(dx, -r * 0.28 * scale);
+        painter.circle_stroke(head, r * 0.24 * scale, stroke);
+        let w = r * 0.42 * scale;
+        let top = head.y + r * 0.34 * scale;
+        let bottom = center.y + r * 0.48;
+        let shoulders = [
+            pos2(head.x - w, bottom),
+            pos2(head.x - w, top + w * 0.5),
+            pos2(head.x - w * 0.5, top),
+            pos2(head.x + w * 0.5, top),
+            pos2(head.x + w, top + w * 0.5),
+            pos2(head.x + w, bottom),
+        ];
+        painter.add(egui::Shape::line(shoulders.to_vec(), stroke));
+    }
+}
+
 /// A pencil writing on a sheet (the "new chat" button), `size` points across.
 pub fn compose_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
     let r = size / 2.0;

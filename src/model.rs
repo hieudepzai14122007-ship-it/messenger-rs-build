@@ -434,6 +434,12 @@ pub enum UiCommand {
     LoadStickerPack {
         id: String,
     },
+    /// Make a group with these people (2 or more), named `name` if it is not
+    /// empty; answered with `ChatStarted`.
+    CreateGroup {
+        people: Vec<Person>,
+        name: String,
+    },
     /// Find people to start a chat with; answered with `PeopleFound`.
     SearchPeople {
         query: String,

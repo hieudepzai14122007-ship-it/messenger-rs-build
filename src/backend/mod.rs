@@ -841,6 +841,7 @@ impl Backend {
             UiCommand::LoadStickerPack { id } => self.load_sticker_pack(id),
             UiCommand::SearchPeople { query } => self.search_people(query),
             UiCommand::StartChat { person } => self.start_chat(person),
+            UiCommand::CreateGroup { people, name } => self.create_group(people, name),
             UiCommand::SetDraft { thread, text } => self.set_draft(thread, text),
             UiCommand::LoadOlder { thread } => {
                 if self.is_encrypted(thread) {

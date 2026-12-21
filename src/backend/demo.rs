@@ -435,6 +435,7 @@ impl Demo {
                 });
             }
             UiCommand::StartChat { person } => self.start_chat(person),
+            UiCommand::CreateGroup { people, name } => self.create_group(people, name),
             // Demo drafts live in the UI only.
             UiCommand::SetDraft { .. } => {}
             UiCommand::LoadOlder { thread } => {
@@ -1249,6 +1250,52 @@ impl Demo {
         self.emit(UiEvent::ThreadsUpserted(vec![thread.summary.clone()]));
         self.threads.push(thread);
         self.emit(UiEvent::ChatStarted(person.id));
+    }
+
+    /// A new group with these people, empty.
+    fn create_group(&mut self, people: Vec<Person>, name: String) {
+        let key = 9_000_000 + self.threads.len() as i64;
+        let name = match name.trim() {
+            "" => people
+                .iter()
+                .map(|p| p.name.split_whitespace().next().unwrap_or(&p.name))
+                .collect::<Vec<_>>()
+                .join(", "),
+            n => n.to_string(),
+        };
+        let receipts = people
+            .iter()
+            .map(|p| ReadReceipt {
+                user_id: p.id,
+                name: p.name.clone(),
+                watermark_ms: 0,
+                picture_url: demo_face(&p.name),
+            })
+            .collect();
+        let thread = DemoThread {
+            summary: ThreadSummary {
+                key,
+                name,
+                snippet: String::new(),
+                last_activity_ms: now_ms(),
+                unread: false,
+                is_group: true,
+                encrypted: false,
+                picture_url: None,
+                muted_until_ms: 0,
+                request: false,
+                read_watermark_ms: 0,
+            },
+            lang: Lang::En,
+            people: people.into_iter().map(|p| (p.id, p.name)).collect(),
+            messages: Vec::new(),
+            older: Vec::new(),
+            receipts,
+        };
+        self.emit(UiEvent::ThreadsUpserted(vec![thread.summary.clone()]));
+        self.threads.push(thread);
+        self.emit_receipts(key);
+        self.emit(UiEvent::ChatStarted(key));
     }
 
     fn thread_mut(&mut self, key: ThreadKey) -> Option<&mut DemoThread> {
