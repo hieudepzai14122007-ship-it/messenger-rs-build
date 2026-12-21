@@ -957,17 +957,26 @@ impl Backend {
                 text,
                 otid,
                 reply_to,
+                mentions,
             } => {
-                let pending =
+                let mut pending =
                     self.mapper
                         .pending_message(thread, &otid, &text, reply_to.as_deref());
+                if !mentions.is_empty()
+                    && let Some(m) = self
+                        .mapper
+                        .mention_in_pending(thread, &otid, mentions.clone())
+                {
+                    pending = m;
+                }
                 self.emit(UiEvent::MessagesUpserted {
                     thread,
                     messages: vec![pending],
                 });
                 if self.is_encrypted(thread) {
-                    return self.send_encrypted_text(thread, otid, text, reply_to);
+                    return self.send_encrypted_text(thread, otid, text, reply_to, mentions);
                 }
+                let mention_data = crate::mentions::to_data(&text, &mentions);
                 let Some(client) = self.client().cloned() else {
                     let result = Err("Not connected.".to_string());
                     self.on_internal(Internal::SendDone {
@@ -980,7 +989,7 @@ impl Backend {
                 let tx = self.internal_tx.clone();
                 tokio::spawn(async move {
                     let result = client
-                        .send_text(thread, &otid, &text, reply_to.as_deref())
+                        .send_text(thread, &otid, &text, reply_to.as_deref(), mention_data)
                         .await
                         .map_err(|e| format!("{e:#}"));
                     if let Err(e) = &result {
@@ -1021,6 +1030,7 @@ impl Backend {
                 text: plan.text,
                 otid: crate::model::new_otid(),
                 reply_to: None,
+                mentions: Vec::new(),
             });
         }
         for a in plan.files {

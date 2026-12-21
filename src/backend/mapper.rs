@@ -115,6 +115,11 @@ struct MessageRow<'a> {
     reply_snippet: &'a str,
     reply_to_user_id: i64,
     reply_attachment_type: i64,
+    mention_ids: &'a str,
+    mention_offsets: &'a str,
+    mention_lengths: &'a str,
+    mention_types: &'a str,
+    sticker_id: i64,
 }
 
 macro_rules! message_row_from {
@@ -134,6 +139,11 @@ macro_rules! message_row_from {
                 reply_snippet: &m.reply_snippet,
                 reply_to_user_id: m.reply_to_user_id,
                 reply_attachment_type: i64::from(m.reply_attachment_type),
+                mention_ids: &m.mention_ids,
+                mention_offsets: &m.mention_offsets,
+                mention_lengths: &m.mention_lengths,
+                mention_types: &m.mention_types,
+                sticker_id: m.sticker_id,
             }
         }
     };
@@ -1017,6 +1027,18 @@ impl Mapper {
                 reply_to: reply_to.filter(|_| !m.is_unsent),
                 edited: m.edit_count > 0 && !m.is_unsent,
                 unsent: m.is_unsent,
+                mentions: if m.is_unsent {
+                    Vec::new()
+                } else {
+                    crate::mentions::parse(
+                        m.text,
+                        m.mention_ids,
+                        m.mention_offsets,
+                        m.mention_lengths,
+                        m.mention_types,
+                        m.thread_key,
+                    )
+                },
                 ..Default::default()
             };
             let thread_msgs = self.messages.entry(m.thread_key).or_default();
@@ -1361,6 +1383,18 @@ impl Mapper {
         msg
     }
 
+    /// Give the pending message `otid` its @mentions; returns the updated copy.
+    pub fn mention_in_pending(
+        &mut self,
+        thread: ThreadKey,
+        otid: &str,
+        mentions: Vec<crate::model::Mention>,
+    ) -> Option<ChatMessage> {
+        let m = self.messages.get_mut(&thread)?.get_mut(otid)?;
+        m.mentions = mentions;
+        Some(m.clone())
+    }
+
     /// A file we are sending, shown before the server confirms it.
     pub fn pending_media(
         &mut self,
@@ -1439,6 +1473,10 @@ impl Mapper {
     pub fn put_encrypted(&mut self, mut msg: ChatMessage, is_group: bool) -> Vec<UiEvent> {
         let thread = msg.thread;
         msg.sender_name = self.person_name(msg.sender_id);
+        // People @mentioned arrive as "@<id>": write their names.
+        crate::mentions::name(&mut msg.text, &mut msg.mentions, |id| {
+            self.contact_name(id).map(str::to_string)
+        });
         if let Some(r) = &mut msg.reply_to
             && r.sender_id != 0
         {

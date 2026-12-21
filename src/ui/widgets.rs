@@ -91,44 +91,68 @@ pub fn labelled_rule(ui: &mut Ui, label: &str, color: Color32, line: Color32) {
         .galley(mid - galley.size() / 2.0, galley, color);
 }
 
-/// Lay out `s` wrapped at `max_width`, with the byte `ranges` marked like search hits
-/// (dark text on yellow; orange for the current hit).
-pub fn wrapped_highlighted(
+/// How [`wrapped_styled`] draws text.
+pub struct TextStyle {
+    pub font: FontId,
+    pub color: Color32,
+    /// The colour of @mentions (drawn bold).
+    pub mention_color: Color32,
+}
+
+/// Lay out `s` wrapped at `max_width`, with search `hits` highlighted (`current`:
+/// the selected hit) and `mentions` in bold. Ranges are byte ranges of `s`; ones
+/// that overlap or do not fit are ignored.
+pub fn wrapped_styled(
     ui: &Ui,
     s: &str,
-    font: FontId,
-    color: Color32,
+    style: &TextStyle,
     max_width: f32,
-    ranges: &[std::ops::Range<usize>],
+    hits: &[std::ops::Range<usize>],
     current: bool,
+    mentions: &[std::ops::Range<usize>],
 ) -> Arc<Galley> {
     use egui::text::TextFormat;
-    let normal = TextFormat::simple(font.clone(), color);
-    let hit = TextFormat {
-        background: if current {
-            Color32::from_rgb(0xFF, 0x9F, 0x2E)
-        } else {
-            Color32::from_rgb(0xFF, 0xE0, 0x66)
-        },
-        color: Color32::from_rgb(0x1C, 0x1E, 0x21),
-        ..TextFormat::simple(font, color)
+    let fits = |r: &std::ops::Range<usize>| {
+        r.start < r.end
+            && r.end <= s.len()
+            && s.is_char_boundary(r.start)
+            && s.is_char_boundary(r.end)
     };
+    let hits: Vec<_> = hits.iter().filter(|r| fits(r)).collect();
+    let mentions: Vec<_> = mentions.iter().filter(|r| fits(r)).collect();
+    // Every place the style can change.
+    let mut cuts: Vec<usize> = vec![0, s.len()];
+    for r in hits.iter().chain(&mentions) {
+        cuts.push(r.start);
+        cuts.push(r.end);
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+    let bold = FontId::new(style.font.size, super::fonts::bold());
     let mut job = LayoutJob::default();
     job.wrap.max_width = max_width.max(1.0);
-    let mut at = 0;
-    for r in ranges {
-        if r.start < at
-            || r.end > s.len()
-            || !s.is_char_boundary(r.start)
-            || !s.is_char_boundary(r.end)
-        {
+    for w in cuts.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        if a == b {
             continue;
         }
-        job.append(&s[at..r.start], 0.0, normal.clone());
-        job.append(&s[r.clone()], 0.0, hit.clone());
-        at = r.end;
+        let inside = |rs: &[&std::ops::Range<usize>]| rs.iter().any(|r| r.start <= a && b <= r.end);
+        let mention = inside(&mentions);
+        let mut format = if mention {
+            TextFormat::simple(bold.clone(), style.mention_color)
+        } else {
+            TextFormat::simple(style.font.clone(), style.color)
+        };
+        if inside(&hits) {
+            format.background = if current {
+                Color32::from_rgb(0xFF, 0x9F, 0x2E)
+            } else {
+                Color32::from_rgb(0xFF, 0xE0, 0x66)
+            };
+            format.color = Color32::from_rgb(0x1C, 0x1E, 0x21);
+        }
+        job.append(&s[a..b], 0.0, format);
     }
-    job.append(&s[at..], 0.0, normal);
     ui.painter().layout_job(job)
 }
 

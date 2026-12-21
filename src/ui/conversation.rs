@@ -8,6 +8,7 @@ use egui::{
     Modifiers, Rect, RichText, Sense, Stroke, TextEdit, pos2, vec2,
 };
 
+use super::info::Member;
 use super::media::{self, Lookup, MediaCache, TileState};
 use super::search::{self, Search};
 use super::store::Typist;
@@ -120,6 +121,14 @@ pub struct ThreadView {
     divider_pending: bool,
     /// Scroll to that line (rather than the bottom) when the chat is laid out.
     scroll_to_divider: bool,
+    /// People picked from the "@" list while typing the draft: (name, id).
+    mention_picks: Vec<(String, i64)>,
+    /// The "@" list is showing (Esc closes it, not the chat).
+    mention_open: bool,
+    /// Its highlighted row.
+    mention_sel: usize,
+    /// Esc closed the list for the "@" at this char index.
+    mention_dismissed: Option<usize>,
 }
 
 /// At least this many messages under the "New messages" line: open the chat
@@ -140,6 +149,7 @@ impl ThreadView {
     /// banner, the search bar, the "unsend?" question?
     pub(super) fn has_banner_or_bar(&self) -> bool {
         self.replying_to.is_some()
+            || self.mention_open
             || self.editing.is_some()
             || self.search.is_some()
             || self.confirm_unsend.is_some()
@@ -546,8 +556,11 @@ impl App {
         let mut record = false;
         let mut edit_last = false;
         let mut typed = false;
+        let composer_id = Id::unique(("composer", key));
+        let mention_list = self.mention_keys(ui.ctx(), thread, composer_id);
         let view = self.views.entry(key).or_default();
         let editing = view.editing.is_some();
+        let mut field_rect = None;
         let button_size = vec2(68.0, 36.0);
         let attach_size = vec2(36.0, 36.0);
         // A plain left-to-right row sized from last frame's text height: egui grows the row
@@ -593,6 +606,7 @@ impl App {
                                         .inner_margin(Margin::symmetric(14, 8)),
                                 ),
                         );
+                        field_rect = Some(response.rect);
                         if std::mem::take(&mut view.focus_composer) {
                             response.request_focus();
                         }
@@ -666,6 +680,13 @@ impl App {
                 send_now = true;
             }
         });
+        if let Some(rect) = field_rect
+            && !mention_list.is_empty()
+            && let Some(i) = mention_popup(ui, rect, &mention_list, self.view(key).mention_sel)
+        {
+            self.pick_mention(ui.ctx(), key, composer_id, &mention_list[i]);
+            typed = true;
+        }
         if typed && !editing {
             self.typing_changed(key);
         }
@@ -695,6 +716,104 @@ impl App {
             tracing::warn!(error = %e, "could not start recording");
             self.notice = Some((e, Instant::now()));
         }
+    }
+
+    /// The "@" list of a group chat's composer: the members matching what is typed
+    /// after an "@" (empty when there is no list). Handles its keys (Up, Down,
+    /// Enter or Tab to pick, Esc to close) before the text field sees them.
+    fn mention_keys(&mut self, ctx: &egui::Context, thread: &ThreadSummary, id: Id) -> Vec<Member> {
+        let key = thread.key;
+        let members = if thread.is_group {
+            super::info::members(self.store.receipts(key))
+        } else {
+            Vec::new()
+        };
+        let focused = ctx.memory(|m| m.focused()) == Some(id);
+        let cursor = TextEdit::load_state(ctx, id)
+            .and_then(|s| s.cursor.char_range())
+            .map(|r| usize::from(r.primary.index));
+        let view = self.views.entry(key).or_default();
+        let query = match (focused, cursor) {
+            (true, Some(c)) if !members.is_empty() && view.editing.is_none() => {
+                super::mention_pick::typing_query(&view.draft, c)
+            }
+            _ => None,
+        };
+        let query = query.filter(|(at, _)| view.mention_dismissed != Some(*at));
+        let list: Vec<Member> = query
+            .as_ref()
+            .map(|(_, q)| {
+                super::mention_pick::candidates(&members, q)
+                    .into_iter()
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        view.mention_open = !list.is_empty();
+        if list.is_empty() {
+            view.mention_sel = 0;
+            return list;
+        }
+        view.mention_sel = view.mention_sel.min(list.len() - 1);
+        let (down, up, pick, esc) = ctx.input_mut(|i| {
+            let none = Modifiers::NONE;
+            (
+                i.consume_key(none, Key::ArrowDown),
+                i.consume_key(none, Key::ArrowUp),
+                i.consume_key(none, Key::Enter) || i.consume_key(none, Key::Tab),
+                i.consume_key(none, Key::Escape),
+            )
+        });
+        if down {
+            view.mention_sel = (view.mention_sel + 1) % list.len();
+        }
+        if up {
+            view.mention_sel = (view.mention_sel + list.len() - 1) % list.len();
+        }
+        if esc {
+            view.mention_dismissed = query.map(|(at, _)| at);
+            view.mention_open = false;
+            return Vec::new();
+        }
+        if pick {
+            let m = list[view.mention_sel].clone();
+            self.pick_mention(ctx, key, id, &m);
+            return Vec::new();
+        }
+        list
+    }
+
+    /// Put "@Name " in place of the "@query" being typed.
+    fn pick_mention(&mut self, ctx: &egui::Context, key: ThreadKey, id: Id, m: &Member) {
+        let view = self.views.entry(key).or_default();
+        let Some(cursor) = TextEdit::load_state(ctx, id)
+            .and_then(|s| s.cursor.char_range())
+            .map(|r| usize::from(r.primary.index))
+        else {
+            return;
+        };
+        let Some((at, _)) = super::mention_pick::typing_query(&view.draft, cursor) else {
+            return;
+        };
+        let name = m.name.trim().to_string();
+        let after = emoji::replace_chars(&mut view.draft, at, cursor, &format!("@{name} "));
+        let mut state = TextEdit::load_state(ctx, id).unwrap_or_default();
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::one(
+                egui::text::CCursor::new(after),
+            )));
+        state.store(ctx, id);
+        if !view
+            .mention_picks
+            .iter()
+            .any(|(n, i)| *n == name && *i == m.id)
+        {
+            view.mention_picks.push((name, m.id));
+        }
+        view.mention_open = false;
+        view.mention_sel = 0;
+        view.focus_composer = true;
     }
 
     /// Above the composer of an encrypted chat while encrypted chats are not
@@ -1137,6 +1256,9 @@ impl App {
         if text.is_empty() {
             return;
         }
+        let mentions = super::mention_pick::collect(&text, &view.mention_picks);
+        view.mention_picks.clear();
+        view.mention_dismissed = None;
         view.draft.clear();
         view.scroll_to_bottom = true;
         let reply = view.replying_to.take();
@@ -1157,6 +1279,7 @@ impl App {
             outgoing: true,
             pending: true,
             reply_to: reply,
+            mentions: mentions.clone(),
             ..Default::default()
         });
         self.send(UiCommand::SendText {
@@ -1164,6 +1287,7 @@ impl App {
             text,
             otid,
             reply_to,
+            mentions,
         });
     }
 
@@ -1181,6 +1305,11 @@ impl App {
                 },
                 None => UiCommand::SendText {
                     thread: key,
+                    mentions: self
+                        .store
+                        .message(key, &otid)
+                        .map(|m| m.mentions.clone())
+                        .unwrap_or_default(),
                     text,
                     otid,
                     reply_to,
@@ -1761,6 +1890,7 @@ impl MessageRow<'_> {
             m.failed,
             m.edited,
             m.unsent,
+            &m.mentions,
         )
             .hash(&mut h);
         (self.is_group, self.first_in_group, self.last_in_group).hash(&mut h);
@@ -2173,8 +2303,13 @@ impl MessageRow<'_> {
 
         // Lay out the content.
         let hits = text::find_folded(&m.text, self.query);
+        let mentions: Vec<_> = m
+            .mentions
+            .iter()
+            .filter_map(|x| crate::mentions::byte_range(&m.text, x))
+            .collect();
         let text_galley: Option<Arc<Galley>> = (!m.text.is_empty()).then(|| {
-            if hits.is_empty() {
+            if hits.is_empty() && mentions.is_empty() {
                 widgets::wrapped(
                     ui,
                     &m.text,
@@ -2183,14 +2318,20 @@ impl MessageRow<'_> {
                     inner_max,
                 )
             } else {
-                widgets::wrapped_highlighted(
+                let style = widgets::TextStyle {
+                    font: FontId::proportional(14.5),
+                    color: text_color,
+                    // Our own bubbles are blue: mentions stay white there.
+                    mention_color: if m.outgoing { text_color } else { p.accent },
+                };
+                widgets::wrapped_styled(
                     ui,
                     &m.text,
-                    FontId::proportional(14.5),
-                    text_color,
+                    &style,
                     inner_max,
                     &hits,
                     self.current_match,
+                    &mentions,
                 )
             }
         });
@@ -2667,6 +2808,50 @@ fn join_names(names: &[String]) -> String {
 }
 
 /// Three bouncing dots in an incoming bubble while someone types.
+/// The "@" list above the composer (`field`): the row clicked, if any.
+fn mention_popup(ui: &egui::Ui, field: Rect, list: &[Member], selected: usize) -> Option<usize> {
+    let p = theme::palette(ui.ctx());
+    let mut clicked = None;
+    egui::Area::new(Id::unique("mention_popup"))
+        .order(egui::Order::Foreground)
+        .pivot(Align2::LEFT_BOTTOM)
+        .fixed_pos(field.left_top() - vec2(0.0, 6.0))
+        .show(ui.ctx(), |ui| {
+            Frame::popup(ui.style()).show(ui, |ui| {
+                let width = field.width().clamp(200.0, 320.0);
+                ui.set_width(width);
+                for (i, m) in list.iter().enumerate() {
+                    let (rect, resp) = ui.allocate_exact_size(vec2(width, 36.0), Sense::click());
+                    if i == selected || resp.hovered() {
+                        ui.painter()
+                            .rect_filled(rect, CornerRadius::same(6), p.row_hover);
+                    }
+                    let c = pos2(rect.left() + 18.0, rect.center().y);
+                    widgets::avatar(ui.painter(), c, 13.0, &m.name, m.id, m.picture.as_deref());
+                    let g = widgets::one_line(
+                        ui,
+                        &m.name,
+                        FontId::proportional(14.0),
+                        p.text,
+                        width - 50.0,
+                    );
+                    ui.painter().galley(
+                        pos2(c.x + 22.0, rect.center().y - g.size().y / 2.0),
+                        g,
+                        p.text,
+                    );
+                    if resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        clicked = Some(i);
+                    }
+                }
+            });
+        });
+    clicked
+}
+
 /// The "New messages" line across the chat; returns its rect.
 fn new_messages_line(ui: &mut egui::Ui, p: &theme::Palette, width: f32) -> Rect {
     ui.add_space(6.0);

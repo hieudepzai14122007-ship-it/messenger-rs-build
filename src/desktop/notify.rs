@@ -30,6 +30,8 @@ pub struct Situation {
     pub looking: bool,
     /// Now, in ms since the epoch.
     pub now_ms: i64,
+    /// Our user id (an @mention of us gets through a mute).
+    pub me: i64,
 }
 
 /// Messages older than the app's start, minus this, never notify: they are
@@ -92,7 +94,13 @@ impl Filter {
             }
         }
         let newest = fresh.iter().max_by_key(|m| m.timestamp_ms)?;
-        if !now.enabled || now.looking || thread.is_some_and(|t| t.is_muted(now.now_ms)) {
+        // Muted, unless someone @mentions us (as Messenger does). Message requests
+        // never notify.
+        let mentioned = fresh
+            .iter()
+            .any(|m| crate::mentions::mentions_me(&m.mentions, now.me, m.thread));
+        let muted = thread.is_some_and(|t| t.is_muted(now.now_ms)) && !mentioned;
+        if !now.enabled || now.looking || muted || thread.is_some_and(|t| t.request) {
             return None;
         }
         if !self.allow_burst(Instant::now()) {
@@ -429,6 +437,7 @@ mod tests {
             preview: true,
             looking: false,
             now_ms: START + 60_000,
+            me: 42,
         }
     }
 
@@ -492,6 +501,33 @@ mod tests {
                 None
             );
         }
+        // An @mention of us gets through a mute; one of someone else does not.
+        let t = thread(true, -1);
+        let mention = |id: &str, who| ChatMessage {
+            mentions: vec![crate::model::Mention {
+                start: 0,
+                len: 3,
+                user_id: who,
+            }],
+            ..msg(id, START + 1, "@Me hi")
+        };
+        assert_eq!(
+            f.check(Some(&t), &[mention("n1", 9)], |_| false, now()),
+            None
+        );
+        assert!(
+            f.check(Some(&t), &[mention("n2", 42)], |_| false, now())
+                .is_some()
+        );
+        // Message requests never notify.
+        let t = ThreadSummary {
+            request: true,
+            ..thread(false, 0)
+        };
+        assert_eq!(
+            f.check(Some(&t), &[msg("r1", START + 1, "x")], |_| false, now()),
+            None
+        );
         // A mute that ran out notifies again.
         let t = thread(false, START);
         assert!(

@@ -132,7 +132,7 @@ pub enum Event {
     Disconnected(DisconnectReason),
     Message {
         info: MessageInfo,
-        message: Incoming,
+        message: Box<Incoming>,
     },
     /// A message we could not decrypt (sent before this device existed, or a
     /// broken session; the sender's device is asked to try again).
@@ -691,7 +691,7 @@ impl Client {
                     if message.content.is_some() {
                         self.emit(Event::Message {
                             info: info.clone(),
-                            message,
+                            message: Box::new(message),
                         });
                     }
                 }
@@ -1381,6 +1381,7 @@ mod tests {
                 &Draft::Text {
                     text,
                     reply_to: None,
+                    mentioned: &[],
                 },
                 group,
                 [3; 32],

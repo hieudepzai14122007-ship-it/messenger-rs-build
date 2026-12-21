@@ -695,7 +695,7 @@ async fn send_media(
 pub(super) enum Action {
     /// A message to show; `is_group` is used if its chat must be created.
     Show {
-        message: ChatMessage,
+        message: Box<ChatMessage>,
         is_group: bool,
     },
     React {
@@ -776,6 +776,7 @@ pub(super) fn message_action(origin: Origin, incoming: Incoming) -> Option<Actio
         }),
         ..Default::default()
     };
+    let mentioned = incoming.mentioned;
     match incoming.content? {
         Content::Text(text) => message.text = text,
         Content::Media {
@@ -853,7 +854,15 @@ pub(super) fn message_action(origin: Origin, incoming: Incoming) -> Option<Actio
             message.text = format!("This message ({what}) can't be shown in this app yet.");
         }
     }
-    Some(Action::Show { message, is_group })
+    if !mentioned.is_empty() {
+        let (text, mentions) = crate::mentions::from_encrypted(&message.text, &mentioned);
+        message.text = text;
+        message.mentions = mentions;
+    }
+    Some(Action::Show {
+        message: Box::new(message),
+        is_group,
+    })
 }
 
 // ---- The backend side ----
@@ -941,7 +950,7 @@ impl Backend {
     fn on_encrypted_event(&mut self, ev: Event) {
         match ev {
             Event::Message { info, message } => {
-                if let Some(action) = action_of(&info, message, self.mapper.me()) {
+                if let Some(action) = action_of(&info, *message, self.mapper.me()) {
                     self.apply_action(action);
                 }
             }
@@ -968,7 +977,7 @@ impl Backend {
                     ..Default::default()
                 };
                 self.apply_action(Action::Show {
-                    message,
+                    message: Box::new(message),
                     is_group: info.is_group,
                 });
             }
@@ -1010,7 +1019,7 @@ impl Backend {
                 {
                     *r = quoted;
                 }
-                let events = self.mapper.put_encrypted(message, is_group);
+                let events = self.mapper.put_encrypted(*message, is_group);
                 self.emit_all(events);
                 self.keep(thread);
                 self.ask_unknown_people();
@@ -1195,6 +1204,7 @@ impl Backend {
         otid: String,
         text: String,
         reply_to: Option<String>,
+        mentions: Vec<crate::model::Mention>,
     ) {
         let Some(client) = self.e2ee_client() else {
             let result = Err("Encrypted chats are not connected.".to_string());
@@ -1207,10 +1217,12 @@ impl Backend {
         let chat = chat_jid(thread, self.is_group(thread));
         let reply = reply_to.and_then(|id| self.mapper.message(thread, &id).map(target_of));
         let tx = self.internal_tx.clone();
+        let (text, mentioned) = crate::mentions::to_encrypted(&text, &mentions);
         tokio::spawn(async move {
             let draft = Draft::Text {
                 text: &text,
                 reply_to: reply.as_ref(),
+                mentioned: &mentioned,
             };
             let result = client.send(&chat, &draft).await.map_err(|e| {
                 tracing::warn!(thread, error = %e, "sending an encrypted message failed");
@@ -1302,7 +1314,10 @@ impl Backend {
                 result: Ok(sent.id),
             });
             let is_group = self.is_group(thread);
-            self.apply_action(Action::Show { message, is_group });
+            self.apply_action(Action::Show {
+                message: Box::new(message),
+                is_group,
+            });
         } else {
             self.emit(UiEvent::SendResult {
                 thread,

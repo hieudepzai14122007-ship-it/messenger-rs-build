@@ -24,6 +24,7 @@
 //! - Typing `/disconnect` in any chat simulates a dropped connection (Retry reconnects),
 //!   `/expire` simulates expired cookies (back to the login screen).
 
+use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
@@ -126,6 +127,8 @@ struct Demo {
     threads: Vec<DemoThread>,
     timers: Vec<(Instant, Action)>,
     sends: u32,
+    /// @mentions of messages being sent, by otid.
+    sending_mentions: HashMap<String, Vec<crate::model::Mention>>,
     open: Option<ThreadKey>,
     logged_in: bool,
     connected: bool,
@@ -144,6 +147,7 @@ impl Demo {
             threads: Vec::new(),
             timers: Vec::new(),
             sends: 0,
+            sending_mentions: HashMap::new(),
             open: None,
             logged_in: false,
             connected: false,
@@ -301,6 +305,7 @@ impl Demo {
                 text,
                 otid,
                 reply_to,
+                mentions,
             } => {
                 self.sends += 1;
                 let fail = self.sends.is_multiple_of(5) || !self.connected;
@@ -319,8 +324,10 @@ impl Demo {
                     failed: false,
                     attachments: Vec::new(),
                     reply_to: reply_to.clone(),
+                    mentions: mentions.clone(),
                     ..Default::default()
                 };
+                self.sending_mentions.insert(otid.clone(), mentions);
                 self.emit(UiEvent::MessagesUpserted {
                     thread,
                     messages: vec![pending],
@@ -845,6 +852,7 @@ impl Demo {
         }
         let mid = self.mid();
         let ts = now_ms();
+        let mentions = self.sending_mentions.remove(&otid).unwrap_or_default();
         let Some(t) = self.thread_mut(thread) else {
             return;
         };
@@ -861,6 +869,7 @@ impl Demo {
             failed: false,
             attachments,
             reply_to,
+            mentions,
             ..Default::default()
         };
         t.messages.push(msg.clone());

@@ -19,9 +19,10 @@ use super::lightspeed::parse_publish_payload;
 use super::socket::{
     Counters, CreateThreadTask, CreateWhatsAppThreadTask, DeleteMessageTask, DeleteThreadTask,
     EditMessageTask, FetchMessagesTask, FetchThreadsTask, GetContactsFullTask, IssuedTask,
-    LS_TYPE_STATELESS, LS_TYPE_TASKS, MuteCallsFromThreadTask, MuteThreadTask, PublishResponse,
-    SearchUserTask, SendMessageTask, SendReactionTask, TOP_OF_INBOX_TS, Task, TaskBatch,
-    ThreadMarkReadTask, UpdatePresenceTask, encode_ls_request, epoch_id, now_ms, stateless_task,
+    LS_TYPE_STATELESS, LS_TYPE_TASKS, MentionData, MuteCallsFromThreadTask, MuteThreadTask,
+    PublishResponse, SearchUserTask, SendMessageTask, SendReactionTask, TOP_OF_INBOX_TS, Task,
+    TaskBatch, ThreadMarkReadTask, UpdatePresenceTask, encode_ls_request, epoch_id, now_ms,
+    stateless_task,
 };
 use super::sync::{
     KeyStore, MINIMAL_FB_SYNC, SYNC_STATUS_RESYNC, SyncBlock, SyncState, ThreadRange,
@@ -497,9 +498,11 @@ impl Client {
         otid: &str,
         text: &str,
         reply_to: Option<&str>,
+        mentions: Option<MentionData>,
     ) -> Result<String> {
         let otid_num: i64 = otid.parse().context("bad otid")?;
-        let task = SendMessageTask::text(thread, otid_num, text).replying_to(reply_to);
+        let mut task = SendMessageTask::text(thread, otid_num, text).replying_to(reply_to);
+        task.mention_data = mentions;
         self.send_message(task, otid).await
     }
 
@@ -1178,7 +1181,7 @@ mod tests {
         // Send: the server confirms with the message id.
         let mid = timeout(
             WAIT,
-            client.send_text(THREAD, "7000000000000000001", "hi", None),
+            client.send_text(THREAD, "7000000000000000001", "hi", None, None),
         )
         .await
         .expect("send timed out")

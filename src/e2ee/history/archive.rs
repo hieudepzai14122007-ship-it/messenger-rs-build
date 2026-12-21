@@ -967,6 +967,7 @@ mod tests {
             &Draft::Text {
                 text,
                 reply_to: None,
+                mentioned: &[],
             },
             "2@msgr",
             [0u8; 32],

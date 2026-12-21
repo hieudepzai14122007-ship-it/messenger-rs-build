@@ -221,6 +221,17 @@ pub struct ChatMessage {
     pub edited: bool,
     /// Taken back by its sender: shown as a placeholder, without content.
     pub unsent: bool,
+    /// People @mentioned in the text.
+    pub mentions: Vec<Mention>,
+}
+
+/// Someone @mentioned in a message: `len` characters of its text from `start`
+/// (characters, not bytes), and who (the chat's id for "@everyone").
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct Mention {
+    pub start: usize,
+    pub len: usize,
+    pub user_id: i64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -300,6 +311,8 @@ pub enum UiCommand {
         otid: String,
         /// Id of the message this one replies to.
         reply_to: Option<String>,
+        /// People @mentioned in `text`.
+        mentions: Vec<Mention>,
     },
     /// Send a photo, video or other file as its own message.
     SendFile {

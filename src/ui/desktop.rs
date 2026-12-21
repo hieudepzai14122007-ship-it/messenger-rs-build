@@ -311,6 +311,7 @@ impl App {
             preview: self.desktop.prefs.notification_preview,
             looking: focused && self.selected == Some(thread),
             now_ms: text::now_ms(),
+            me: self.store.me.as_ref().map_or(0, |(id, _)| *id),
         };
         let store = &self.store;
         let alert = self.desktop.filter.check(

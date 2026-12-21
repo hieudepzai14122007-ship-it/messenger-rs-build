@@ -13,6 +13,7 @@ mod link_card;
 mod list_filter;
 mod login;
 mod media;
+mod mention_pick;
 mod new_chat;
 mod pictures;
 mod reactions;
