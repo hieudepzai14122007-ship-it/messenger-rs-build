@@ -1260,11 +1260,28 @@ impl App {
         view.mention_picks.clear();
         view.mention_dismissed = None;
         view.draft.clear();
-        view.scroll_to_bottom = true;
         let reply = view.replying_to.take();
+        self.send_text(key, text, reply, mentions);
+    }
+
+    /// Sends text to a chat: shows it at once as pending, then asks the
+    /// backend. Used by the composer and by a notification's reply box.
+    pub(super) fn send_text(
+        &mut self,
+        key: ThreadKey,
+        text: String,
+        reply: Option<ReplyTo>,
+        mentions: Vec<crate::model::Mention>,
+    ) {
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
         self.stop_typing(key);
         // Answering: what came before is no longer new.
-        self.view(key).new_since = None;
+        let view = self.view(key);
+        view.new_since = None;
+        view.scroll_to_bottom = true;
         let otid = crate::model::new_otid();
         let (my_id, my_name) = self.store.me.clone().unwrap_or((0, "You".into()));
         let reply_to = reply.as_ref().map(|r| r.message_id.clone());

@@ -32,6 +32,11 @@ pub enum DesktopEvent {
     Show,
     /// Show the window with this chat open (a notification was clicked).
     OpenThread(ThreadKey),
+    /// Send this text to a chat, typed in a notification's reply box, and
+    /// mark the chat read. The window stays as it is. (Linux notifications
+    /// have no reply box.)
+    #[cfg_attr(all(unix, not(target_os = "macos")), allow(dead_code))]
+    Reply { thread: ThreadKey, text: String },
     /// Turn new-message notifications on if off, off if on (the tray's check
     /// item; the UI then puts the check mark in step).
     ToggleNotifications,

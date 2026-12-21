@@ -163,6 +163,12 @@ impl App {
                         self.select_thread(thread);
                     }
                 }
+                DesktopEvent::Reply { thread, text } => {
+                    if self.store.thread(thread).is_some() {
+                        self.send_text(thread, text, None, Vec::new());
+                        self.send(crate::model::UiCommand::MarkRead { thread });
+                    }
+                }
                 DesktopEvent::ToggleNotifications => {
                     self.set_notifications(!self.desktop.prefs.notifications);
                 }
