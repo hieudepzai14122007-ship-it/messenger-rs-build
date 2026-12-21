@@ -12,7 +12,7 @@ use super::media::{self, Lookup, MediaCache, TileState};
 use super::search::{self, Search};
 use super::store::Typist;
 use super::voice::{self, Voice};
-use super::{App, fonts, reactions, text, theme, widgets};
+use super::{App, emoji, fonts, link_card, reactions, text, theme, widgets};
 use crate::model::{
     AttachmentKind, AttachmentSummary, ChatMessage, EncryptionState, HistoryState, ImageKey,
     PastedImage, ReadReceipt, ReplyTo, ThreadKey, ThreadSummary, UiCommand,
@@ -114,6 +114,17 @@ pub struct ThreadView {
     row_heights: std::collections::HashMap<String, RowHeight>,
 }
 
+impl ThreadView {
+    /// Is something open that Esc closes before the chat: the reply or edit
+    /// banner, the search bar, the "unsend?" question?
+    pub(super) fn has_banner_or_bar(&self) -> bool {
+        self.replying_to.is_some()
+            || self.editing.is_some()
+            || self.search.is_some()
+            || self.confirm_unsend.is_some()
+    }
+}
+
 #[derive(Clone, Copy)]
 struct RowHeight {
     width: f32,
@@ -134,6 +145,13 @@ impl ThreadView {
         self.focus_composer = true;
         self.scroll_to = None;
         self.flash = None;
+    }
+
+    /// Show this message (found by a search) once the chat is laid out, instead
+    /// of the newest one.
+    pub(super) fn jump_to(&mut self, id: String) {
+        self.scroll_to = Some(id);
+        self.scroll_to_bottom = false;
     }
 
     /// Start replying to a message.
@@ -236,6 +254,8 @@ enum Action {
     Edit(String),
     AskUnsend(String),
     Copy(String),
+    /// Open the "Forward" dialog for this message.
+    Forward(String),
     /// Scroll to a message (a quote was clicked).
     JumpTo(String),
     /// Show a photo in the viewer.
@@ -284,6 +304,36 @@ fn actionable(m: &ChatMessage) -> bool {
 }
 
 /// What a reply to `m` quotes.
+/// Puts `insert` where the text cursor of the text edit `id` is (replacing a
+/// selection), or at the end when it has none, and moves the cursor after it.
+fn insert_at_cursor(ctx: &egui::Context, id: Id, text: &mut String, insert: &str) {
+    let mut state = TextEdit::load_state(ctx, id).unwrap_or_default();
+    let end = text.chars().count();
+    let (start, stop) = state.cursor.char_range().map_or((end, end), |r| {
+        let i = |c: egui::text::CCursor| usize::from(c.index).min(end);
+        (i(r.primary), i(r.secondary))
+    });
+    let after = emoji::replace_chars(text, start, stop, insert);
+    let at = egui::text::CCursor::new(after);
+    state
+        .cursor
+        .set_char_range(Some(egui::text::CCursorRange::one(at)));
+    state.store(ctx, id);
+}
+
+/// Can this message be sent again elsewhere? Not before it is sent, not once
+/// unsent, and not when it is only a sticker or something else we cannot send.
+fn can_forward(m: &ChatMessage) -> bool {
+    use crate::model::AttachmentKind as K;
+    !m.pending
+        && !m.failed
+        && !m.unsent
+        && (!m.text.trim().is_empty()
+            || m.attachments
+                .iter()
+                .any(|a| matches!(a.kind, K::Image | K::Video | K::Audio | K::File | K::Link)))
+}
+
 fn quote_of(m: &ChatMessage) -> ReplyTo {
     let text = if !m.text.is_empty() {
         m.text.clone()
@@ -359,17 +409,19 @@ impl App {
             self.view(key).open_search();
         }
 
-        let search_clicked = egui::Panel::top("conversation_header")
+        let header = egui::Panel::top("conversation_header")
             .resizable(false)
             .frame(
                 Frame::new()
                     .fill(p.bg)
                     .inner_margin(Margin::symmetric(16, 10)),
             )
-            .show(ui, |ui| header_ui(ui, &thread))
+            .show(ui, |ui| header_ui(ui, &thread, self.info_open))
             .inner;
-        if search_clicked {
-            self.view(key).open_search();
+        match header {
+            HeaderClick::Search => self.view(key).open_search(),
+            HeaderClick::Info => self.info_open = !self.info_open,
+            HeaderClick::None => {}
         }
         if self.view(key).search.is_some() {
             let can_load_older = !self.view(key).exhausted;
@@ -476,7 +528,8 @@ impl App {
             if mic.clicked() {
                 record = true;
             }
-            let text_width = (ui.available_width() - button_size.x - gap).max(80.0);
+            let text_width =
+                (ui.available_width() - button_size.x - attach_size.x - 2.0 * gap).max(80.0);
             ui.allocate_ui(vec2(text_width, row_height), |ui| {
                 let output = egui::ScrollArea::vertical()
                     .id_salt(("composer_scroll", key))
@@ -539,6 +592,19 @@ impl App {
                     ui.ctx().request_repaint();
                 }
             });
+
+            let smile = voice::round_button(ui, p.field_bg, "Emoji");
+            widgets::smiley_icon(ui.painter(), smile.rect.center(), 18.0, p.accent);
+            let opened = smile.clicked();
+            let picked = egui::Popup::menu(&smile)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .align(egui::RectAlign::TOP_END)
+                .show(|ui| emoji::picker(ui, opened))
+                .and_then(|r| r.inner);
+            if let Some(e) = picked {
+                insert_at_cursor(ui.ctx(), Id::unique(("composer", key)), &mut view.draft, &e);
+                typed = true;
+            }
 
             let can_send = !view.draft.trim().is_empty();
             let button = egui::Button::new(
@@ -1447,6 +1513,12 @@ impl App {
                     }
                 }
                 Action::AskUnsend(id) => self.view(key).confirm_unsend = Some(id),
+                Action::Forward(id) => {
+                    if let Some(m) = self.store.message(key, &id) {
+                        let preview = quote_of(m).text;
+                        self.forward = Some(super::forward::Forward::new(key, id, preview));
+                    }
+                }
                 Action::Copy(text) => {
                     ui.ctx().copy_text(text);
                     self.notice = Some(("Copied.".into(), Instant::now()));
@@ -1484,25 +1556,41 @@ impl App {
     }
 }
 
-/// The chat's name and kind; returns true when the search button was clicked.
-fn header_ui(ui: &mut egui::Ui, thread: &ThreadSummary) -> bool {
+/// What was clicked in the chat's header.
+enum HeaderClick {
+    None,
+    Search,
+    /// The info button, the picture or the name: show or hide the chat's details.
+    Info,
+}
+
+/// The chat's name and kind, the search and info buttons. `info_open`: the
+/// details panel is shown (its button is highlighted).
+fn header_ui(ui: &mut egui::Ui, thread: &ThreadSummary, info_open: bool) -> HeaderClick {
     let p = theme::palette(ui.ctx());
-    let mut search = false;
+    let mut click = HeaderClick::None;
     ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::hover());
+        let (rect, avatar) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::click());
         widgets::avatar(ui.painter(), rect.center(), 20.0, &thread.name, thread.key);
+        let mut info = avatar
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked();
         ui.add_space(4.0);
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
             ui.add_space(2.0);
-            ui.add(
+            let name = ui.add(
                 egui::Label::new(
                     RichText::new(&thread.name)
                         .font(FontId::new(16.0, fonts::bold()))
                         .color(p.text),
                 )
-                .truncate(),
+                .truncate()
+                .sense(Sense::click()),
             );
+            info |= name
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked();
             let subtitle = if thread.encrypted {
                 "End-to-end encrypted"
             } else if thread.is_group {
@@ -1520,6 +1608,24 @@ fn header_ui(ui: &mut egui::Ui, thread: &ThreadSummary) -> bool {
         });
         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
             let (rect, resp) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::click());
+            if info_open {
+                ui.painter()
+                    .circle_filled(rect.center(), 18.0, p.accent.gamma_multiply(0.18));
+            } else if resp.hovered() {
+                ui.painter().circle_filled(rect.center(), 18.0, p.row_hover);
+            }
+            widgets::info_icon(ui.painter(), rect.center(), 18.0, p.accent);
+            let tip = if info_open {
+                "Hide chat details"
+            } else {
+                "Chat details"
+            };
+            info |= resp
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(tip)
+                .clicked();
+
+            let (rect, resp) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::click());
             if resp.hovered() {
                 ui.painter().circle_filled(rect.center(), 18.0, p.row_hover);
             }
@@ -1529,13 +1635,19 @@ fn header_ui(ui: &mut egui::Ui, thread: &ThreadSummary) -> bool {
             } else {
                 "Search in this chat (Ctrl+F)"
             };
-            search = resp
+            if resp
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text(tip)
-                .clicked();
+                .clicked()
+            {
+                click = HeaderClick::Search;
+            }
         });
+        if info {
+            click = HeaderClick::Info;
+        }
     });
-    search
+    click
 }
 
 /// A painted icon: painter, centre, size, colour.
@@ -1591,6 +1703,8 @@ impl MessageRow<'_> {
             )
                 .hash(&mut h);
             a.local_path.hash(&mut h);
+            // A link card's height depends on its texts.
+            (&a.description, &a.source).hash(&mut h);
         }
         for r in &m.reactions {
             (r.actor_id, &r.emoji).hash(&mut h);
@@ -1779,6 +1893,10 @@ impl MessageRow<'_> {
         }
         if !m.text.is_empty() && ui.button("Copy text").clicked() {
             action = Some(Action::Copy(m.text.clone()));
+            ui.close();
+        }
+        if can_forward(m) && ui.button("Forward").clicked() {
+            action = Some(Action::Forward(m.id.clone()));
             ui.close();
         }
         if m.outgoing {
@@ -2003,10 +2121,23 @@ impl MessageRow<'_> {
                 )
             }
         });
+        // Links with a preview: cards under the message (see `link_card`).
+        let cards: Vec<&AttachmentSummary> = m
+            .attachments
+            .iter()
+            .filter(|a| link_card::is_card(a))
+            .collect();
+        let text_urls = text::find_urls(&m.text);
+        // A link typed in the text and shown as a card is not listed again.
+        let text_urls = if !cards.is_empty() && text_urls.len() <= cards.len() {
+            Vec::new()
+        } else {
+            text_urls
+        };
         let chips: Vec<Chip> = m
             .attachments
             .iter()
-            .filter(|a| !media::is_visual(a) && !voice::is_voice(a))
+            .filter(|a| !media::is_visual(a) && !voice::is_voice(a) && !link_card::is_card(a))
             .map(|a| Chip {
                 label: format!("[{}] {}", kind_label(a.kind), a.title),
                 url: a.url.clone(),
@@ -2016,7 +2147,7 @@ impl MessageRow<'_> {
                     .is_some_and(|u| u.starts_with(crate::e2ee::media::URL_SCHEME))
                     .then(|| a.title.clone()),
             })
-            .chain(text::find_urls(&m.text).into_iter().map(|u| Chip {
+            .chain(text_urls.into_iter().map(|u| Chip {
                 label: format!(
                         "[Link] {}",
                         u.trim_start_matches("https://")
@@ -2066,6 +2197,11 @@ impl MessageRow<'_> {
             .filter(|a| media::is_visual(a) || voice::is_voice(a))
             .collect();
         let tile_gap = 4.0;
+        let card_layouts: Vec<link_card::Card> = cards
+            .iter()
+            .map(|a| link_card::layout(ui, a, max_bubble_w, p))
+            .collect();
+        // Tiles: the visuals, then the link cards.
         let tile_sizes: Vec<egui::Vec2> = visuals
             .iter()
             .map(|a| {
@@ -2076,6 +2212,7 @@ impl MessageRow<'_> {
                     media::thumb_key(a).and_then(|k| media.peek(&k).map(|t| t.resolution()));
                 media::tile_size(a, loaded, max_bubble_w)
             })
+            .chain(card_layouts.iter().map(|c| c.size))
             .collect();
         let mut total_h = bubble_size.y;
         for (i, t) in tile_sizes.iter().enumerate() {
@@ -2153,6 +2290,30 @@ impl MessageRow<'_> {
                 ui.painter().rect_filled(bubble, corners, fill);
             }
 
+            for (i, ((a, card), r)) in cards
+                .iter()
+                .zip(&card_layouts)
+                .zip(&tile_rects[visuals.len()..])
+                .enumerate()
+            {
+                let resp = ui.interact(*r, Id::unique(("card", &m.id, i)), Sense::click());
+                let hovered = resp.hovered();
+                link_card::paint(ui, *r, card, a, media, p, hovered);
+                let url = a.url.clone().unwrap_or_default();
+                let resp = resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(&url);
+                if resp.clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                }
+                if can_act {
+                    resp.context_menu(|ui| {
+                        if let Some(a) = self.menu_items(ui, true) {
+                            action = Some(a);
+                        }
+                    });
+                }
+            }
             for (i, (a, r)) in visuals.iter().zip(&tile_rects).enumerate() {
                 if voice::is_voice(a) {
                     let look = voice::TileLook {

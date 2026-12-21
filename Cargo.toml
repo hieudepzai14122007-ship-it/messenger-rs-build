@@ -55,6 +55,7 @@ keyring = "4.2"
 # PBKDF2 for OPAQUE, ML-KEM-768 for Minos message keys
 ring = "0.17"
 ml-kem = "0.3.8"
+emojis = "0.9"
 
 
 # The Facebook login window (`--login-window`): the system web view, used only

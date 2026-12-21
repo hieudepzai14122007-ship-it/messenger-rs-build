@@ -20,6 +20,7 @@ impl App {
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_secs(60));
 
+        let mut open_first = false;
         Frame::new()
             .inner_margin(Margin {
                 left: 16,
@@ -80,6 +81,13 @@ impl App {
                 if response.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
                     self.search.clear();
                 }
+                // Enter opens the first chat found.
+                if response.lost_focus()
+                    && ui.input(|i| i.key_pressed(Key::Enter))
+                    && !self.search.trim().is_empty()
+                {
+                    open_first = true;
+                }
             });
 
         let query = text::fold(self.search.trim());
@@ -95,12 +103,45 @@ impl App {
             })
             .collect();
 
+        let mut open_first_message = false;
+        let nav = if open_first {
+            Some(super::keys::Nav::Nth(0))
+        } else {
+            ui.input_mut(super::keys::take_nav)
+        };
+        if let Some(key) = nav.and_then(|nav| super::keys::target(&keys, self.selected, nav)) {
+            if open_first {
+                self.search.clear();
+            }
+            self.select_thread(key);
+            self.scroll_list_to = Some(key);
+        } else if open_first && keys.is_empty() {
+            // No chat by that name: Enter opens the newest message found.
+            open_first_message = true;
+        }
+
+        // Messages of every chat that contain the words typed.
+        let hits = super::search_all::find(
+            self.store
+                .thread_keys()
+                .map(|k| (k, self.store.messages(k))),
+            &query.chars().collect::<Vec<_>>(),
+            super::search_all::MAX_HITS,
+        );
+        if open_first_message && let Some(hit) = hits.first() {
+            let (thread, id) = (hit.thread, hit.id.clone());
+            self.search.clear();
+            self.select_thread(thread);
+            self.view(thread).jump_to(id);
+            self.scroll_list_to = Some(thread);
+        }
+
         egui::ScrollArea::vertical()
             .auto_shrink(false)
             .id_salt("chat_list_scroll")
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                if keys.is_empty() {
+                if keys.is_empty() && hits.is_empty() {
                     ui.add_space(24.0);
                     ui.vertical_centered(|ui| {
                         let msg = if query.is_empty() {
@@ -112,10 +153,18 @@ impl App {
                     });
                 }
                 for key in keys {
+                    let top = ui.cursor().top();
                     if let Some(action) = self.chat_row(ui, key, now, &p) {
                         self.row_action(key, action);
                     }
+                    if self.scroll_list_to == Some(key) {
+                        self.scroll_list_to = None;
+                        let x = ui.max_rect().x_range();
+                        let rect = egui::Rect::from_x_y_ranges(x, top..=ui.cursor().top());
+                        ui.scroll_to_rect(rect, None);
+                    }
                 }
+                self.message_hits_ui(ui, &hits, now);
                 ui.add_space(8.0);
             });
     }

@@ -14,7 +14,9 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::Semaphore;
 
 use crate::e2ee::media::MediaRef;
-use crate::model::{AttachmentKind, DecodedAudio, DecodedImage, ImageKey, MediaSource, UiEvent};
+use crate::model::{
+    AttachmentKind, AttachmentSummary, DecodedAudio, DecodedImage, ImageKey, MediaSource, UiEvent,
+};
 
 /// Messenger refuses attachments above 25 MB.
 pub const MAX_UPLOAD_BYTES: u64 = 25 * 1024 * 1024;
@@ -739,6 +741,82 @@ impl Media {
             return Err(e).context("saving to Downloads");
         }
         Ok(target)
+    }
+}
+
+/// Copies of attachments being forwarded to another chat, one folder per message.
+fn forward_dir() -> Result<PathBuf> {
+    Ok(cache_dir()?.join("forward"))
+}
+
+/// Forwarded files kept this long (a failed send can be retried meanwhile).
+const FORWARD_KEEP: Duration = Duration::from_secs(24 * 3600);
+
+impl Media {
+    /// The file of `a` on this computer, to send it again in another chat: a copy
+    /// with the attachment's own name, in a folder of its own (`otid`) under the
+    /// media cache. Photos and videos of encrypted chats are decrypted on the way.
+    pub async fn fetch_for_forward(&self, a: &AttachmentSummary, otid: &str) -> Result<PathBuf> {
+        let root = forward_dir()?;
+        prune_forwarded(&root).await;
+        let dir = root.join(safe_filename(otid));
+        tokio::fs::create_dir_all(&dir).await?;
+        let title = if a.title.trim().is_empty() {
+            "file"
+        } else {
+            a.title.as_str()
+        };
+        if let Some(local) = a.local_path.as_ref().filter(|p| p.is_file()) {
+            let name = local
+                .file_name()
+                .map_or_else(|| title.to_string(), |n| n.to_string_lossy().into_owned());
+            let target = dir.join(safe_filename(&name));
+            tokio::fs::copy(local, &target)
+                .await
+                .context("copying the file")?;
+            return Ok(target);
+        }
+        let url = a
+            .url
+            .as_deref()
+            .or(a
+                .preview_url
+                .as_deref()
+                .filter(|_| a.kind == AttachmentKind::Image))
+            .context("this attachment has no file")?;
+        if let Some(r) = MediaRef::from_url(url) {
+            let cached = self.e2ee_file(&r).await?;
+            let target = dir.join(media_save_name(title, media_extension(&r.mime)));
+            tokio::fs::copy(&cached, &target)
+                .await
+                .context("copying the file")?;
+            return Ok(target);
+        }
+        let (ct, body) = self.download(url, MAX_UPLOAD_BYTES).await?;
+        let target = dir.join(media_save_name(title, media_extension(&ct)));
+        tokio::fs::write(&target, &body)
+            .await
+            .context("saving the file")?;
+        Ok(target)
+    }
+}
+
+/// Removes the copies of forwarded files older than [`FORWARD_KEEP`].
+async fn prune_forwarded(root: &Path) {
+    let Ok(mut entries) = tokio::fs::read_dir(root).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let old = entry
+            .metadata()
+            .await
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > FORWARD_KEEP);
+        if old {
+            let _ = tokio::fs::remove_dir_all(entry.path()).await;
+        }
     }
 }
 

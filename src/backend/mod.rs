@@ -109,6 +109,57 @@ pub fn spawn(
 /// Results of background work, fed back into the main loop.
 /// A voice message to send: its length and loudness every 100 ms (worked out from
 /// the file when empty).
+/// What forwarding a message sends.
+#[derive(Debug, Default, PartialEq)]
+struct ForwardPlan {
+    /// The text, with the links of link attachments it does not already contain.
+    text: String,
+    /// Photos, videos, audio and files, sent again one by one.
+    files: Vec<AttachmentSummary>,
+    /// Attachments that cannot be sent again (stickers, unknown kinds).
+    skipped: usize,
+}
+
+impl ForwardPlan {
+    fn of(m: &ChatMessage) -> Self {
+        let mut plan = Self {
+            text: m.text.trim().to_string(),
+            ..Self::default()
+        };
+        if m.unsent {
+            return Self::default();
+        }
+        for a in &m.attachments {
+            match a.kind {
+                AttachmentKind::Link => match a.url.as_deref().map(str::trim) {
+                    Some(url) if !url.is_empty() && !plan.text.contains(url) => {
+                        if !plan.text.is_empty() {
+                            plan.text.push('\n');
+                        }
+                        plan.text.push_str(url);
+                    }
+                    Some(url) if !url.is_empty() => {}
+                    _ => plan.skipped += 1,
+                },
+                AttachmentKind::Image
+                | AttachmentKind::Video
+                | AttachmentKind::Audio
+                | AttachmentKind::File
+                    if a.url.is_some() || a.preview_url.is_some() || a.local_path.is_some() =>
+                {
+                    plan.files.push(a.clone());
+                }
+                _ => plan.skipped += 1,
+            }
+        }
+        plan
+    }
+
+    fn is_empty(&self) -> bool {
+        self.text.is_empty() && self.files.is_empty()
+    }
+}
+
 struct Voice {
     duration_ms: i64,
     levels: Vec<f32>,
@@ -169,6 +220,14 @@ enum Internal {
         path: std::path::PathBuf,
         otid: String,
         reply_to: Option<String>,
+    },
+    /// A forwarded attachment is on disk: send it.
+    ForwardFile {
+        thread: ThreadKey,
+        path: std::path::PathBuf,
+        otid: String,
+        /// A voice message's length (Ogg Opus files only), to send it as one.
+        voice_ms: Option<i64>,
     },
     /// An unsend or edit failed: put the message back as it was.
     Undo {
@@ -708,6 +767,11 @@ impl Backend {
                 filename,
                 save,
             } => self.media.open(url, filename, save),
+            UiCommand::Forward {
+                from,
+                message_id,
+                to,
+            } => self.forward(from, &message_id, to),
             UiCommand::Retry => {
                 if let Some(s) = &self.session {
                     s.retry.notify_one();
@@ -929,6 +993,67 @@ impl Backend {
                     });
                 });
             }
+        }
+    }
+
+    /// Send a message again in another chat: its text (with the links it carried),
+    /// then each photo, video and file, downloaded and uploaded again. This works
+    /// between any two chats, encrypted or not.
+    fn forward(&mut self, from: ThreadKey, message_id: &str, to: ThreadKey) {
+        let Some(message) = self.mapper.message(from, message_id) else {
+            self.emit(UiEvent::Notice("That message is no longer here.".into()));
+            return;
+        };
+        let plan = ForwardPlan::of(message);
+        if plan.is_empty() {
+            self.emit(UiEvent::Notice("This message cannot be forwarded.".into()));
+            return;
+        }
+        if plan.skipped > 0 {
+            self.emit(UiEvent::Notice(
+                "Stickers and some attachments cannot be forwarded: the rest was sent.".into(),
+            ));
+        }
+        tracing::info!(from, to, files = plan.files.len(), "forwarding a message");
+        if !plan.text.is_empty() {
+            self.on_command(UiCommand::SendText {
+                thread: to,
+                text: plan.text,
+                otid: crate::model::new_otid(),
+                reply_to: None,
+            });
+        }
+        for a in plan.files {
+            let media = self.media.clone();
+            let tx = self.internal_tx.clone();
+            let ui = self.ui.clone();
+            let ctx = self.ctx.clone();
+            let otid = crate::model::new_otid();
+            tokio::spawn(async move {
+                match media.fetch_for_forward(&a, &otid).await {
+                    Ok(path) => {
+                        // Sent as a voice message only when it is one we can send as
+                        // such (Ogg Opus); other audio goes as a file.
+                        let voice_ms = (a.kind == AttachmentKind::Audio
+                            && read_head(&path).starts_with(b"OggS"))
+                        .then_some(a.duration_ms);
+                        let _ = tx.send(Internal::ForwardFile {
+                            thread: to,
+                            path,
+                            otid,
+                            voice_ms,
+                        });
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = format!("{e:#}"), "could not forward a file");
+                        let _ = ui.send(UiEvent::Notice(format!(
+                            "Could not forward “{}”: {e:#}",
+                            a.title
+                        )));
+                        ctx.request_repaint();
+                    }
+                }
+            });
         }
     }
 
@@ -1242,6 +1367,18 @@ impl Backend {
                 otid,
                 reply_to,
             } => self.send_file(thread, path, otid, None, reply_to),
+            Internal::ForwardFile {
+                thread,
+                path,
+                otid,
+                voice_ms,
+            } => {
+                let voice = voice_ms.map(|duration_ms| Voice {
+                    duration_ms,
+                    levels: Vec::new(),
+                });
+                self.send_file(thread, path, otid, voice, None);
+            }
             Internal::Undo { message, error } => {
                 let restored = self.mapper.restore(*message);
                 let thread = restored.thread;
@@ -1532,4 +1669,68 @@ async fn prepare(
         encrypted: Box::new(encrypted::Seed::from_page(&page, &http)),
     });
     Ok((client, http))
+}
+
+#[cfg(test)]
+mod forward_tests {
+    use super::*;
+
+    fn attachment(kind: AttachmentKind, url: Option<&str>) -> AttachmentSummary {
+        AttachmentSummary::new(kind, "x", url.map(str::to_string))
+    }
+
+    #[test]
+    fn text_and_files_are_sent_again_links_go_in_the_text() {
+        let m = ChatMessage {
+            text: "  look  ".into(),
+            attachments: vec![
+                attachment(AttachmentKind::Image, Some("https://cdn/p.jpg")),
+                attachment(AttachmentKind::Link, Some("https://example.com/a")),
+                attachment(AttachmentKind::Sticker, Some("https://cdn/s.png")),
+                attachment(AttachmentKind::File, None),
+            ],
+            ..Default::default()
+        };
+        let plan = ForwardPlan::of(&m);
+        assert_eq!(plan.text, "look\nhttps://example.com/a");
+        assert_eq!(plan.files.len(), 1);
+        assert_eq!(plan.files[0].kind, AttachmentKind::Image);
+        // The sticker, and the file with nothing to download.
+        assert_eq!(plan.skipped, 2);
+    }
+
+    #[test]
+    fn a_link_already_in_the_text_is_not_repeated() {
+        let m = ChatMessage {
+            text: "see https://example.com/a".into(),
+            attachments: vec![attachment(
+                AttachmentKind::Link,
+                Some("https://example.com/a"),
+            )],
+            ..Default::default()
+        };
+        let plan = ForwardPlan::of(&m);
+        assert_eq!(plan.text, "see https://example.com/a");
+        assert_eq!(plan.skipped, 0);
+    }
+
+    #[test]
+    fn unsent_and_sticker_only_messages_send_nothing() {
+        let unsent = ChatMessage {
+            text: "gone".into(),
+            unsent: true,
+            ..Default::default()
+        };
+        assert!(ForwardPlan::of(&unsent).is_empty());
+        let sticker = ChatMessage {
+            attachments: vec![attachment(
+                AttachmentKind::Sticker,
+                Some("https://cdn/s.png"),
+            )],
+            ..Default::default()
+        };
+        let plan = ForwardPlan::of(&sticker);
+        assert!(plan.is_empty());
+        assert_eq!(plan.skipped, 1);
+    }
 }

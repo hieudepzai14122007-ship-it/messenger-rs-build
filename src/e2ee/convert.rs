@@ -53,6 +53,7 @@ pub enum Content {
         text: String,
         url: String,
         title: String,
+        description: String,
     },
     Location {
         name: String,
@@ -138,6 +139,7 @@ fn consumer_content(c: consumer::ConsumerApplication) -> Option<Content> {
                     text,
                     url,
                     title: t.title.unwrap_or_default(),
+                    description: t.description.unwrap_or_default(),
                 },
                 None => Content::Text(text),
             }

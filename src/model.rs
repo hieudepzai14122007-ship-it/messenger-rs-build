@@ -61,6 +61,13 @@ pub struct AttachmentSummary {
     pub duration_ms: i64,
     /// A file on this computer that we are sending, shown until the server copy arrives.
     pub local_path: Option<PathBuf>,
+    /// A link's description, from the preview Messenger made of it; empty otherwise.
+    #[serde(default)]
+    pub description: String,
+    /// The site a link is on, as Messenger names it ("youtube.com"); empty when
+    /// not given.
+    #[serde(default)]
+    pub source: String,
 }
 
 impl AttachmentSummary {
@@ -74,6 +81,8 @@ impl AttachmentSummary {
             height: 0,
             duration_ms: 0,
             local_path: None,
+            description: String::new(),
+            source: String::new(),
         }
     }
 
@@ -289,6 +298,13 @@ pub enum UiCommand {
         path: PathBuf,
         otid: String,
         reply_to: Option<String>,
+    },
+    /// Send a message again in another chat: its text, then its photos, videos and
+    /// files (re-uploaded, so it works between any kinds of chats).
+    Forward {
+        from: ThreadKey,
+        message_id: String,
+        to: ThreadKey,
     },
     /// Send a recorded voice message.
     SendVoice {

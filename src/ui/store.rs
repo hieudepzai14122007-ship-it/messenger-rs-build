@@ -94,6 +94,11 @@ impl Store {
         self.order_dirty = true;
     }
 
+    /// Every chat whose messages are here (in no particular order).
+    pub fn thread_keys(&self) -> impl Iterator<Item = ThreadKey> + '_ {
+        self.messages.keys().copied()
+    }
+
     pub fn messages(&self, thread: ThreadKey) -> &[ChatMessage] {
         self.messages.get(&thread).map_or(&[], Vec::as_slice)
     }

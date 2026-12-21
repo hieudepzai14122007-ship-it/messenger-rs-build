@@ -342,6 +342,53 @@ impl Demo {
                 otid,
                 reply_to,
             } => self.send_demo_file(thread, path, otid, reply_to),
+            UiCommand::Forward {
+                from,
+                message_id,
+                to,
+            } => {
+                let found = self
+                    .threads
+                    .iter()
+                    .find(|t| t.summary.key == from)
+                    .and_then(|t| t.messages.iter().find(|m| m.id == message_id))
+                    .cloned();
+                let Some(m) = found else {
+                    self.emit(UiEvent::Notice("That message is no longer here.".into()));
+                    return;
+                };
+                // The demo sends the copy in one go (the real backend re-sends the
+                // text, then each file).
+                let otid = crate::model::new_otid();
+                let pending = ChatMessage {
+                    id: otid.clone(),
+                    otid: Some(otid.clone()),
+                    thread: to,
+                    sender_id: MY_ID,
+                    sender_name: MY_NAME.into(),
+                    text: m.text.clone(),
+                    timestamp_ms: now_ms(),
+                    outgoing: true,
+                    pending: true,
+                    attachments: m.attachments.clone(),
+                    ..Default::default()
+                };
+                self.emit(UiEvent::MessagesUpserted {
+                    thread: to,
+                    messages: vec![pending],
+                });
+                self.after(
+                    SEND_DELAY,
+                    Action::SendDone {
+                        thread: to,
+                        otid,
+                        text: m.text,
+                        attachments: m.attachments,
+                        reply_to: None,
+                        fail: false,
+                    },
+                );
+            }
             UiCommand::SendPastedImage {
                 thread,
                 image,
@@ -1157,6 +1204,21 @@ impl Demo {
                 "Báo cáo quý 4.pdf",
                 Some("https://example.com/files/bao-cao-quy-4.pdf".into()),
             )],
+            // A shared link with the preview Messenger makes for it.
+            Some(AttachmentKind::Link) => vec![AttachmentSummary {
+                preview_url: Some("demo:piranesi?800x420".into()),
+                width: 800,
+                height: 420,
+                description: "A novel about a man who lives in a house of endless halls \
+                              and tides."
+                    .into(),
+                source: "en.wikipedia.org".into(),
+                ..AttachmentSummary::new(
+                    AttachmentKind::Link,
+                    "Piranesi (novel) - Wikipedia",
+                    Some("https://en.wikipedia.org/wiki/Piranesi_(novel)".into()),
+                )
+            }],
             _ => Vec::new(),
         };
         ChatMessage {
@@ -1404,11 +1466,18 @@ fn voice_message(lang: Lang, seconds: u32, seed: u32) -> AttachmentSummary {
 fn other_attachment(lang: Lang, rng: &mut Rng) -> AttachmentSummary {
     let vi = lang == Lang::Vi;
     match rng.below(5) {
-        0 => AttachmentSummary::new(
-            AttachmentKind::Link,
-            "Rust 1.88.0 is out",
-            Some("https://blog.rust-lang.org/".into()),
-        ),
+        0 => AttachmentSummary {
+            preview_url: Some("demo:rust-blog?1200x630".into()),
+            width: 1200,
+            height: 630,
+            description: "The Rust team is happy to announce a new version of Rust.".into(),
+            source: "blog.rust-lang.org".into(),
+            ..AttachmentSummary::new(
+                AttachmentKind::Link,
+                "Rust 1.88.0 is out",
+                Some("https://blog.rust-lang.org/".into()),
+            )
+        },
         1 => AttachmentSummary::new(
             AttachmentKind::File,
             if vi {
@@ -1525,7 +1594,7 @@ const SPECS: &[Spec] = &[
         encrypted: false,
         last_from: Some(0),
         last_text: "Next pick: Piranesi. Thoughts?",
-        last_attachment: None,
+        last_attachment: Some(AttachmentKind::Link),
     },
     Spec {
         name: "Lê Hoàng Phúc",

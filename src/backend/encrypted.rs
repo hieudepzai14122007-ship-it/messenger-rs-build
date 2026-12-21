@@ -793,14 +793,18 @@ pub(super) fn message_action(origin: Origin, incoming: Incoming) -> Option<Actio
                 &transport,
             ));
         }
-        Content::Link { text, url, title } => {
+        Content::Link {
+            text,
+            url,
+            title,
+            description,
+        } => {
             message.text = if text.is_empty() { url.clone() } else { text };
             let title = if title.is_empty() { url.clone() } else { title };
-            message.attachments.push(AttachmentSummary::new(
-                AttachmentKind::Link,
-                title,
-                Some(url),
-            ));
+            message.attachments.push(AttachmentSummary {
+                description,
+                ..AttachmentSummary::new(AttachmentKind::Link, title, Some(url))
+            });
         }
         Content::Location {
             name,
@@ -1565,6 +1569,7 @@ mod tests {
             text: "see https://example.org".into(),
             url: "https://example.org".into(),
             title: String::new(),
+            description: "An example".into(),
         });
         let Some(Action::Show { message, .. }) =
             action_of(&info("200@msgr", "200@msgr", false), link, ME)
@@ -1575,6 +1580,7 @@ mod tests {
             message.attachments[0].url.as_deref(),
             Some("https://example.org")
         );
+        assert_eq!(message.attachments[0].description, "An example");
 
         let place = incoming(Content::Location {
             name: String::new(),

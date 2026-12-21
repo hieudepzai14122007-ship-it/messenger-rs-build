@@ -19,6 +19,19 @@ pub struct Prefs {
     pub start_on_login: bool,
     /// The "still running in the background" notice was shown once already.
     pub told_about_tray: bool,
+    /// Light or dark colours, or whichever the system uses.
+    pub theme: ThemeChoice,
+}
+
+/// The app's colours.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeChoice {
+    /// Follow the system's light or dark mode.
+    #[default]
+    System,
+    Light,
+    Dark,
 }
 
 impl Default for Prefs {
@@ -29,6 +42,7 @@ impl Default for Prefs {
             run_in_background: true,
             start_on_login: false,
             told_about_tray: false,
+            theme: ThemeChoice::System,
         }
     }
 }
@@ -84,6 +98,11 @@ mod tests {
         let p = Prefs::from_json(br#"{"notifications": false}"#);
         assert!(!p.notifications);
         assert!(p.notification_preview && p.run_in_background);
+        assert_eq!(p.theme, ThemeChoice::System);
+        assert_eq!(
+            Prefs::from_json(br#"{"theme": "dark"}"#).theme,
+            ThemeChoice::Dark
+        );
         assert_eq!(Prefs::from_json(b"not json"), Prefs::default());
     }
 
@@ -95,6 +114,7 @@ mod tests {
             run_in_background: false,
             start_on_login: true,
             told_about_tray: true,
+            theme: ThemeChoice::Dark,
         };
         let json = serde_json::to_vec(&p).unwrap();
         assert_eq!(Prefs::from_json(&json), p);

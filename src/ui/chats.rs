@@ -10,7 +10,7 @@ use crate::model::{ThreadKey, ThreadSummary, UiCommand};
 const MINUTE_MS: i64 = 60_000;
 
 /// The mute choices: label and length (`None`: until unmuted).
-const MUTE_FOR: [(&str, Option<i64>); 5] = [
+pub(super) const MUTE_FOR: [(&str, Option<i64>); 5] = [
     ("For 15 minutes", Some(15 * MINUTE_MS)),
     ("For 1 hour", Some(60 * MINUTE_MS)),
     ("For 8 hours", Some(8 * 60 * MINUTE_MS)),
@@ -30,7 +30,7 @@ pub(super) enum RowAction {
 }
 
 /// The mute that `length` from now means (`None`: until unmuted).
-fn mute_until(now_ms: i64, length: Option<i64>) -> i64 {
+pub(super) fn mute_until(now_ms: i64, length: Option<i64>) -> i64 {
     length.map_or(-1, |l| now_ms + l)
 }
 

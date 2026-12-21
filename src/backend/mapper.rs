@@ -183,7 +183,7 @@ const CACHED_CHATS_WITH_MESSAGES: usize = 60;
 /// Newest messages kept per chat in the cache.
 const CACHED_MESSAGES: usize = 40;
 /// Bumped when the cache's layout changes: an older cache is ignored.
-const CACHE_VERSION: u32 = 3;
+const CACHE_VERSION: u32 = 4;
 
 /// What the app keeps between runs so it opens with the chat list (names,
 /// pictures, previews) and the newest messages of recent chats, before
@@ -1093,10 +1093,26 @@ impl Mapper {
             let url = non_empty(&a.action_url)
                 .or_else(|| non_empty(&a.playable_url))
                 .or_else(|| non_empty(&a.preview_url));
+            // The card under the message: what Messenger says about the link, and
+            // the picture it made for it (on Meta's servers: no website is asked).
+            let description = [&a.description_text, &a.subtitle_text]
+                .into_iter()
+                .find(|s| !s.is_empty() && **s != title)
+                .cloned()
+                .unwrap_or_default();
+            let preview = non_empty(&a.preview_url)
+                .filter(|_| !a.preview_url_mime_type.starts_with("video/"));
             attach(
                 a.thread_key,
                 &a.message_id,
-                AttachmentSummary::new(AttachmentKind::Link, title, url),
+                AttachmentSummary {
+                    preview_url: preview,
+                    width: dimension(a.preview_width),
+                    height: dimension(a.preview_height),
+                    description,
+                    source: a.source_text.clone(),
+                    ..AttachmentSummary::new(AttachmentKind::Link, title, url)
+                },
             );
         }
         for a in &t.ls_insert_sticker_attachment {
@@ -1271,14 +1287,15 @@ impl Mapper {
         events
     }
 
-    /// The other people's read positions in a chat, with their names.
+    /// The other people of a chat, with their names and read positions (0 for
+    /// those who have read nothing yet: the chat details list every member).
     pub fn receipts_of(&self, thread: ThreadKey) -> Vec<ReadReceipt> {
         let mut out: Vec<ReadReceipt> = self
             .receipts
             .get(&thread)
             .into_iter()
             .flatten()
-            .filter(|&(&id, &w)| id != self.me && w > 0)
+            .filter(|&(&id, _)| id != self.me)
             .map(|(&id, &w)| ReadReceipt {
                 user_id: id,
                 name: self.person_name(id),
@@ -2313,12 +2330,13 @@ mod tests {
                 _ => None,
             })
             .expect("receipts");
-        // Not us, and not people who have read nothing.
-        assert_eq!(receipts.len(), 1);
+        // Not us; people who have read nothing come last, with no read position.
+        assert_eq!(receipts.len(), 2);
         assert_eq!(
             (receipts[0].name.as_str(), receipts[0].watermark_ms),
             ("Bob", 30)
         );
+        assert_eq!((receipts[1].user_id, receipts[1].watermark_ms), (300, 0));
 
         let mut t = LsTable::default();
         t.ls_update_read_receipt.push(LsUpdateReadReceipt {

@@ -24,6 +24,7 @@ facebook.com's own login page only while you log in.)
 | 3c | Photos, videos, voice messages and files in encrypted chats: send, view, play and save | built, not yet tried with a real account |
 | 3b | Older messages of encrypted chats, restored from the Messenger PIN backup | built, not yet tried with a real account |
 | 4 | New chats, mute, mark as unread, delete chats, drafts | built, not yet tried with a real account |
+| 5 | Light and dark theme, emoji picker, keyboard shortcuts, forward, chat details, search all chats, link previews | built, not yet tried with a real account |
 
 Most 1:1 chats on Messenger have been end-to-end encrypted since late 2023. See
 [Encrypted chats](#encrypted-chats) for what works in them and what does not yet.
@@ -240,6 +241,31 @@ allowed for the app.
 - **Drafts:** text you type and don't send stays in its chat when you switch to
   another one, and the chat list shows it as *Draft: …*. Drafts are kept with the
   encrypted cache, so they are still there after a restart.
+- **Search all chats:** type two letters or more in *Search chats*: under the chats
+  whose name matches, *Messages* lists the messages of every chat that contain
+  them (newest first, ignoring case and Vietnamese accents), with the match
+  highlighted. Click one to open its chat at that message. Enter opens the first
+  chat found, or the first message when no chat name matches. This looks only
+  through the messages on this computer (the ones loaded, and those kept in the
+  cache); nothing is sent to search.
+- **Chat details:** the ⓘ button in a chat's header, or a click on its picture or
+  name, opens a panel on the right with the people in a group, the photos and
+  videos, files and links shared in the messages loaded so far, and buttons to
+  mute (or unmute), search and delete the chat.
+- **Light or dark:** *Settings → Appearance* follows the system's theme, or keeps
+  the app light or dark.
+
+### Keyboard shortcuts
+
+| Keys (⌘ instead of Ctrl on macOS) | What they do |
+|------|------|
+| Alt+↓ / Alt+↑ (⌥ on macOS), Ctrl+Tab / Ctrl+Shift+Tab (Ctrl on macOS too) | Open the next / previous chat in the list |
+| Ctrl+1 … Ctrl+9 | Open the 1st … 9th chat in the list |
+| Ctrl+K | Find a chat (the search field of the list) |
+| Ctrl+N | New message |
+| Ctrl+F | Search in the open chat |
+| ↑ in an empty message box | Edit your last message |
+| Esc | Close what is open (menu, dialog, reply, search bar), else the chat |
 
 ## Replies, reactions and more
 
@@ -268,6 +294,22 @@ Hover over a message to see three buttons next to it: **react**, **reply** and
   minutes after sending. Edited messages say *Edited*.
 - **Unsend:** *More → Unsend* removes your message for everyone after you confirm.
   The chat shows *You unsent a message* in its place.
+- **Emoji:** the smiley next to *Send* opens a picker with categories, the emoji
+  you used lately and a search field (*heart*, *thumbs*, *joy*…; Enter picks the
+  first). Click as many as you like: each goes where the text cursor is. Only
+  emoji the app's font can draw are offered, so flags and joined emoji (families,
+  skin tones) are not there.
+- **Forward:** *More → Forward* lists your chats, with a search field; *Send* next
+  to each chat sends the message there (Enter sends to the first chat found). The
+  app sends it again as your own message: its text and links, then each photo,
+  video and file, downloaded and uploaded again. It works between any chats,
+  encrypted or not, but the copy is not marked *Forwarded*. Stickers are not
+  forwarded.
+- **Link previews:** a link someone shares shows as a card under the message, with
+  the picture, title, description and site that Messenger made for it. Click the
+  card to open the link. The app never visits the linked website to make a
+  preview: a card shows only what came with the message, so links typed in an
+  encrypted chat may show a title and description without a picture.
 - **Search:** Ctrl+F (⌘F), or the magnifier in the chat header, searches the
   messages loaded in the chat, ignoring case and Vietnamese accents (*hang* finds
   *Hằng*). Enter goes to the next older match, Shift+Enter to the newer one; matches

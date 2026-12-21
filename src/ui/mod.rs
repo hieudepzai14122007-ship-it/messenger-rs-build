@@ -4,12 +4,18 @@ mod chat_list;
 mod chats;
 mod conversation;
 pub mod desktop;
+mod emoji;
 mod fonts;
+mod forward;
+mod info;
+mod keys;
+mod link_card;
 mod login;
 mod media;
 mod new_chat;
 mod reactions;
 mod search;
+mod search_all;
 mod settings;
 mod store;
 mod text;
@@ -62,6 +68,14 @@ pub struct App {
     pin: String,
     /// A newer version of the app, and where installing it stands.
     update: UpdateState,
+    /// The chat details panel is shown next to the open chat.
+    info_open: bool,
+    /// Photos and videos shown in the details panel ("Show more" adds some).
+    info_media_shown: usize,
+    /// The "Forward" dialog, while open.
+    forward: Option<forward::Forward>,
+    /// Scroll the chat list to this chat (opened from the keyboard).
+    scroll_list_to: Option<ThreadKey>,
     /// Notifications, the tray, the unread badge, running in the background.
     desktop: desktop::Desktop,
     /// The "New message" dialog, while open.
@@ -79,8 +93,10 @@ impl App {
     ) -> Self {
         fonts::install(&cc.egui_ctx);
         theme::install(&cc.egui_ctx);
+        let desktop = desktop::Desktop::new(&cc.egui_ctx, launch);
+        theme::apply(&cc.egui_ctx, desktop.prefs.theme);
         Self {
-            desktop: desktop::Desktop::new(&cc.egui_ctx, launch),
+            desktop,
             ctx: cc.egui_ctx.clone(),
             tx,
             rx,
@@ -103,6 +119,10 @@ impl App {
             update: UpdateState::None,
             new_chat: None,
             confirm_delete: None,
+            scroll_list_to: None,
+            forward: None,
+            info_open: false,
+            info_media_shown: 0,
         }
     }
 
@@ -133,6 +153,7 @@ impl App {
             self.notice = Some(("Voice message discarded.".into(), Instant::now()));
         }
         self.selected = Some(key);
+        self.info_media_shown = 0;
         self.view(key).on_open();
         self.send(UiCommand::OpenThread { thread: key });
     }
@@ -324,6 +345,7 @@ impl eframe::App for App {
         self.media.begin_frame();
         self.voice.begin_frame();
         self.voice_tick();
+        let esc_closes_chat = self.esc_closes_chat(&ctx);
 
         // Repaint when the notice should disappear (no continuous repaint).
         if let Some((_, at)) = &self.notice {
@@ -354,7 +376,11 @@ impl eframe::App for App {
                     self.settings_dialog(&ctx);
                     self.delete_dialog(&ctx);
                     self.new_chat_dialog(&ctx);
+                    self.forward_dialog(&ctx);
                     self.sync_drafts();
+                    if esc_closes_chat {
+                        self.close_chat();
+                    }
                 }
             }
         }
@@ -446,6 +472,12 @@ impl App {
             .size_range(250.0..=480.0)
             .frame(egui::Frame::new().fill(p.sidebar_bg))
             .show(ui, |ui| self.chat_list_ui(ui));
+
+        if let Some(key) = self.selected
+            && self.store.thread(key).is_some()
+        {
+            self.info_panel(ui, key);
+        }
 
         egui::CentralPanel::no_frame()
             .frame(egui::Frame::new().fill(p.bg))

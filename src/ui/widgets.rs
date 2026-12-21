@@ -191,6 +191,77 @@ pub fn reply_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
 }
 
 /// An "×" (close), `size` points across. Painted: "✕" is missing from many fonts.
+/// A painted icon: painter, centre, size, colour.
+pub type IconFn = fn(&Painter, Pos2, f32, Color32);
+
+/// A bin (delete), `size` points across.
+pub fn trash_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    let r = size / 2.0;
+    let stroke = Stroke::new(size * 0.1, color);
+    // Lid and handle.
+    let lid = center.y - r * 0.55;
+    painter.line_segment(
+        [pos2(center.x - r * 0.8, lid), pos2(center.x + r * 0.8, lid)],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            pos2(center.x - r * 0.25, lid),
+            pos2(center.x - r * 0.25, lid - r * 0.25),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            pos2(center.x - r * 0.25, lid - r * 0.25),
+            pos2(center.x + r * 0.25, lid - r * 0.25),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            pos2(center.x + r * 0.25, lid - r * 0.25),
+            pos2(center.x + r * 0.25, lid),
+        ],
+        stroke,
+    );
+    // The can, narrowing to the bottom.
+    let bottom = center.y + r * 0.85;
+    painter.line_segment(
+        [
+            pos2(center.x - r * 0.6, lid),
+            pos2(center.x - r * 0.45, bottom),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            pos2(center.x + r * 0.6, lid),
+            pos2(center.x + r * 0.45, bottom),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            pos2(center.x - r * 0.45, bottom),
+            pos2(center.x + r * 0.45, bottom),
+        ],
+        stroke,
+    );
+}
+
+/// An "i" in a circle (details), `size` points across.
+pub fn info_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    let r = size / 2.0;
+    let w = size * 0.09;
+    painter.circle_stroke(center, r - w / 2.0, Stroke::new(w, color));
+    painter.circle_filled(center + vec2(0.0, -r * 0.42), w * 0.75, color);
+    painter.line_segment(
+        [center + vec2(0.0, -r * 0.12), center + vec2(0.0, r * 0.5)],
+        Stroke::new(w * 1.1, color),
+    );
+}
+
 pub fn close_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
     let d = size * 0.32;
     let stroke = Stroke::new(size * 0.11, color);

@@ -867,6 +867,7 @@ fn decode_echo(data: &[u8], id: &str) -> Result<Option<Restored>, HistoryError> 
                     text: text.clone(),
                     url,
                     title,
+                    description: String::new(),
                 }
             }
         }
