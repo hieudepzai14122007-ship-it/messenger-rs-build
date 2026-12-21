@@ -112,6 +112,27 @@ pub struct ThreadView {
     /// the [`MessageRow::fingerprint`] it was laid out for. Rows far outside the
     /// view take that much space without being laid out again every frame.
     row_heights: std::collections::HashMap<String, RowHeight>,
+    /// The chat was opened unread: messages from others after this time (ms since
+    /// the epoch) get a "New messages" line above them.
+    pub(super) new_since: Option<i64>,
+    /// Where to open the chat (the line or the bottom) is still to be decided:
+    /// on the first frame its messages are there.
+    divider_pending: bool,
+    /// Scroll to that line (rather than the bottom) when the chat is laid out.
+    scroll_to_divider: bool,
+}
+
+/// At least this many messages under the "New messages" line: open the chat
+/// there rather than at the bottom.
+const DIVIDER_JUMP_MIN: usize = 5;
+
+/// The first message from someone else newer than `since` (index and id): where
+/// the "New messages" line goes.
+pub(super) fn first_new(msgs: &[ChatMessage], since: i64) -> Option<(usize, &str)> {
+    msgs.iter()
+        .enumerate()
+        .find(|(_, m)| !m.outgoing && m.timestamp_ms > since)
+        .map(|(i, m)| (i, m.id.as_str()))
 }
 
 impl ThreadView {
@@ -137,8 +158,12 @@ struct RowHeight {
 const CULL_MARGIN: f32 = 600.0;
 
 impl ThreadView {
-    pub fn on_open(&mut self) {
+    /// The chat is opened. `new_since`: it was unread, and read up to then.
+    pub fn on_open(&mut self, new_since: Option<i64>) {
         self.opened_at = Some(Instant::now());
+        self.new_since = new_since;
+        self.divider_pending = new_since.is_some();
+        self.scroll_to_divider = false;
         self.scroll_to_bottom = true;
         self.settled = false;
         self.reveal.clear();
@@ -152,6 +177,24 @@ impl ThreadView {
     pub(super) fn jump_to(&mut self, id: String) {
         self.scroll_to = Some(id);
         self.scroll_to_bottom = false;
+        self.divider_pending = false;
+    }
+
+    /// Once the messages are there: open on the "New messages" line when there
+    /// are many new messages, otherwise at the bottom.
+    fn place_divider(&mut self, msgs: &[ChatMessage]) {
+        if !self.divider_pending || msgs.is_empty() {
+            return;
+        }
+        self.divider_pending = false;
+        let below = self
+            .new_since
+            .and_then(|s| first_new(msgs, s))
+            .map_or(0, |(i, _)| msgs.len() - i);
+        if below >= DIVIDER_JUMP_MIN && self.scroll_to_bottom {
+            self.scroll_to_divider = true;
+            self.scroll_to_bottom = false;
+        }
     }
 
     /// Start replying to a message.
@@ -1098,6 +1141,8 @@ impl App {
         view.scroll_to_bottom = true;
         let reply = view.replying_to.take();
         self.stop_typing(key);
+        // Answering: what came before is no longer new.
+        self.view(key).new_since = None;
         let otid = crate::model::new_otid();
         let (my_id, my_name) = self.store.me.clone().unwrap_or((0, "You".into()));
         let reply_to = reply.as_ref().map(|r| r.message_id.clone());
@@ -1228,7 +1273,12 @@ impl App {
         let prev_anchor = view.anchor.take();
         let mut prev_anchor_new_y = None;
         let mut first_anchor = None;
+        view.place_divider(msgs);
         let scroll_to_bottom = std::mem::take(&mut view.scroll_to_bottom);
+        let divider = view
+            .new_since
+            .and_then(|s| first_new(msgs, s))
+            .map(|(_, id)| id.to_owned());
         let mut revealed: Vec<String> = Vec::new();
         // Scrolled to a message this frame (search, a quote): stop following
         // the bottom, or growth below would pull the view back down.
@@ -1319,6 +1369,18 @@ impl App {
                         p.text_weak,
                     );
                     ui.add_space(8.0);
+                }
+
+                if divider.as_deref() == Some(m.id.as_str()) {
+                    let r = new_messages_line(ui, &p, width);
+                    if std::mem::take(&mut view.scroll_to_divider) {
+                        ui.scroll_to_rect_animation(
+                            r.expand2(vec2(0.0, 8.0)),
+                            Some(Align::TOP),
+                            egui::style::ScrollAnimation::none(),
+                        );
+                        jumped = true;
+                    }
                 }
 
                 let row = MessageRow {
@@ -2605,6 +2667,30 @@ fn join_names(names: &[String]) -> String {
 }
 
 /// Three bouncing dots in an incoming bubble while someone types.
+/// The "New messages" line across the chat; returns its rect.
+fn new_messages_line(ui: &mut egui::Ui, p: &theme::Palette, width: f32) -> Rect {
+    ui.add_space(6.0);
+    let (r, _) = ui.allocate_exact_size(vec2(width, 18.0), Sense::hover());
+    let g = widgets::one_line(
+        ui,
+        "New messages",
+        FontId::new(12.0, fonts::bold()),
+        p.accent,
+        width,
+    );
+    let half = g.size().x / 2.0 + 10.0;
+    let y = r.center().y;
+    let stroke = Stroke::new(1.0, p.accent.gamma_multiply(0.6));
+    ui.painter()
+        .hline(r.left() + SIDE_PAD..=r.center().x - half, y, stroke);
+    ui.painter()
+        .hline(r.center().x + half..=r.right() - SIDE_PAD, y, stroke);
+    ui.painter()
+        .galley(r.center() - g.size() / 2.0, g, p.accent);
+    ui.add_space(6.0);
+    r
+}
+
 fn typing_bubble(ui: &mut egui::Ui, p: &theme::Palette, typists: &[Typist], is_group: bool) {
     let width = ui.available_width();
     ui.add_space(4.0);
@@ -2666,6 +2752,43 @@ fn typing_bubble(ui: &mut egui::Ui, p: &theme::Palette, typists: &[Typist], is_g
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_messages_line_and_where_the_chat_opens() {
+        let m = |id: &str, ts, outgoing| ChatMessage {
+            id: id.into(),
+            timestamp_ms: ts,
+            outgoing,
+            ..Default::default()
+        };
+        let msgs = [
+            m("a", 10, false),
+            m("b", 20, true),
+            m("c", 30, true),
+            m("d", 30, false),
+            m("e", 40, false),
+        ];
+        // Our own messages and anything read are never "new".
+        assert_eq!(first_new(&msgs, 20), Some((3, "d")));
+        assert_eq!(first_new(&msgs, 30), Some((4, "e")));
+        assert_eq!(first_new(&msgs, 40), None);
+        assert_eq!(first_new(&[], 0), None);
+
+        let mut v = ThreadView::default();
+        v.on_open(Some(30));
+        v.place_divider(&msgs);
+        assert!(v.scroll_to_bottom && !v.scroll_to_divider);
+        let many: Vec<ChatMessage> = (0..8).map(|i| m(&i.to_string(), i, false)).collect();
+        v.on_open(Some(1));
+        // Not loaded yet: decided once they are.
+        v.place_divider(&[]);
+        assert!(v.scroll_to_bottom && v.divider_pending);
+        v.place_divider(&many);
+        assert!(!v.scroll_to_bottom && v.scroll_to_divider);
+        v.on_open(None);
+        v.place_divider(&many);
+        assert!(v.scroll_to_bottom && v.new_since.is_none());
+    }
 
     #[test]
     fn pasted_text_counts_as_files_only_when_every_line_is_one() {

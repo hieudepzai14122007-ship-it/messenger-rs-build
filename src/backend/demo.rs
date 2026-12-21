@@ -254,6 +254,7 @@ impl Demo {
                     && t.summary.unread
                 {
                     t.summary.unread = false;
+                    t.summary.read_watermark_ms = t.summary.last_activity_ms;
                     let summary = t.summary.clone();
                     self.emit(UiEvent::ThreadsUpserted(vec![summary]));
                 }
@@ -1180,6 +1181,17 @@ impl Demo {
             // for us... and in every third one, where our last message waits.
             let latest = t.messages.last().map_or(last_ts, |m| m.timestamp_ms);
             let read_up_to = if i % 3 == 1 { latest - 1 } else { latest };
+            // Our own read position: unread chats have news since then (a group
+            // several messages, so it opens on the "New messages" line).
+            t.summary.read_watermark_ms = if spec.unread {
+                let back = if t.summary.is_group { 7 } else { 2 };
+                let n = t.messages.len();
+                t.messages
+                    .get(n.saturating_sub(back))
+                    .map_or(0, |m| m.timestamp_ms)
+            } else {
+                latest
+            };
             t.receipts = t
                 .people
                 .iter()

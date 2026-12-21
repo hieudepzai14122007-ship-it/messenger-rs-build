@@ -156,7 +156,12 @@ impl App {
         }
         self.selected = Some(key);
         self.info_media_shown = 0;
-        self.view(key).on_open();
+        let new_since = self
+            .store
+            .thread(key)
+            .filter(|t| t.unread)
+            .map(|t| t.read_watermark_ms);
+        self.view(key).on_open(new_since);
         self.send(UiCommand::OpenThread { thread: key });
     }
 
