@@ -4,13 +4,25 @@ mod chat_list;
 mod chats;
 mod conversation;
 pub mod desktop;
+mod emoji;
 mod fonts;
+mod forward;
+mod group;
+mod info;
+mod keys;
+mod link_card;
+mod list_filter;
 mod login;
 mod media;
+mod mention_pick;
 mod new_chat;
+mod pictures;
 mod reactions;
 mod search;
+mod search_all;
 mod settings;
+mod spell;
+mod stickers;
 mod store;
 mod text;
 mod theme;
@@ -62,12 +74,28 @@ pub struct App {
     pin: String,
     /// A newer version of the app, and where installing it stands.
     update: UpdateState,
+    /// The chat details panel is shown next to the open chat.
+    info_open: bool,
+    /// Photos and videos shown in the details panel ("Show more" adds some).
+    info_media_shown: usize,
+    /// The "Forward" dialog, while open.
+    forward: Option<forward::Forward>,
+    /// Scroll the chat list to this chat (opened from the keyboard).
+    scroll_list_to: Option<ThreadKey>,
     /// Notifications, the tray, the unread badge, running in the background.
     desktop: desktop::Desktop,
     /// The "New message" dialog, while open.
     new_chat: Option<new_chat::NewChat>,
     /// A chat waiting for the "delete this chat?" answer.
     confirm_delete: Option<ThreadKey>,
+    /// A group change waiting for a yes.
+    group_confirm: Option<group::Confirm>,
+    /// The group name being typed in the details panel.
+    group_rename: Option<(ThreadKey, String)>,
+    /// The sticker tray, loaded when the picker's Stickers tab opens.
+    stickers: stickers::Shelf,
+    /// Spell check for the message box (its dictionaries load the first time).
+    spell: crate::spell::Speller,
 }
 
 impl App {
@@ -79,8 +107,10 @@ impl App {
     ) -> Self {
         fonts::install(&cc.egui_ctx);
         theme::install(&cc.egui_ctx);
+        let desktop = desktop::Desktop::new(&cc.egui_ctx, launch);
+        theme::apply(&cc.egui_ctx, desktop.prefs.theme);
         Self {
-            desktop: desktop::Desktop::new(&cc.egui_ctx, launch),
+            desktop,
             ctx: cc.egui_ctx.clone(),
             tx,
             rx,
@@ -103,6 +133,14 @@ impl App {
             update: UpdateState::None,
             new_chat: None,
             confirm_delete: None,
+            group_confirm: None,
+            group_rename: None,
+            stickers: stickers::Shelf::default(),
+            spell: crate::spell::Speller::default(),
+            scroll_list_to: None,
+            forward: None,
+            info_open: false,
+            info_media_shown: 0,
         }
     }
 
@@ -133,7 +171,13 @@ impl App {
             self.notice = Some(("Voice message discarded.".into(), Instant::now()));
         }
         self.selected = Some(key);
-        self.view(key).on_open();
+        self.info_media_shown = 0;
+        let new_since = self
+            .store
+            .thread(key)
+            .filter(|t| t.unread)
+            .map(|t| t.read_watermark_ms);
+        self.view(key).on_open(new_since);
         self.send(UiCommand::OpenThread { thread: key });
     }
 
@@ -147,6 +191,9 @@ impl App {
         self.confirm_logout = false;
         self.new_chat = None;
         self.confirm_delete = None;
+        self.group_confirm = None;
+        self.group_rename = None;
+        self.stickers.clear();
         self.viewer = None;
         self.voice.reset();
     }
@@ -244,6 +291,10 @@ impl App {
                 name,
                 typing,
             } => self.store.set_typing(thread, user_id, name, typing),
+            UiEvent::StickerPacks(packs) => self.stickers.packs_loaded(packs),
+            UiEvent::StickerPackLoaded { id, stickers } => {
+                self.stickers.pack_loaded(id, stickers);
+            }
             UiEvent::ReadReceipts { thread, receipts } => {
                 self.store.set_receipts(thread, receipts);
             }
@@ -324,6 +375,7 @@ impl eframe::App for App {
         self.media.begin_frame();
         self.voice.begin_frame();
         self.voice_tick();
+        let esc_closes_chat = self.esc_closes_chat(&ctx);
 
         // Repaint when the notice should disappear (no continuous repaint).
         if let Some((_, at)) = &self.notice {
@@ -353,11 +405,17 @@ impl eframe::App for App {
                     self.viewer_ui(&ctx);
                     self.settings_dialog(&ctx);
                     self.delete_dialog(&ctx);
+                    self.group_dialog(&ctx);
                     self.new_chat_dialog(&ctx);
+                    self.forward_dialog(&ctx);
                     self.sync_drafts();
+                    if esc_closes_chat {
+                        self.close_chat();
+                    }
                 }
             }
         }
+        pictures::sync(&ctx, &mut self.media);
         for key in self.media.take_requests() {
             self.send(UiCommand::LoadImage(key));
         }
@@ -414,13 +472,35 @@ impl App {
         let Some(a) = self.viewer.clone() else {
             return;
         };
+        // The chat's photos and videos, oldest first, to move through.
+        let mut gallery = self
+            .selected
+            .map(|k| info::shared(self.store.messages(k)).media)
+            .unwrap_or_default();
+        gallery.reverse();
+        let pos = media::gallery_pos(&gallery, &a);
+        // Ask for the neighbours now, so moving to them is instant.
+        if let Some((i, _)) = pos {
+            for n in [i.wrapping_sub(1), i + 1] {
+                if let Some(key) = gallery.get(n).and_then(media::full_key) {
+                    self.media.get(&key);
+                }
+            }
+        }
         let thumb = media::thumb_key(&a);
         let full = media::full_key(&a);
         // Look the thumbnail up first: it is shown while the full photo loads.
         let thumb_tex = thumb.and_then(|k| self.media.peek(&k).cloned());
         let lookup = full.as_ref().map(|k| self.media.get(k));
-        match media::viewer_ui(ctx, &a, lookup, thumb_tex.as_ref()) {
+        match media::viewer_ui(ctx, &a, lookup, thumb_tex.as_ref(), pos) {
             media::ViewerAction::None => {}
+            media::ViewerAction::Step(step) => {
+                if let Some((i, _)) = pos
+                    && let Some(next) = gallery.get(i.wrapping_add_signed(step as isize))
+                {
+                    self.viewer = Some(next.clone());
+                }
+            }
             media::ViewerAction::Close => self.viewer = None,
             media::ViewerAction::Open | media::ViewerAction::Save if a.url.is_none() => {}
             action => {
@@ -446,6 +526,12 @@ impl App {
             .size_range(250.0..=480.0)
             .frame(egui::Frame::new().fill(p.sidebar_bg))
             .show(ui, |ui| self.chat_list_ui(ui));
+
+        if let Some(key) = self.selected
+            && self.store.thread(key).is_some()
+        {
+            self.info_panel(ui, key);
+        }
 
         egui::CentralPanel::no_frame()
             .frame(egui::Frame::new().fill(p.bg))

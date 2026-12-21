@@ -7,8 +7,20 @@ use egui::{Align2, Color32, FontId, Galley, Painter, Pos2, Rect, Stroke, Ui, pos
 
 use super::{fonts, text, theme};
 
-/// Round avatar with initials.
-pub fn avatar(painter: &Painter, center: Pos2, radius: f32, name: &str, seed: i64) {
+/// Round avatar: the profile picture at `picture` once it is loaded, initials
+/// until then (and when there is none).
+pub fn avatar(
+    painter: &Painter,
+    center: Pos2,
+    radius: f32,
+    name: &str,
+    seed: i64,
+    picture: Option<&str>,
+) {
+    if let Some(pic) = super::pictures::get(painter.ctx(), picture) {
+        painter.add(pic.disc(center, radius));
+        return;
+    }
     painter.circle_filled(center, radius, theme::avatar_color(seed));
     let initials = text::initials(name);
     let size = if initials.chars().count() > 1 {
@@ -79,44 +91,68 @@ pub fn labelled_rule(ui: &mut Ui, label: &str, color: Color32, line: Color32) {
         .galley(mid - galley.size() / 2.0, galley, color);
 }
 
-/// Lay out `s` wrapped at `max_width`, with the byte `ranges` marked like search hits
-/// (dark text on yellow; orange for the current hit).
-pub fn wrapped_highlighted(
+/// How [`wrapped_styled`] draws text.
+pub struct TextStyle {
+    pub font: FontId,
+    pub color: Color32,
+    /// The colour of @mentions (drawn bold).
+    pub mention_color: Color32,
+}
+
+/// Lay out `s` wrapped at `max_width`, with search `hits` highlighted (`current`:
+/// the selected hit) and `mentions` in bold. Ranges are byte ranges of `s`; ones
+/// that overlap or do not fit are ignored.
+pub fn wrapped_styled(
     ui: &Ui,
     s: &str,
-    font: FontId,
-    color: Color32,
+    style: &TextStyle,
     max_width: f32,
-    ranges: &[std::ops::Range<usize>],
+    hits: &[std::ops::Range<usize>],
     current: bool,
+    mentions: &[std::ops::Range<usize>],
 ) -> Arc<Galley> {
     use egui::text::TextFormat;
-    let normal = TextFormat::simple(font.clone(), color);
-    let hit = TextFormat {
-        background: if current {
-            Color32::from_rgb(0xFF, 0x9F, 0x2E)
-        } else {
-            Color32::from_rgb(0xFF, 0xE0, 0x66)
-        },
-        color: Color32::from_rgb(0x1C, 0x1E, 0x21),
-        ..TextFormat::simple(font, color)
+    let fits = |r: &std::ops::Range<usize>| {
+        r.start < r.end
+            && r.end <= s.len()
+            && s.is_char_boundary(r.start)
+            && s.is_char_boundary(r.end)
     };
+    let hits: Vec<_> = hits.iter().filter(|r| fits(r)).collect();
+    let mentions: Vec<_> = mentions.iter().filter(|r| fits(r)).collect();
+    // Every place the style can change.
+    let mut cuts: Vec<usize> = vec![0, s.len()];
+    for r in hits.iter().chain(&mentions) {
+        cuts.push(r.start);
+        cuts.push(r.end);
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+    let bold = FontId::new(style.font.size, super::fonts::bold());
     let mut job = LayoutJob::default();
     job.wrap.max_width = max_width.max(1.0);
-    let mut at = 0;
-    for r in ranges {
-        if r.start < at
-            || r.end > s.len()
-            || !s.is_char_boundary(r.start)
-            || !s.is_char_boundary(r.end)
-        {
+    for w in cuts.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        if a == b {
             continue;
         }
-        job.append(&s[at..r.start], 0.0, normal.clone());
-        job.append(&s[r.clone()], 0.0, hit.clone());
-        at = r.end;
+        let inside = |rs: &[&std::ops::Range<usize>]| rs.iter().any(|r| r.start <= a && b <= r.end);
+        let mention = inside(&mentions);
+        let mut format = if mention {
+            TextFormat::simple(bold.clone(), style.mention_color)
+        } else {
+            TextFormat::simple(style.font.clone(), style.color)
+        };
+        if inside(&hits) {
+            format.background = if current {
+                Color32::from_rgb(0xFF, 0x9F, 0x2E)
+            } else {
+                Color32::from_rgb(0xFF, 0xE0, 0x66)
+            };
+            format.color = Color32::from_rgb(0x1C, 0x1E, 0x21);
+        }
+        job.append(&s[a..b], 0.0, format);
     }
-    job.append(&s[at..], 0.0, normal);
     ui.painter().layout_job(job)
 }
 
@@ -191,6 +227,77 @@ pub fn reply_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
 }
 
 /// An "×" (close), `size` points across. Painted: "✕" is missing from many fonts.
+/// A painted icon: painter, centre, size, colour.
+pub type IconFn = fn(&Painter, Pos2, f32, Color32);
+
+/// A bin (delete), `size` points across.
+pub fn trash_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    let r = size / 2.0;
+    let stroke = Stroke::new(size * 0.1, color);
+    // Lid and handle.
+    let lid = center.y - r * 0.55;
+    painter.line_segment(
+        [pos2(center.x - r * 0.8, lid), pos2(center.x + r * 0.8, lid)],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            pos2(center.x - r * 0.25, lid),
+            pos2(center.x - r * 0.25, lid - r * 0.25),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            pos2(center.x - r * 0.25, lid - r * 0.25),
+            pos2(center.x + r * 0.25, lid - r * 0.25),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            pos2(center.x + r * 0.25, lid - r * 0.25),
+            pos2(center.x + r * 0.25, lid),
+        ],
+        stroke,
+    );
+    // The can, narrowing to the bottom.
+    let bottom = center.y + r * 0.85;
+    painter.line_segment(
+        [
+            pos2(center.x - r * 0.6, lid),
+            pos2(center.x - r * 0.45, bottom),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            pos2(center.x + r * 0.6, lid),
+            pos2(center.x + r * 0.45, bottom),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            pos2(center.x - r * 0.45, bottom),
+            pos2(center.x + r * 0.45, bottom),
+        ],
+        stroke,
+    );
+}
+
+/// An "i" in a circle (details), `size` points across.
+pub fn info_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    let r = size / 2.0;
+    let w = size * 0.09;
+    painter.circle_stroke(center, r - w / 2.0, Stroke::new(w, color));
+    painter.circle_filled(center + vec2(0.0, -r * 0.42), w * 0.75, color);
+    painter.line_segment(
+        [center + vec2(0.0, -r * 0.12), center + vec2(0.0, r * 0.5)],
+        Stroke::new(w * 1.1, color),
+    );
+}
+
 pub fn close_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
     let d = size * 0.32;
     let stroke = Stroke::new(size * 0.11, color);
@@ -243,6 +350,58 @@ pub fn icon_button(
         resp.on_hover_cursor(egui::CursorIcon::PointingHand)
     } else {
         resp
+    }
+}
+
+/// A push pin (a pinned chat), `size` points tall, leaning right.
+pub fn pin_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    let r = size / 2.0;
+    let dir = vec2(0.5, -0.866); // up and to the right
+    let side = vec2(-dir.y, dir.x);
+    let head = center + dir * r * 0.35;
+    // The head: a short wide bar with a cap.
+    painter.line_segment(
+        [head - side * r * 0.42, head + side * r * 0.42],
+        Stroke::new(size * 0.16, color),
+    );
+    painter.line_segment(
+        [head, head + dir * r * 0.55],
+        Stroke::new(size * 0.24, color),
+    );
+    // The needle.
+    painter.line_segment(
+        [head, center - dir * r * 0.95],
+        Stroke::new(size * 0.09, color),
+    );
+}
+
+/// One check mark, `size` points across.
+pub fn check_mark(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    let r = size / 2.0;
+    painter.add(egui::Shape::line(
+        vec![
+            center + vec2(-0.5 * r, 0.0),
+            center + vec2(-0.15 * r, 0.38 * r),
+            center + vec2(0.55 * r, -0.42 * r),
+        ],
+        Stroke::new(size * 0.14, color),
+    ));
+}
+
+/// Two check marks (mark everything read), `size` points across.
+pub fn double_check_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    let r = size / 2.0;
+    let stroke = Stroke::new(size * 0.1, color);
+    for dx in [-0.28, 0.12] {
+        let c = center + vec2(dx * r, 0.0);
+        painter.add(egui::Shape::line(
+            vec![
+                c + vec2(-0.45 * r, 0.0),
+                c + vec2(-0.12 * r, 0.35 * r),
+                c + vec2(0.55 * r, -0.4 * r),
+            ],
+            stroke,
+        ));
     }
 }
 

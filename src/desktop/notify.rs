@@ -30,6 +30,8 @@ pub struct Situation {
     pub looking: bool,
     /// Now, in ms since the epoch.
     pub now_ms: i64,
+    /// Our user id (an @mention of us gets through a mute).
+    pub me: i64,
 }
 
 /// Messages older than the app's start, minus this, never notify: they are
@@ -92,7 +94,13 @@ impl Filter {
             }
         }
         let newest = fresh.iter().max_by_key(|m| m.timestamp_ms)?;
-        if !now.enabled || now.looking || thread.is_some_and(|t| t.is_muted(now.now_ms)) {
+        // Muted, unless someone @mentions us (as Messenger does). Message requests
+        // never notify.
+        let mentioned = fresh
+            .iter()
+            .any(|m| crate::mentions::mentions_me(&m.mentions, now.me, m.thread));
+        let muted = thread.is_some_and(|t| t.is_muted(now.now_ms)) && !mentioned;
+        if !now.enabled || now.looking || muted || thread.is_some_and(|t| t.request) {
             return None;
         }
         if !self.allow_burst(Instant::now()) {
@@ -269,6 +277,9 @@ mod platform {
             .hint(Hint::Category("im.received".into()))
             .hint(Hint::DesktopEntry("messenger-native".into()))
             .action("default", "Open")
+            // notify-rust can't read an inline reply: this opens the chat,
+            // ready to type.
+            .action("reply", "Reply")
             .timeout(Timeout::Default);
         if let Some((id, _)) = previous {
             n.id(id);
@@ -291,7 +302,7 @@ mod platform {
             return;
         }
         handle.wait_for_action(|action| {
-            if action == "default" || action == "Open" {
+            if matches!(action, "default" | "Open" | "reply") {
                 events.send(DesktopEvent::OpenThread(thread));
             }
         });
@@ -311,34 +322,113 @@ mod platform {
 
 #[cfg(windows)]
 mod platform {
-    use tauri_winrt_notification::{Sound, Toast};
+    use windows::Data::Xml::Dom::XmlDocument;
+    use windows::Foundation::{IReference, TypedEventHandler};
+    use windows::UI::Notifications::{
+        ToastActivatedEventArgs, ToastNotification, ToastNotificationManager,
+    };
+    use windows::core::{HSTRING, IInspectable, Interface};
 
     use super::*;
 
     pub fn init() {}
 
     pub fn show(alert: Alert, events: Events) {
-        let thread = alert.thread;
-        let result = Toast::new(crate::desktop::badge::APP_USER_MODEL_ID)
-            .title(&alert.title)
-            .text1(&alert.body)
-            .sound(Some(Sound::IM))
-            .on_activated(move |_| {
-                events.send(DesktopEvent::OpenThread(thread));
-                Ok(())
-            })
-            .show();
-        if let Err(e) = result {
+        if let Err(e) = show_toast(&alert, events) {
             tracing::warn!(error = %e, "could not show a notification");
         }
     }
+
+    fn show_toast(alert: &Alert, events: Events) -> windows::core::Result<()> {
+        let thread = alert.thread;
+        let doc = XmlDocument::new()?;
+        doc.LoadXml(&HSTRING::from(super::toast_xml(&alert.title, &alert.body)))?;
+        let toast = ToastNotification::CreateToastNotification(&doc)?;
+        toast.Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(
+            move |_, args| {
+                let event = args
+                    .as_ref()
+                    .and_then(|a| a.cast::<ToastActivatedEventArgs>().ok())
+                    .and_then(|a| reply_text(&a))
+                    .map_or(DesktopEvent::OpenThread(thread), |text| {
+                        DesktopEvent::Reply { thread, text }
+                    });
+                events.send(event);
+                Ok(())
+            },
+        ))?;
+        let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(
+            crate::desktop::badge::APP_USER_MODEL_ID,
+        ))?;
+        notifier.Show(&toast)
+    }
+
+    /// The text typed in the reply box, when "Send" was pressed.
+    fn reply_text(args: &ToastActivatedEventArgs) -> Option<String> {
+        if args.Arguments().ok()? != super::REPLY_ARGUMENT {
+            return None;
+        }
+        let input = args
+            .UserInput()
+            .ok()?
+            .Lookup(&HSTRING::from(super::REPLY_INPUT))
+            .ok()?;
+        let text = input.cast::<IReference<HSTRING>>().ok()?.Value().ok()?;
+        let text = text.to_string_lossy();
+        (!text.trim().is_empty()).then_some(text)
+    }
+}
+
+/// The reply box's id and the "Send" button's argument in a Windows toast.
+#[cfg(any(windows, test))]
+const REPLY_INPUT: &str = "reply";
+#[cfg(any(windows, test))]
+const REPLY_ARGUMENT: &str = "reply";
+
+/// A Windows toast: the title, the text, Messenger's sound, and a reply box
+/// with a Send button. Clicking the toast itself opens the chat.
+#[cfg(any(windows, test))]
+fn toast_xml(title: &str, body: &str) -> String {
+    format!(
+        "<toast launch=\"open\" activationType=\"foreground\">\
+         <visual><binding template=\"ToastGeneric\">\
+         <text hint-maxLines=\"1\">{}</text><text>{}</text>\
+         </binding></visual>\
+         <audio src=\"ms-winsoundevent:Notification.IM\"/>\
+         <actions>\
+         <input id=\"{REPLY_INPUT}\" type=\"text\" placeHolderContent=\"Reply\"/>\
+         <action content=\"Send\" arguments=\"{REPLY_ARGUMENT}\" \
+         hint-inputId=\"{REPLY_INPUT}\" activationType=\"foreground\"/>\
+         </actions></toast>",
+        escape_xml(title),
+        escape_xml(body)
+    )
+}
+
+#[cfg(any(windows, test))]
+fn escape_xml(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            // Not allowed in XML 1.0: a stray control character would make
+            // the whole toast fail to load.
+            c if (c as u32) < 0x20 && !matches!(c, '\t' | '\n' | '\r') => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 #[cfg(target_os = "macos")]
 mod platform {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use mac_notification_sys::{Notification, NotificationResponse};
+    use mac_notification_sys::{MainButton, Notification, NotificationResponse};
 
     use super::*;
 
@@ -367,16 +457,26 @@ mod platform {
             .name("notification".into())
             .spawn(move || {
                 let wait = WAITING.fetch_add(1, Ordering::SeqCst) < MAX_WAITING;
-                let result = Notification::new()
-                    .title(&alert.title)
+                let mut n = Notification::new();
+                n.title(&alert.title)
                     .message(&alert.body)
                     .default_sound()
-                    .wait_for_click(wait)
-                    .send();
+                    .wait_for_click(wait);
+                // A reply box waits for its answer: only while within the limit.
+                if wait {
+                    n.main_button(MainButton::Response("Reply"));
+                }
+                let result = n.send();
                 WAITING.fetch_sub(1, Ordering::SeqCst);
                 match result {
                     Ok(NotificationResponse::Click) => {
                         events.send(DesktopEvent::OpenThread(alert.thread));
+                    }
+                    Ok(NotificationResponse::Reply(text)) if !text.trim().is_empty() => {
+                        events.send(DesktopEvent::Reply {
+                            thread: alert.thread,
+                            text,
+                        });
                     }
                     Ok(_) => {}
                     Err(e) => tracing::warn!(error = %e, "could not show a notification"),
@@ -406,6 +506,8 @@ mod tests {
             encrypted: false,
             picture_url: None,
             muted_until_ms,
+            request: false,
+            read_watermark_ms: 0,
         }
     }
 
@@ -427,6 +529,7 @@ mod tests {
             preview: true,
             looking: false,
             now_ms: START + 60_000,
+            me: 42,
         }
     }
 
@@ -490,6 +593,33 @@ mod tests {
                 None
             );
         }
+        // An @mention of us gets through a mute; one of someone else does not.
+        let t = thread(true, -1);
+        let mention = |id: &str, who| ChatMessage {
+            mentions: vec![crate::model::Mention {
+                start: 0,
+                len: 3,
+                user_id: who,
+            }],
+            ..msg(id, START + 1, "@Me hi")
+        };
+        assert_eq!(
+            f.check(Some(&t), &[mention("n1", 9)], |_| false, now()),
+            None
+        );
+        assert!(
+            f.check(Some(&t), &[mention("n2", 42)], |_| false, now())
+                .is_some()
+        );
+        // Message requests never notify.
+        let t = ThreadSummary {
+            request: true,
+            ..thread(false, 0)
+        };
+        assert_eq!(
+            f.check(Some(&t), &[msg("r1", START + 1, "x")], |_| false, now()),
+            None
+        );
         // A mute that ran out notifies again.
         let t = thread(false, START);
         assert!(
@@ -578,5 +708,16 @@ mod tests {
             })
             .count();
         assert_eq!(shown, BURST_MAX);
+    }
+
+    #[test]
+    fn toast_xml_escapes_the_text_and_has_a_reply_box() {
+        let xml = toast_xml("Lan & Đức", "<b>hi</b> \"you\" it's\u{1}");
+        assert!(xml.contains("<text hint-maxLines=\"1\">Lan &amp; Đức</text>"));
+        assert!(xml.contains("<text>&lt;b&gt;hi&lt;/b&gt; &quot;you&quot; it&apos;s</text>"));
+        assert!(xml.contains("<input id=\"reply\" type=\"text\""));
+        assert!(xml.contains("arguments=\"reply\" hint-inputId=\"reply\""));
+        // Every tag opened is closed.
+        assert_eq!(xml.matches("<text").count(), xml.matches("</text>").count());
     }
 }

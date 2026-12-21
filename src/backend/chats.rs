@@ -24,11 +24,41 @@ pub(super) enum Done {
         thread: ThreadKey,
         result: Result<(), String>,
     },
+    Accepted {
+        thread: ThreadKey,
+        result: Result<(), String>,
+    },
     PeopleFound {
         query: String,
         result: Result<Vec<Person>, String>,
     },
     ChatStartFailed(String),
+    Group {
+        thread: ThreadKey,
+        change: GroupChange,
+        result: Result<(), String>,
+    },
+}
+
+/// A change to a group chat. What changed comes back through the sync.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GroupChange {
+    Rename(String),
+    Add(Vec<i64>),
+    Remove(i64),
+    Leave,
+}
+
+impl GroupChange {
+    /// What to say when Messenger refused it.
+    fn failed(&self) -> &'static str {
+        match self {
+            GroupChange::Rename(_) => "Could not rename the group.",
+            GroupChange::Add(_) => "Could not add them to the group.",
+            GroupChange::Remove(_) => "Could not remove them from the group.",
+            GroupChange::Leave => "Could not leave the group.",
+        }
+    }
 }
 
 /// The people a search found that a chat can be started with, each once (MX
@@ -108,6 +138,56 @@ impl Backend {
         });
     }
 
+    /// Accept a message request (MX `HandleMatrixAcceptMessageRequest`: an
+    /// encrypted chat goes by its Facebook key, in sync group 95).
+    pub(super) fn accept_request(&mut self, thread: ThreadKey) {
+        let Some(client) = self.client().cloned() else {
+            return self.emit(UiEvent::Notice(OFFLINE.into()));
+        };
+        let (key, sync_group) = self.mapper.request_key(thread).unwrap_or((thread, 1));
+        let tx = self.internal_tx.clone();
+        tokio::spawn(async move {
+            let result = client
+                .accept_request(key, sync_group)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Internal::Chats(Done::Accepted { thread, result }));
+        });
+    }
+
+    /// Rename a group, add or remove people, or leave it. Encrypted groups
+    /// are not changed from here: they use WhatsApp's group protocol.
+    pub(super) fn change_group(&mut self, thread: ThreadKey, change: GroupChange) {
+        let Some(client) = self.client().cloned() else {
+            return self.emit(UiEvent::Notice(OFFLINE.into()));
+        };
+        let group = self
+            .mapper
+            .thread(thread)
+            .is_some_and(|t| t.is_group && !t.encrypted);
+        if !group {
+            return self.emit(UiEvent::Notice(
+                "This chat can't be changed from here.".into(),
+            ));
+        }
+        let me = self.mapper.me();
+        let tx = self.internal_tx.clone();
+        tokio::spawn(async move {
+            let result = match &change {
+                GroupChange::Rename(name) => client.rename_thread(thread, name).await,
+                GroupChange::Add(people) => client.add_participants(thread, people).await,
+                GroupChange::Remove(user) => client.remove_participant(thread, *user).await,
+                GroupChange::Leave => client.remove_participant(thread, me).await,
+            }
+            .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Internal::Chats(Done::Group {
+                thread,
+                change,
+                result,
+            }));
+        });
+    }
+
     pub(super) fn search_people(&mut self, query: String) {
         let Some(client) = self.client().cloned() else {
             return self.emit(UiEvent::PeopleFound {
@@ -169,6 +249,24 @@ impl Backend {
                 self.emit(UiEvent::Notice("Could not change the chat's mute.".into()));
             }
             Done::Muted { .. } => {}
+            Done::Group {
+                thread,
+                change: GroupChange::Leave,
+                result: Ok(()),
+            } => {
+                if let Some(ev) = self.mapper.remove_thread(thread) {
+                    self.emit(ev);
+                }
+            }
+            Done::Group { result: Ok(()), .. } => {}
+            Done::Group {
+                thread,
+                change,
+                result: Err(e),
+            } => {
+                tracing::warn!(thread, error = %e, "group change failed");
+                self.emit(UiEvent::Notice(change.failed().into()));
+            }
             Done::Deleted {
                 thread,
                 result: Ok(()),
@@ -190,6 +288,35 @@ impl Backend {
             } => {
                 tracing::warn!(thread, error = %e, "delete failed");
                 self.emit(UiEvent::Notice("Could not delete the chat.".into()));
+            }
+            Done::Accepted {
+                thread,
+                result: Ok(()),
+            } => {
+                // The sync moves it out of the requests too; shown at once.
+                if let Some(ev) = self.mapper.set_request(thread, false) {
+                    self.emit(ev);
+                }
+                // What was seen of it may be shown as seen now.
+                let read_to = self.mapper.thread(thread).map(|t| t.last_activity_ms);
+                if let (Some(client), Some(ts), false) =
+                    (self.client().cloned(), read_to, self.is_encrypted(thread))
+                {
+                    tokio::spawn(async move {
+                        if let Err(e) = client.mark_read(thread, ts).await {
+                            tracing::debug!(thread, error = %e, "mark read failed");
+                        }
+                    });
+                }
+            }
+            Done::Accepted {
+                thread,
+                result: Err(e),
+            } => {
+                tracing::warn!(thread, error = %e, "accepting a message request failed");
+                self.emit(UiEvent::Notice(
+                    "Could not accept the message request.".into(),
+                ));
             }
             Done::PeopleFound { query, result } => {
                 if let Err(e) = &result {

@@ -53,6 +53,7 @@ pub enum Content {
         text: String,
         url: String,
         title: String,
+        description: String,
     },
     Location {
         name: String,
@@ -86,6 +87,8 @@ pub struct Incoming {
     pub sender_key: Option<(String, Vec<u8>)>,
     /// Set when another device of ours sent this to someone else: the chat it went to.
     pub sent_to: Option<String>,
+    /// JIDs @mentioned in the text (written there as `@<jid>`).
+    pub mentioned: Vec<String>,
 }
 
 fn text_of(t: Option<&common::MessageText>) -> String {
@@ -114,6 +117,24 @@ fn media(
     }
 }
 
+/// The JIDs a text message @mentions (`MessageText.mentionedJID`).
+fn mentioned_of(c: &consumer::ConsumerApplication) -> Vec<String> {
+    use consumer::{ContentKind, PayloadKind};
+    let Some(PayloadKind::Content(content)) = c.payload.as_ref().and_then(|p| p.payload.as_ref())
+    else {
+        return Vec::new();
+    };
+    match &content.content {
+        Some(ContentKind::MessageText(t)) => t.mentioned_jid.clone(),
+        Some(ContentKind::ExtendedTextMessage(t)) => t
+            .text
+            .as_ref()
+            .map(|t| t.mentioned_jid.clone())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
 fn consumer_content(c: consumer::ConsumerApplication) -> Option<Content> {
     use consumer::{ApplicationContent, ContentKind, PayloadKind};
     let kind = match c.payload?.payload? {
@@ -138,6 +159,7 @@ fn consumer_content(c: consumer::ConsumerApplication) -> Option<Content> {
                     text,
                     url,
                     title: t.title.unwrap_or_default(),
+                    description: t.description.unwrap_or_default(),
                 },
                 None => Content::Text(text),
             }
@@ -237,7 +259,9 @@ fn application_content(application: app::MessageApplication) -> Result<Incoming,
     };
     out.content = match payload.sub_protocol {
         Some(app::SubProtocolKind::ConsumerMessage(sub)) => {
-            consumer_content(sub.decode::<consumer::ConsumerApplication>()?)
+            let consumer = sub.decode::<consumer::ConsumerApplication>()?;
+            out.mentioned = mentioned_of(&consumer);
+            consumer_content(consumer)
         }
         // Device housekeeping; nothing to show.
         Some(app::SubProtocolKind::MultiDevice(_)) => None,
@@ -280,6 +304,8 @@ pub enum Draft<'a> {
     Text {
         text: &'a str,
         reply_to: Option<&'a MessageRef>,
+        /// JIDs @mentioned in `text` (written there as `@<jid>`).
+        mentioned: &'a [String],
     },
     Reaction {
         target: &'a MessageRef,
@@ -327,7 +353,11 @@ pub fn encode(draft: &Draft<'_>, chat: &str, franking_key: [u8; 32], now_ms: i64
     let mut quoted = None;
     let mut media_type = None;
     let (payload, stanza_type, edit, hide) = match draft {
-        Draft::Text { text, reply_to } => {
+        Draft::Text {
+            text,
+            reply_to,
+            mentioned,
+        } => {
             quoted = reply_to.map(|r| app::QuotedMessage {
                 stanza_id: Some(r.id.clone()),
                 participant: Some(r.sender.clone()),
@@ -335,7 +365,7 @@ pub fn encode(draft: &Draft<'_>, chat: &str, franking_key: [u8; 32], now_ms: i64
             });
             let t = common::MessageText {
                 text: Some((*text).to_owned()),
-                ..Default::default()
+                mentioned_jid: mentioned.to_vec(),
             };
             (
                 PayloadKind::Content(consumer::Content {
@@ -660,6 +690,7 @@ mod tests {
         let (out, inc) = round_trip(Draft::Text {
             text: "hello (^_^)",
             reply_to: Some(&target),
+            mentioned: &[],
         });
         assert_eq!(out.stanza_type, "text");
         assert!(!out.hide_on_failure);
@@ -674,6 +705,7 @@ mod tests {
             &Draft::Text {
                 text: "x",
                 reply_to: None,
+                mentioned: &[],
             },
             "1@msgr",
             [9; 32],
@@ -736,6 +768,7 @@ mod tests {
             &Draft::Text {
                 text: "hi",
                 reply_to: None,
+                mentioned: &[],
             },
             "55@g.us",
             [1; 32],
@@ -770,6 +803,7 @@ mod tests {
             &Draft::Text {
                 text: "hello group",
                 reply_to: None,
+                mentioned: &[],
             },
             "55@g.us",
             [1; 32],

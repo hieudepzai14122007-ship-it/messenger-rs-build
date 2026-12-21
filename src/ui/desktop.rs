@@ -163,9 +163,16 @@ impl App {
                         self.select_thread(thread);
                     }
                 }
+                DesktopEvent::Reply { thread, text } => {
+                    if self.store.thread(thread).is_some() {
+                        self.send_text(thread, text, None, Vec::new());
+                        self.send(crate::model::UiCommand::MarkRead { thread });
+                    }
+                }
                 DesktopEvent::ToggleNotifications => {
                     self.set_notifications(!self.desktop.prefs.notifications);
                 }
+                DesktopEvent::MarkAllRead => self.mark_all_read(),
                 DesktopEvent::Quit => self.quit(ctx),
             }
         }
@@ -191,7 +198,7 @@ impl App {
         let reading = self.selected.filter(|_| !self.desktop.hidden);
         self.store
             .threads()
-            .filter(|t| t.unread && !t.is_muted(now) && Some(t.key) != reading)
+            .filter(|t| t.unread && !t.request && !t.is_muted(now) && Some(t.key) != reading)
             .count()
     }
 
@@ -310,6 +317,7 @@ impl App {
             preview: self.desktop.prefs.notification_preview,
             looking: focused && self.selected == Some(thread),
             now_ms: text::now_ms(),
+            me: self.store.me.as_ref().map_or(0, |(id, _)| *id),
         };
         let store = &self.store;
         let alert = self.desktop.filter.check(

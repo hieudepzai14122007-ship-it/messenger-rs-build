@@ -132,7 +132,7 @@ pub enum Event {
     Disconnected(DisconnectReason),
     Message {
         info: MessageInfo,
-        message: Incoming,
+        message: Box<Incoming>,
     },
     /// A message we could not decrypt (sent before this device existed, or a
     /// broken session; the sender's device is asked to try again).
@@ -148,6 +148,8 @@ pub enum Event {
         read: bool,
         timestamp: i64,
     },
+    /// Someone started or stopped typing.
+    ChatState(stanza::ChatState),
     /// The device store changed and should be saved.
     StoreChanged,
 }
@@ -479,7 +481,11 @@ impl Client {
             "call" => {
                 let _ = self.send_node(&stanza::ack(&node, None)).await;
             }
-            "ib" | "ack" | "presence" | "chatstate" => {}
+            "chatstate" => match stanza::parse_chat_state(&node) {
+                Some(state) => self.emit(Event::ChatState(state)),
+                None => debug!("Ignoring a chat state we can't read"),
+            },
+            "ib" | "ack" | "presence" => {}
             other => debug!(tag = other, "Ignoring encrypted chat stanza"),
         }
         None
@@ -691,7 +697,7 @@ impl Client {
                     if message.content.is_some() {
                         self.emit(Event::Message {
                             info: info.clone(),
-                            message,
+                            message: Box::new(message),
                         });
                     }
                 }
@@ -1262,6 +1268,11 @@ impl Client {
     }
 
     /// Tell `sender` (in `chat`) that we read these messages.
+    /// Tell a chat we are typing, or stopped (whatsmeow `SendChatPresence`).
+    pub async fn send_chat_state(&self, chat: &Jid, composing: bool) -> Result<(), ClientError> {
+        self.send_node(&stanza::chat_state(chat, composing)).await
+    }
+
     pub async fn mark_read(
         &self,
         chat: &Jid,
@@ -1381,6 +1392,7 @@ mod tests {
                 &Draft::Text {
                     text,
                     reply_to: None,
+                    mentioned: &[],
                 },
                 group,
                 [3; 32],

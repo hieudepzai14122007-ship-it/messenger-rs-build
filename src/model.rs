@@ -25,6 +25,13 @@ pub struct ThreadSummary {
     /// otherwise until this time (ms since the epoch), as Messenger gives it.
     #[serde(default)]
     pub muted_until_ms: i64,
+    /// A message request: someone not connected to us wrote, and we have not
+    /// accepted yet (Messenger's "pending" folder).
+    #[serde(default)]
+    pub request: bool,
+    /// Messages up to this time (ms since the epoch) are read by us.
+    #[serde(default)]
+    pub read_watermark_ms: i64,
 }
 
 impl ThreadSummary {
@@ -45,6 +52,12 @@ pub enum AttachmentKind {
     Other,
 }
 
+pub use crate::proto::stickers::{Sticker, StickerPack};
+
+/// Messenger's Like (the thumbs-up of the Send button), the sticker id
+/// messagix knows as `facebookThumbsUpSmallStickerID`.
+pub const LIKE_STICKER_ID: i64 = 369_239_263_222_822;
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AttachmentSummary {
     pub kind: AttachmentKind,
@@ -61,6 +74,13 @@ pub struct AttachmentSummary {
     pub duration_ms: i64,
     /// A file on this computer that we are sending, shown until the server copy arrives.
     pub local_path: Option<PathBuf>,
+    /// A link's description, from the preview Messenger made of it; empty otherwise.
+    #[serde(default)]
+    pub description: String,
+    /// The site a link is on, as Messenger names it ("youtube.com"); empty when
+    /// not given.
+    #[serde(default)]
+    pub source: String,
 }
 
 impl AttachmentSummary {
@@ -74,6 +94,8 @@ impl AttachmentSummary {
             height: 0,
             duration_ms: 0,
             local_path: None,
+            description: String::new(),
+            source: String::new(),
         }
     }
 
@@ -157,6 +179,8 @@ pub struct ReadReceipt {
     pub name: String,
     /// Messages up to this time are seen.
     pub watermark_ms: i64,
+    /// Their profile picture.
+    pub picture_url: Option<String>,
 }
 
 /// A photo pasted from the clipboard: RGBA8, not premultiplied.
@@ -203,6 +227,17 @@ pub struct ChatMessage {
     pub edited: bool,
     /// Taken back by its sender: shown as a placeholder, without content.
     pub unsent: bool,
+    /// People @mentioned in the text.
+    pub mentions: Vec<Mention>,
+}
+
+/// Someone @mentioned in a message: `len` characters of its text from `start`
+/// (characters, not bytes), and who (the chat's id for "@everyone").
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct Mention {
+    pub start: usize,
+    pub len: usize,
+    pub user_id: i64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -282,6 +317,8 @@ pub enum UiCommand {
         otid: String,
         /// Id of the message this one replies to.
         reply_to: Option<String>,
+        /// People @mentioned in `text`.
+        mentions: Vec<Mention>,
     },
     /// Send a photo, video or other file as its own message.
     SendFile {
@@ -289,6 +326,13 @@ pub enum UiCommand {
         path: PathBuf,
         otid: String,
         reply_to: Option<String>,
+    },
+    /// Send a message again in another chat: its text, then its photos, videos and
+    /// files (re-uploaded, so it works between any kinds of chats).
+    Forward {
+        from: ThreadKey,
+        message_id: String,
+        to: ThreadKey,
     },
     /// Send a recorded voice message.
     SendVoice {
@@ -352,6 +396,43 @@ pub enum UiCommand {
     /// Delete a chat, on Messenger too.
     DeleteThread {
         thread: ThreadKey,
+    },
+    /// Accept a message request: the chat joins the main list, and its
+    /// sender may see that it was read.
+    AcceptRequest {
+        thread: ThreadKey,
+    },
+    /// Rename a group chat.
+    RenameGroup {
+        thread: ThreadKey,
+        name: String,
+    },
+    /// Add people (user ids) to a group chat.
+    AddMembers {
+        thread: ThreadKey,
+        people: Vec<i64>,
+    },
+    /// Remove someone from a group chat.
+    RemoveMember {
+        thread: ThreadKey,
+        user_id: i64,
+    },
+    /// Leave a group chat; it leaves the list once Messenger says so.
+    LeaveGroup {
+        thread: ThreadKey,
+    },
+    /// Send a sticker (Messenger's Like is `LIKE_STICKER_ID`).
+    SendSticker {
+        thread: ThreadKey,
+        otid: String,
+        sticker: Sticker,
+        reply_to: Option<String>,
+    },
+    /// Load the sticker packs in the user's tray; answered with `StickerPacks`.
+    LoadStickerPacks,
+    /// Load the stickers in a pack; answered with `StickerPackLoaded`.
+    LoadStickerPack {
+        id: String,
     },
     /// Find people to start a chat with; answered with `PeopleFound`.
     SearchPeople {
@@ -447,6 +528,13 @@ pub enum UiEvent {
     Update(UpdateState),
     /// Short message, shown as a toast at the bottom of the window.
     Notice(String),
+    /// The answer to `LoadStickerPacks`.
+    StickerPacks(Result<Vec<StickerPack>, String>),
+    /// The answer to `LoadStickerPack`.
+    StickerPackLoaded {
+        id: String,
+        stickers: Result<Vec<Sticker>, String>,
+    },
     /// The answer to `SearchPeople`: the people found, or why the search failed.
     PeopleFound {
         query: String,

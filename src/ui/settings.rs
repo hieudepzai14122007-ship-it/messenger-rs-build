@@ -98,6 +98,10 @@ impl App {
                     .show(ui, |ui| {
                         self.account_section(ui, &p);
                         ui.add_space(14.0);
+                        self.appearance_section(ui, &p);
+                        ui.add_space(14.0);
+                        self.spelling_section(ui, &p);
+                        ui.add_space(14.0);
                         self.notifications_section(ui, &p);
                         ui.add_space(14.0);
                         self.background_section(ui, &p);
@@ -139,6 +143,9 @@ impl App {
                 ));
             }
             self.desktop.prefs.start_on_login = autostart::is_enabled();
+        }
+        if after.theme != before.theme {
+            theme::apply(ctx, after.theme);
         }
         if after.notifications != before.notifications {
             self.set_notifications(after.notifications);
@@ -207,6 +214,54 @@ impl App {
             }
             Some(ConnState::LoggedOut) | None => (p.text_weak, "Logged out".into()),
             Some(ConnState::Failed(reason)) => (p.error, reason.clone()),
+        }
+    }
+
+    fn appearance_section(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
+        use crate::desktop::prefs::ThemeChoice;
+        section(ui, "Appearance", p.text);
+        let choice = &mut self.desktop.prefs.theme;
+        ui.horizontal(|ui| {
+            ui.selectable_value(choice, ThemeChoice::System, "Follow system");
+            ui.selectable_value(choice, ThemeChoice::Light, "Light");
+            ui.selectable_value(choice, ThemeChoice::Dark, "Dark");
+        });
+    }
+
+    fn spelling_section(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
+        let prefs = &mut self.desktop.prefs;
+        section(ui, "Spelling", p.text);
+        ui.checkbox(
+            &mut prefs.spell_check,
+            "Underline misspelled words in the message box",
+        );
+        ui.add_enabled_ui(prefs.spell_check, |ui| {
+            ui.horizontal(|ui| {
+                ui.add_space(22.0);
+                ui.checkbox(&mut prefs.spell_english, "English");
+                ui.checkbox(&mut prefs.spell_vietnamese, "Vietnamese");
+            });
+        });
+        let words = prefs.dictionary.len();
+        hint(
+            ui,
+            "Right-click an underlined word for suggestions.",
+            p.text_weak,
+        );
+        if words > 0 {
+            ui.horizontal(|ui| {
+                hint(
+                    ui,
+                    &format!(
+                        "{words} word{} in your dictionary.",
+                        if words == 1 { "" } else { "s" }
+                    ),
+                    p.text_weak,
+                );
+                if ui.small_button("Clear").clicked() {
+                    prefs.dictionary.clear();
+                }
+            });
         }
     }
 

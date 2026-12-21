@@ -695,7 +695,7 @@ async fn send_media(
 pub(super) enum Action {
     /// A message to show; `is_group` is used if its chat must be created.
     Show {
-        message: ChatMessage,
+        message: Box<ChatMessage>,
         is_group: bool,
     },
     React {
@@ -776,6 +776,7 @@ pub(super) fn message_action(origin: Origin, incoming: Incoming) -> Option<Actio
         }),
         ..Default::default()
     };
+    let mentioned = incoming.mentioned;
     match incoming.content? {
         Content::Text(text) => message.text = text,
         Content::Media {
@@ -793,14 +794,18 @@ pub(super) fn message_action(origin: Origin, incoming: Incoming) -> Option<Actio
                 &transport,
             ));
         }
-        Content::Link { text, url, title } => {
+        Content::Link {
+            text,
+            url,
+            title,
+            description,
+        } => {
             message.text = if text.is_empty() { url.clone() } else { text };
             let title = if title.is_empty() { url.clone() } else { title };
-            message.attachments.push(AttachmentSummary::new(
-                AttachmentKind::Link,
-                title,
-                Some(url),
-            ));
+            message.attachments.push(AttachmentSummary {
+                description,
+                ..AttachmentSummary::new(AttachmentKind::Link, title, Some(url))
+            });
         }
         Content::Location {
             name,
@@ -849,7 +854,15 @@ pub(super) fn message_action(origin: Origin, incoming: Incoming) -> Option<Actio
             message.text = format!("This message ({what}) can't be shown in this app yet.");
         }
     }
-    Some(Action::Show { message, is_group })
+    if !mentioned.is_empty() {
+        let (text, mentions) = crate::mentions::from_encrypted(&message.text, &mentioned);
+        message.text = text;
+        message.mentions = mentions;
+    }
+    Some(Action::Show {
+        message: Box::new(message),
+        is_group,
+    })
 }
 
 // ---- The backend side ----
@@ -937,7 +950,7 @@ impl Backend {
     fn on_encrypted_event(&mut self, ev: Event) {
         match ev {
             Event::Message { info, message } => {
-                if let Some(action) = action_of(&info, message, self.mapper.me()) {
+                if let Some(action) = action_of(&info, *message, self.mapper.me()) {
                     self.apply_action(action);
                 }
             }
@@ -964,7 +977,7 @@ impl Backend {
                     ..Default::default()
                 };
                 self.apply_action(Action::Show {
-                    message,
+                    message: Box::new(message),
                     is_group: info.is_group,
                 });
             }
@@ -989,6 +1002,27 @@ impl Backend {
                     self.emit(ev);
                 }
             }
+            Event::ChatState(state) => {
+                let user: i64 = state.sender.user.parse().unwrap_or(0);
+                let Some(thread) = thread_of(&state.chat) else {
+                    return;
+                };
+                // Our own other devices typing are not shown.
+                if user == 0 || user == self.mapper.me() {
+                    return;
+                }
+                let name = self
+                    .mapper
+                    .contact_name(user)
+                    .unwrap_or_default()
+                    .to_string();
+                self.emit(UiEvent::Typing {
+                    thread,
+                    user_id: user,
+                    name,
+                    typing: state.composing,
+                });
+            }
             // Handled by the task.
             Event::Connected | Event::Disconnected(_) | Event::StoreChanged => {}
         }
@@ -1006,7 +1040,7 @@ impl Backend {
                 {
                     *r = quoted;
                 }
-                let events = self.mapper.put_encrypted(message, is_group);
+                let events = self.mapper.put_encrypted(*message, is_group);
                 self.emit_all(events);
                 self.keep(thread);
                 self.ask_unknown_people();
@@ -1147,6 +1181,20 @@ impl Backend {
     }
 
     /// An encrypted chat was opened: tell the others what we read.
+    /// Tell an encrypted chat we are typing, or stopped (mautrix-meta
+    /// `HandleMatrixTyping`: a chat state to the chat's JID).
+    pub(super) fn send_encrypted_typing(&mut self, thread: ThreadKey, typing: bool) {
+        let Some(client) = self.e2ee_client() else {
+            return;
+        };
+        let chat = chat_jid(thread, self.is_group(thread));
+        tokio::spawn(async move {
+            if let Err(e) = client.send_chat_state(&chat, typing).await {
+                tracing::debug!(thread, error = %e, "typing indicator not sent");
+            }
+        });
+    }
+
     pub(super) fn open_encrypted(&mut self, thread: ThreadKey) {
         let unread = self.mapper.unread_from_others(thread);
         // Shown read even with no receipt to send (a chat marked unread here).
@@ -1191,6 +1239,7 @@ impl Backend {
         otid: String,
         text: String,
         reply_to: Option<String>,
+        mentions: Vec<crate::model::Mention>,
     ) {
         let Some(client) = self.e2ee_client() else {
             let result = Err("Encrypted chats are not connected.".to_string());
@@ -1203,10 +1252,12 @@ impl Backend {
         let chat = chat_jid(thread, self.is_group(thread));
         let reply = reply_to.and_then(|id| self.mapper.message(thread, &id).map(target_of));
         let tx = self.internal_tx.clone();
+        let (text, mentioned) = crate::mentions::to_encrypted(&text, &mentions);
         tokio::spawn(async move {
             let draft = Draft::Text {
                 text: &text,
                 reply_to: reply.as_ref(),
+                mentioned: &mentioned,
             };
             let result = client.send(&chat, &draft).await.map_err(|e| {
                 tracing::warn!(thread, error = %e, "sending an encrypted message failed");
@@ -1298,7 +1349,10 @@ impl Backend {
                 result: Ok(sent.id),
             });
             let is_group = self.is_group(thread);
-            self.apply_action(Action::Show { message, is_group });
+            self.apply_action(Action::Show {
+                message: Box::new(message),
+                is_group,
+            });
         } else {
             self.emit(UiEvent::SendResult {
                 thread,
@@ -1565,6 +1619,7 @@ mod tests {
             text: "see https://example.org".into(),
             url: "https://example.org".into(),
             title: String::new(),
+            description: "An example".into(),
         });
         let Some(Action::Show { message, .. }) =
             action_of(&info("200@msgr", "200@msgr", false), link, ME)
@@ -1575,6 +1630,7 @@ mod tests {
             message.attachments[0].url.as_deref(),
             Some("https://example.org")
         );
+        assert_eq!(message.attachments[0].description, "An example");
 
         let place = incoming(Content::Location {
             name: String::new(),

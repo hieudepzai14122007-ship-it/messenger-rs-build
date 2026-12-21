@@ -58,7 +58,14 @@ struct ThreadInput<'a> {
     read_watermark_ms: i64,
     picture: &'a str,
     mute_expire_time_ms: i64,
+    /// Messenger's folder: "inbox", "pending" (a message request), "spam", ...
+    folder: &'a str,
 }
+
+/// Messenger's folder of message requests (mautrix-meta `folderPending`).
+const FOLDER_PENDING: &str = "pending";
+/// Its folder of spam (`folderSpam`): such chats are not shown.
+const FOLDER_SPAM: &str = "spam";
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct ThreadRow {
@@ -77,6 +84,7 @@ struct ThreadRow {
 
 impl ThreadRow {
     fn refresh_unread(&mut self) {
+        self.summary.read_watermark_ms = self.read_watermark_ms;
         self.summary.unread =
             self.marked_unread || self.summary.last_activity_ms > self.read_watermark_ms;
     }
@@ -107,6 +115,10 @@ struct MessageRow<'a> {
     reply_snippet: &'a str,
     reply_to_user_id: i64,
     reply_attachment_type: i64,
+    mention_ids: &'a str,
+    mention_offsets: &'a str,
+    mention_lengths: &'a str,
+    mention_types: &'a str,
 }
 
 macro_rules! message_row_from {
@@ -126,6 +138,10 @@ macro_rules! message_row_from {
                 reply_snippet: &m.reply_snippet,
                 reply_to_user_id: m.reply_to_user_id,
                 reply_attachment_type: i64::from(m.reply_attachment_type),
+                mention_ids: &m.mention_ids,
+                mention_offsets: &m.mention_offsets,
+                mention_lengths: &m.mention_lengths,
+                mention_types: &m.mention_types,
             }
         }
     };
@@ -183,7 +199,7 @@ const CACHED_CHATS_WITH_MESSAGES: usize = 60;
 /// Newest messages kept per chat in the cache.
 const CACHED_MESSAGES: usize = 40;
 /// Bumped when the cache's layout changes: an older cache is ignored.
-const CACHE_VERSION: u32 = 3;
+const CACHE_VERSION: u32 = 5;
 
 /// What the app keeps between runs so it opens with the chat list (names,
 /// pictures, previews) and the newest messages of recent chats, before
@@ -719,6 +735,8 @@ impl Mapper {
             encrypted: is_encrypted_type(t.thread_type),
             picture_url: picture,
             muted_until_ms: t.mute_expire_time_ms,
+            request: t.folder == FOLDER_PENDING,
+            read_watermark_ms: t.read_watermark_ms,
         };
         self.threads.insert(
             key,
@@ -848,6 +866,13 @@ impl Mapper {
 
         // 2. Threads.
         for th in &t.ls_delete_then_insert_thread {
+            // Spam is not shown (as mautrix-meta does not bridge it).
+            if th.folder_name == FOLDER_SPAM {
+                if self.threads.remove(&th.thread_key).is_some() {
+                    events.push(UiEvent::ThreadRemoved(th.thread_key));
+                }
+                continue;
+            }
             self.upsert_thread(ThreadInput {
                 key: th.thread_key,
                 thread_type: i64::from(th.thread_type),
@@ -857,10 +882,18 @@ impl Mapper {
                 read_watermark_ms: th.last_read_watermark_timestamp_ms,
                 picture: &th.thread_picture_url,
                 mute_expire_time_ms: th.mute_expire_time_ms,
+                folder: &th.folder_name,
             });
             changed_threads.insert(th.thread_key);
         }
         for th in &t.ls_update_or_insert_thread {
+            // Spam is not shown (as mautrix-meta does not bridge it).
+            if th.folder_name == FOLDER_SPAM {
+                if self.threads.remove(&th.thread_key).is_some() {
+                    events.push(UiEvent::ThreadRemoved(th.thread_key));
+                }
+                continue;
+            }
             self.upsert_thread(ThreadInput {
                 key: th.thread_key,
                 thread_type: i64::from(th.thread_type),
@@ -870,6 +903,7 @@ impl Mapper {
                 read_watermark_ms: th.last_read_watermark_timestamp_ms,
                 picture: &th.thread_picture_url,
                 mute_expire_time_ms: th.mute_expire_time_ms,
+                folder: &th.folder_name,
             });
             changed_threads.insert(th.thread_key);
         }
@@ -991,6 +1025,18 @@ impl Mapper {
                 reply_to: reply_to.filter(|_| !m.is_unsent),
                 edited: m.edit_count > 0 && !m.is_unsent,
                 unsent: m.is_unsent,
+                mentions: if m.is_unsent {
+                    Vec::new()
+                } else {
+                    crate::mentions::parse(
+                        m.text,
+                        m.mention_ids,
+                        m.mention_offsets,
+                        m.mention_lengths,
+                        m.mention_types,
+                        m.thread_key,
+                    )
+                },
                 ..Default::default()
             };
             let thread_msgs = self.messages.entry(m.thread_key).or_default();
@@ -1093,10 +1139,26 @@ impl Mapper {
             let url = non_empty(&a.action_url)
                 .or_else(|| non_empty(&a.playable_url))
                 .or_else(|| non_empty(&a.preview_url));
+            // The card under the message: what Messenger says about the link, and
+            // the picture it made for it (on Meta's servers: no website is asked).
+            let description = [&a.description_text, &a.subtitle_text]
+                .into_iter()
+                .find(|s| !s.is_empty() && **s != title)
+                .cloned()
+                .unwrap_or_default();
+            let preview = non_empty(&a.preview_url)
+                .filter(|_| !a.preview_url_mime_type.starts_with("video/"));
             attach(
                 a.thread_key,
                 &a.message_id,
-                AttachmentSummary::new(AttachmentKind::Link, title, url),
+                AttachmentSummary {
+                    preview_url: preview,
+                    width: dimension(a.preview_width),
+                    height: dimension(a.preview_height),
+                    description,
+                    source: a.source_text.clone(),
+                    ..AttachmentSummary::new(AttachmentKind::Link, title, url)
+                },
             );
         }
         for a in &t.ls_insert_sticker_attachment {
@@ -1271,18 +1333,20 @@ impl Mapper {
         events
     }
 
-    /// The other people's read positions in a chat, with their names.
+    /// The other people of a chat, with their names and read positions (0 for
+    /// those who have read nothing yet: the chat details list every member).
     pub fn receipts_of(&self, thread: ThreadKey) -> Vec<ReadReceipt> {
         let mut out: Vec<ReadReceipt> = self
             .receipts
             .get(&thread)
             .into_iter()
             .flatten()
-            .filter(|&(&id, &w)| id != self.me && w > 0)
+            .filter(|&(&id, _)| id != self.me)
             .map(|(&id, &w)| ReadReceipt {
                 user_id: id,
                 name: self.person_name(id),
                 watermark_ms: w,
+                picture_url: self.contacts.get(&id).and_then(|c| c.picture.clone()),
             })
             .collect();
         out.sort_by_key(|r| (std::cmp::Reverse(r.watermark_ms), r.user_id));
@@ -1315,6 +1379,45 @@ impl Mapper {
             .or_default()
             .insert(msg.id.clone(), msg.clone());
         msg
+    }
+
+    /// A sticker being sent, shown at once: Like as a big 👍, another sticker
+    /// as its picture.
+    pub fn pending_sticker(
+        &mut self,
+        thread: ThreadKey,
+        otid: &str,
+        sticker: &crate::model::Sticker,
+        reply_to: Option<&str>,
+    ) -> ChatMessage {
+        let like = sticker.id == crate::model::LIKE_STICKER_ID.to_string();
+        let mut msg = self.pending_message(thread, otid, if like { "👍" } else { "" }, reply_to);
+        if !like {
+            let url = Some(sticker.url.clone()).filter(|u| !u.is_empty());
+            msg.attachments = vec![AttachmentSummary {
+                preview_url: url.clone(),
+                width: dimension(sticker.width),
+                height: dimension(sticker.height),
+                ..AttachmentSummary::new(AttachmentKind::Sticker, sticker.label.clone(), url)
+            }];
+            self.messages
+                .entry(thread)
+                .or_default()
+                .insert(msg.id.clone(), msg.clone());
+        }
+        msg
+    }
+
+    /// Give the pending message `otid` its @mentions; returns the updated copy.
+    pub fn mention_in_pending(
+        &mut self,
+        thread: ThreadKey,
+        otid: &str,
+        mentions: Vec<crate::model::Mention>,
+    ) -> Option<ChatMessage> {
+        let m = self.messages.get_mut(&thread)?.get_mut(otid)?;
+        m.mentions = mentions;
+        Some(m.clone())
     }
 
     /// A file we are sending, shown before the server confirms it.
@@ -1395,6 +1498,10 @@ impl Mapper {
     pub fn put_encrypted(&mut self, mut msg: ChatMessage, is_group: bool) -> Vec<UiEvent> {
         let thread = msg.thread;
         msg.sender_name = self.person_name(msg.sender_id);
+        // People @mentioned arrive as "@<id>": write their names.
+        crate::mentions::name(&mut msg.text, &mut msg.mentions, |id| {
+            self.contact_name(id).map(str::to_string)
+        });
         if let Some(r) = &mut msg.reply_to
             && r.sender_id != 0
         {
@@ -1426,6 +1533,8 @@ impl Mapper {
                 encrypted: true,
                 picture_url: contact.picture,
                 muted_until_ms: 0,
+                request: false,
+                read_watermark_ms: 0,
             },
             own_name: String::new(),
             read_watermark_ms: 0,
@@ -1551,6 +1660,17 @@ impl Mapper {
         Some(UiEvent::ThreadsUpserted(vec![row.summary.clone()]))
     }
 
+    /// The chat is a message request, or no longer one (accepted here; the
+    /// sync's thread row says so too).
+    pub fn set_request(&mut self, thread: ThreadKey, request: bool) -> Option<UiEvent> {
+        let row = self.threads.get_mut(&thread)?;
+        if row.summary.request == request {
+            return None;
+        }
+        row.summary.request = request;
+        Some(UiEvent::ThreadsUpserted(vec![row.summary.clone()]))
+    }
+
     /// The Facebook key that names this chat in Messenger's requests, and the
     /// sync group of those requests: an encrypted chat goes by the Facebook key
     /// of its hybrid row in group 95 (MX `HandleMute`), when one is known.
@@ -1591,6 +1711,8 @@ impl Mapper {
                 encrypted,
                 picture_url: person.picture_url.clone(),
                 muted_until_ms: 0,
+                request: false,
+                read_watermark_ms: 0,
             },
             own_name: String::new(),
             read_watermark_ms: now_ms,
@@ -2313,12 +2435,13 @@ mod tests {
                 _ => None,
             })
             .expect("receipts");
-        // Not us, and not people who have read nothing.
-        assert_eq!(receipts.len(), 1);
+        // Not us; people who have read nothing come last, with no read position.
+        assert_eq!(receipts.len(), 2);
         assert_eq!(
             (receipts[0].name.as_str(), receipts[0].watermark_ms),
             ("Bob", 30)
         );
+        assert_eq!((receipts[1].user_id, receipts[1].watermark_ms), (300, 0));
 
         let mut t = LsTable::default();
         t.ls_update_read_receipt.push(LsUpdateReadReceipt {
@@ -2739,6 +2862,12 @@ mod tests {
         assert!(m.set_muted(GROUP, -1).is_some());
         assert!(m.thread(GROUP).unwrap().is_muted(0));
         assert!(m.set_muted(GROUP, -1).is_none(), "no change");
+
+        // Accepting a message request shows at once.
+        assert!(m.set_request(GROUP, true).is_some());
+        assert!(m.thread(GROUP).unwrap().request);
+        assert!(m.set_request(GROUP, false).is_some());
+        assert!(m.set_request(GROUP, false).is_none(), "no change");
 
         m.set_draft(BOB, "half a thought".into());
         assert!(matches!(

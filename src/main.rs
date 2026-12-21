@@ -12,8 +12,10 @@ mod backend;
 mod desktop;
 mod e2ee;
 mod login_window;
+mod mentions;
 mod model;
 mod proto;
+mod spell;
 mod ui;
 mod update;
 

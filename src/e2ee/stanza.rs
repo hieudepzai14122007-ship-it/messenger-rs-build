@@ -117,6 +117,52 @@ pub fn read_receipt(chat: &Jid, sender: Option<&Jid>, ids: &[String], unix: i64)
     Some(node)
 }
 
+/// whatsmeow `SendChatPresence` with text media: `<chatstate to=chat>` holding
+/// `<composing/>` or `<paused/>`.
+pub fn chat_state(chat: &Jid, composing: bool) -> Node {
+    let state = if composing { "composing" } else { "paused" };
+    Node::new("chatstate")
+        .attr("to", chat)
+        .children(vec![Node::new(state)])
+}
+
+/// Someone typing, or no longer, from a `<chatstate>` (whatsmeow
+/// `handleChatState`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatState {
+    pub chat: Jid,
+    pub sender: Jid,
+    pub composing: bool,
+    /// Recording a voice message rather than typing.
+    pub audio: bool,
+}
+
+/// whatsmeow `handleChatState` and `parseMessageSource`: in a group the chat is
+/// `from` and the sender its `participant`; otherwise `from` is both. `None`
+/// for anything else (more than one child, an unknown state).
+pub fn parse_chat_state(node: &Node) -> Option<ChatState> {
+    let from = node.attr_jid("from")?;
+    let (chat, sender) = if from.server == GROUP_SERVER {
+        (from.clone(), node.attr_jid("participant")?)
+    } else {
+        (from.to_non_ad(), from)
+    };
+    let [child] = node.get_children() else {
+        return None;
+    };
+    let composing = match child.tag.as_str() {
+        "composing" => true,
+        "paused" => false,
+        _ => return None,
+    };
+    Some(ChatState {
+        chat,
+        sender,
+        composing,
+        audio: child.attr_str("media") == Some("audio"),
+    })
+}
+
 /// `<iq xmlns="w:p" type="get">`: the keepalive ping.
 pub fn ping(id: &str) -> Node {
     iq(id, "w:p", "get", vec![])
@@ -965,5 +1011,45 @@ mod tests {
         assert_ne!(new_message_id(), new_message_id());
         // The shape of an id the phone app sent in the log.
         assert_eq!(id.len(), "7539595842987876289".len());
+    }
+
+    #[test]
+    fn chat_states_go_out_and_come_back() {
+        let chat = Jid::new("123", MESSENGER_SERVER);
+        let out = chat_state(&chat, true);
+        assert_eq!(out.tag, "chatstate");
+        assert_eq!(out.attr_jid("to"), Some(chat.clone()));
+        assert_eq!(out.get_children()[0].tag, "composing");
+        assert_eq!(chat_state(&chat, false).get_children()[0].tag, "paused");
+
+        // One-to-one: `from` is the sender's device; the chat has no device.
+        let device = Jid::new_ad("123", 0, 7);
+        let incoming = Node::new("chatstate")
+            .attr("from", &device)
+            .children(vec![Node::new("composing").attr("media", "audio")]);
+        let s = parse_chat_state(&incoming).unwrap();
+        assert_eq!(s.chat, device.to_non_ad());
+        assert_eq!(s.sender, device);
+        assert!(s.composing && s.audio);
+
+        // A group names who types.
+        let group = Jid::new("987", GROUP_SERVER);
+        let who = Jid::new("55", MESSENGER_SERVER);
+        let incoming = Node::new("chatstate")
+            .attr("from", &group)
+            .attr("participant", &who)
+            .children(vec![Node::new("paused")]);
+        let s = parse_chat_state(&incoming).unwrap();
+        assert_eq!((s.chat, s.sender, s.composing), (group.clone(), who, false));
+
+        // No participant in a group, or an unknown state: nothing.
+        let bad = Node::new("chatstate")
+            .attr("from", &group)
+            .children(vec![Node::new("paused")]);
+        assert_eq!(parse_chat_state(&bad), None);
+        let odd = Node::new("chatstate")
+            .attr("from", &device)
+            .children(vec![Node::new("dancing")]);
+        assert_eq!(parse_chat_state(&odd), None);
     }
 }

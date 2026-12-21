@@ -136,6 +136,16 @@ pub fn install(ctx: &egui::Context) {
     }
 }
 
+/// Use the colours chosen in Settings.
+pub fn apply(ctx: &egui::Context, choice: crate::desktop::prefs::ThemeChoice) {
+    use crate::desktop::prefs::ThemeChoice;
+    ctx.set_theme(match choice {
+        ThemeChoice::System => egui::ThemePreference::System,
+        ThemeChoice::Light => egui::ThemePreference::Light,
+        ThemeChoice::Dark => egui::ThemePreference::Dark,
+    });
+}
+
 fn visuals(theme: Theme, p: &Palette) -> Visuals {
     let mut v = match theme {
         Theme::Light => Visuals::light(),

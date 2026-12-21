@@ -9,6 +9,7 @@ pub(crate) use encrypted::UNDECRYPTABLE_TEXT;
 mod history;
 mod mapper;
 mod media;
+mod stickers;
 pub(crate) mod store;
 
 use std::sync::Arc;
@@ -31,6 +32,7 @@ use crate::proto::http::{Cookies, HttpClient, load_messages_page};
 use crate::proto::sync::{CHANNEL_CONTACT, CHANNEL_MAILBOX, SyncParams, SyncState};
 use crate::proto::table::LsTable;
 use crate::update;
+use chats::GroupChange;
 use mapper::Mapper;
 
 /// Contact rows asked for in one request.
@@ -109,6 +111,57 @@ pub fn spawn(
 /// Results of background work, fed back into the main loop.
 /// A voice message to send: its length and loudness every 100 ms (worked out from
 /// the file when empty).
+/// What forwarding a message sends.
+#[derive(Debug, Default, PartialEq)]
+struct ForwardPlan {
+    /// The text, with the links of link attachments it does not already contain.
+    text: String,
+    /// Photos, videos, audio and files, sent again one by one.
+    files: Vec<AttachmentSummary>,
+    /// Attachments that cannot be sent again (stickers, unknown kinds).
+    skipped: usize,
+}
+
+impl ForwardPlan {
+    fn of(m: &ChatMessage) -> Self {
+        let mut plan = Self {
+            text: m.text.trim().to_string(),
+            ..Self::default()
+        };
+        if m.unsent {
+            return Self::default();
+        }
+        for a in &m.attachments {
+            match a.kind {
+                AttachmentKind::Link => match a.url.as_deref().map(str::trim) {
+                    Some(url) if !url.is_empty() && !plan.text.contains(url) => {
+                        if !plan.text.is_empty() {
+                            plan.text.push('\n');
+                        }
+                        plan.text.push_str(url);
+                    }
+                    Some(url) if !url.is_empty() => {}
+                    _ => plan.skipped += 1,
+                },
+                AttachmentKind::Image
+                | AttachmentKind::Video
+                | AttachmentKind::Audio
+                | AttachmentKind::File
+                    if a.url.is_some() || a.preview_url.is_some() || a.local_path.is_some() =>
+                {
+                    plan.files.push(a.clone());
+                }
+                _ => plan.skipped += 1,
+            }
+        }
+        plan
+    }
+
+    fn is_empty(&self) -> bool {
+        self.text.is_empty() && self.files.is_empty()
+    }
+}
+
 struct Voice {
     duration_ms: i64,
     levels: Vec<f32>,
@@ -169,6 +222,14 @@ enum Internal {
         path: std::path::PathBuf,
         otid: String,
         reply_to: Option<String>,
+    },
+    /// A forwarded attachment is on disk: send it.
+    ForwardFile {
+        thread: ThreadKey,
+        path: std::path::PathBuf,
+        otid: String,
+        /// A voice message's length (Ogg Opus files only), to send it as one.
+        voice_ms: Option<i64>,
     },
     /// An unsend or edit failed: put the message back as it was.
     Undo {
@@ -527,7 +588,20 @@ impl Backend {
     /// The user read a chat: show it as read here at once, and tell Messenger.
     /// Messenger does not always echo our own read back, so waiting for it
     /// left the chat unread in the list after switching to another one.
+    /// The chat is a message request: no read receipts go out until it is
+    /// accepted, and what is sent from it accepts it.
+    fn is_request(&self, thread: ThreadKey) -> bool {
+        self.mapper.thread(thread).is_some_and(|t| t.request)
+    }
+
     fn mark_read(&mut self, thread: ThreadKey) {
+        if self.is_request(thread) {
+            // Shown read here; the sender is not told until it is accepted.
+            if let Some(ev) = self.mapper.mark_read(thread, 0) {
+                self.emit(ev);
+            }
+            return;
+        }
         if self.is_encrypted(thread) {
             return self.open_encrypted(thread);
         }
@@ -708,6 +782,11 @@ impl Backend {
                 filename,
                 save,
             } => self.media.open(url, filename, save),
+            UiCommand::Forward {
+                from,
+                message_id,
+                to,
+            } => self.forward(from, &message_id, to),
             UiCommand::Retry => {
                 if let Some(s) = &self.session {
                     s.retry.notify_one();
@@ -741,6 +820,25 @@ impl Backend {
             UiCommand::MarkUnread { thread } => self.mark_unread(thread),
             UiCommand::Mute { thread, until_ms } => self.mute(thread, until_ms),
             UiCommand::DeleteThread { thread } => self.delete_thread(thread),
+            UiCommand::AcceptRequest { thread } => self.accept_request(thread),
+            UiCommand::RenameGroup { thread, name } => {
+                self.change_group(thread, GroupChange::Rename(name));
+            }
+            UiCommand::AddMembers { thread, people } => {
+                self.change_group(thread, GroupChange::Add(people));
+            }
+            UiCommand::RemoveMember { thread, user_id } => {
+                self.change_group(thread, GroupChange::Remove(user_id));
+            }
+            UiCommand::LeaveGroup { thread } => self.change_group(thread, GroupChange::Leave),
+            UiCommand::SendSticker {
+                thread,
+                otid,
+                sticker,
+                reply_to,
+            } => self.send_sticker(thread, otid, sticker, reply_to),
+            UiCommand::LoadStickerPacks => self.load_sticker_packs(),
+            UiCommand::LoadStickerPack { id } => self.load_sticker_pack(id),
             UiCommand::SearchPeople { query } => self.search_people(query),
             UiCommand::StartChat { person } => self.start_chat(person),
             UiCommand::SetDraft { thread, text } => self.set_draft(thread, text),
@@ -868,14 +966,14 @@ impl Backend {
                 });
             }
             UiCommand::Typing { thread, typing } => {
+                if self.is_encrypted(thread) {
+                    return self.send_encrypted_typing(thread, typing);
+                }
                 let (Some(client), Some((thread_type, is_group))) =
                     (self.client().cloned(), self.mapper.thread_kind(thread))
                 else {
                     return;
                 };
-                if self.mapper.thread(thread).is_some_and(|t| t.encrypted) {
-                    return;
-                }
                 tokio::spawn(async move {
                     if let Err(e) = client
                         .set_typing(thread, thread_type, is_group, typing)
@@ -893,17 +991,27 @@ impl Backend {
                 text,
                 otid,
                 reply_to,
+                mentions,
             } => {
-                let pending =
+                let mut pending =
                     self.mapper
                         .pending_message(thread, &otid, &text, reply_to.as_deref());
+                if !mentions.is_empty()
+                    && let Some(m) = self
+                        .mapper
+                        .mention_in_pending(thread, &otid, mentions.clone())
+                {
+                    pending = m;
+                }
                 self.emit(UiEvent::MessagesUpserted {
                     thread,
                     messages: vec![pending],
                 });
                 if self.is_encrypted(thread) {
-                    return self.send_encrypted_text(thread, otid, text, reply_to);
+                    return self.send_encrypted_text(thread, otid, text, reply_to, mentions);
                 }
+                let mention_data = crate::mentions::to_data(&text, &mentions);
+                let from_requests = self.is_request(thread);
                 let Some(client) = self.client().cloned() else {
                     let result = Err("Not connected.".to_string());
                     self.on_internal(Internal::SendDone {
@@ -916,7 +1024,14 @@ impl Backend {
                 let tx = self.internal_tx.clone();
                 tokio::spawn(async move {
                     let result = client
-                        .send_text(thread, &otid, &text, reply_to.as_deref())
+                        .send_text(
+                            thread,
+                            &otid,
+                            &text,
+                            reply_to.as_deref(),
+                            mention_data,
+                            from_requests,
+                        )
                         .await
                         .map_err(|e| format!("{e:#}"));
                     if let Err(e) = &result {
@@ -929,6 +1044,68 @@ impl Backend {
                     });
                 });
             }
+        }
+    }
+
+    /// Send a message again in another chat: its text (with the links it carried),
+    /// then each photo, video and file, downloaded and uploaded again. This works
+    /// between any two chats, encrypted or not.
+    fn forward(&mut self, from: ThreadKey, message_id: &str, to: ThreadKey) {
+        let Some(message) = self.mapper.message(from, message_id) else {
+            self.emit(UiEvent::Notice("That message is no longer here.".into()));
+            return;
+        };
+        let plan = ForwardPlan::of(message);
+        if plan.is_empty() {
+            self.emit(UiEvent::Notice("This message cannot be forwarded.".into()));
+            return;
+        }
+        if plan.skipped > 0 {
+            self.emit(UiEvent::Notice(
+                "Stickers and some attachments cannot be forwarded: the rest was sent.".into(),
+            ));
+        }
+        tracing::info!(from, to, files = plan.files.len(), "forwarding a message");
+        if !plan.text.is_empty() {
+            self.on_command(UiCommand::SendText {
+                thread: to,
+                text: plan.text,
+                otid: crate::model::new_otid(),
+                reply_to: None,
+                mentions: Vec::new(),
+            });
+        }
+        for a in plan.files {
+            let media = self.media.clone();
+            let tx = self.internal_tx.clone();
+            let ui = self.ui.clone();
+            let ctx = self.ctx.clone();
+            let otid = crate::model::new_otid();
+            tokio::spawn(async move {
+                match media.fetch_for_forward(&a, &otid).await {
+                    Ok(path) => {
+                        // Sent as a voice message only when it is one we can send as
+                        // such (Ogg Opus); other audio goes as a file.
+                        let voice_ms = (a.kind == AttachmentKind::Audio
+                            && read_head(&path).starts_with(b"OggS"))
+                        .then_some(a.duration_ms);
+                        let _ = tx.send(Internal::ForwardFile {
+                            thread: to,
+                            path,
+                            otid,
+                            voice_ms,
+                        });
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = format!("{e:#}"), "could not forward a file");
+                        let _ = ui.send(UiEvent::Notice(format!(
+                            "Could not forward “{}”: {e:#}",
+                            a.title
+                        )));
+                        ctx.request_repaint();
+                    }
+                }
+            });
         }
     }
 
@@ -1064,6 +1241,7 @@ impl Backend {
         };
 
         let tx = self.internal_tx.clone();
+        let from_requests = self.is_request(thread);
         let progress = upload_progress(self.ui.clone(), self.ctx.clone(), thread, otid.clone());
         tokio::spawn(async move {
             let result: Result<String> = async {
@@ -1084,7 +1262,13 @@ impl Backend {
                     .await?;
                 tracing::info!(thread, kind = ?ftype.kind, size = data.len(), "file uploaded");
                 client
-                    .send_media(thread, &otid, vec![uploaded.fbid()], reply_to.as_deref())
+                    .send_media(
+                        thread,
+                        &otid,
+                        vec![uploaded.fbid()],
+                        reply_to.as_deref(),
+                        from_requests,
+                    )
                     .await
             }
             .await;
@@ -1242,6 +1426,18 @@ impl Backend {
                 otid,
                 reply_to,
             } => self.send_file(thread, path, otid, None, reply_to),
+            Internal::ForwardFile {
+                thread,
+                path,
+                otid,
+                voice_ms,
+            } => {
+                let voice = voice_ms.map(|duration_ms| Voice {
+                    duration_ms,
+                    levels: Vec::new(),
+                });
+                self.send_file(thread, path, otid, voice, None);
+            }
             Internal::Undo { message, error } => {
                 let restored = self.mapper.restore(*message);
                 let thread = restored.thread;
@@ -1532,4 +1728,68 @@ async fn prepare(
         encrypted: Box::new(encrypted::Seed::from_page(&page, &http)),
     });
     Ok((client, http))
+}
+
+#[cfg(test)]
+mod forward_tests {
+    use super::*;
+
+    fn attachment(kind: AttachmentKind, url: Option<&str>) -> AttachmentSummary {
+        AttachmentSummary::new(kind, "x", url.map(str::to_string))
+    }
+
+    #[test]
+    fn text_and_files_are_sent_again_links_go_in_the_text() {
+        let m = ChatMessage {
+            text: "  look  ".into(),
+            attachments: vec![
+                attachment(AttachmentKind::Image, Some("https://cdn/p.jpg")),
+                attachment(AttachmentKind::Link, Some("https://example.com/a")),
+                attachment(AttachmentKind::Sticker, Some("https://cdn/s.png")),
+                attachment(AttachmentKind::File, None),
+            ],
+            ..Default::default()
+        };
+        let plan = ForwardPlan::of(&m);
+        assert_eq!(plan.text, "look\nhttps://example.com/a");
+        assert_eq!(plan.files.len(), 1);
+        assert_eq!(plan.files[0].kind, AttachmentKind::Image);
+        // The sticker, and the file with nothing to download.
+        assert_eq!(plan.skipped, 2);
+    }
+
+    #[test]
+    fn a_link_already_in_the_text_is_not_repeated() {
+        let m = ChatMessage {
+            text: "see https://example.com/a".into(),
+            attachments: vec![attachment(
+                AttachmentKind::Link,
+                Some("https://example.com/a"),
+            )],
+            ..Default::default()
+        };
+        let plan = ForwardPlan::of(&m);
+        assert_eq!(plan.text, "see https://example.com/a");
+        assert_eq!(plan.skipped, 0);
+    }
+
+    #[test]
+    fn unsent_and_sticker_only_messages_send_nothing() {
+        let unsent = ChatMessage {
+            text: "gone".into(),
+            unsent: true,
+            ..Default::default()
+        };
+        assert!(ForwardPlan::of(&unsent).is_empty());
+        let sticker = ChatMessage {
+            attachments: vec![attachment(
+                AttachmentKind::Sticker,
+                Some("https://cdn/s.png"),
+            )],
+            ..Default::default()
+        };
+        let plan = ForwardPlan::of(&sticker);
+        assert!(plan.is_empty());
+        assert_eq!(plan.skipped, 1);
+    }
 }

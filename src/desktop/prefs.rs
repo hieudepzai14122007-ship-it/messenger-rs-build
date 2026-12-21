@@ -19,6 +19,45 @@ pub struct Prefs {
     pub start_on_login: bool,
     /// The "still running in the background" notice was shown once already.
     pub told_about_tray: bool,
+    /// Light or dark colours, or whichever the system uses.
+    pub theme: ThemeChoice,
+    /// The chat list's filter tab.
+    pub chat_filter: ChatFilter,
+    /// Chats pinned to the top of the list, top first (kept on this computer).
+    pub pinned: Vec<i64>,
+    /// Stickers sent lately, newest first, for the picker's Recent row.
+    pub recent_stickers: Vec<crate::model::Sticker>,
+    /// Underline misspelled words in the message box.
+    pub spell_check: bool,
+    /// Check against the English dictionary.
+    pub spell_english: bool,
+    /// Check against the Vietnamese dictionary.
+    pub spell_vietnamese: bool,
+    /// Words added with "Add to dictionary".
+    pub dictionary: Vec<String>,
+}
+
+/// Which chats the list shows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChatFilter {
+    #[default]
+    All,
+    Unread,
+    Groups,
+    /// Message requests (only shown here).
+    Requests,
+}
+
+/// The app's colours.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeChoice {
+    /// Follow the system's light or dark mode.
+    #[default]
+    System,
+    Light,
+    Dark,
 }
 
 impl Default for Prefs {
@@ -29,6 +68,14 @@ impl Default for Prefs {
             run_in_background: true,
             start_on_login: false,
             told_about_tray: false,
+            theme: ThemeChoice::System,
+            chat_filter: ChatFilter::All,
+            pinned: Vec::new(),
+            recent_stickers: Vec::new(),
+            spell_check: true,
+            spell_english: true,
+            spell_vietnamese: true,
+            dictionary: Vec::new(),
         }
     }
 }
@@ -38,6 +85,30 @@ fn path() -> Result<PathBuf> {
 }
 
 impl Prefs {
+    /// Spell check is on: switched on, with a language to check.
+    pub fn spell_check_on(&self) -> bool {
+        self.spell_check && self.spell_langs().any()
+    }
+
+    /// Turns spell check off, or on. Turning it on with no language picked
+    /// picks both again.
+    pub fn toggle_spell_check(&mut self) {
+        let on = !self.spell_check_on();
+        self.spell_check = on;
+        if on && !self.spell_langs().any() {
+            self.spell_english = true;
+            self.spell_vietnamese = true;
+        }
+    }
+
+    /// The dictionaries spell check uses.
+    pub fn spell_langs(&self) -> crate::spell::Langs {
+        crate::spell::Langs {
+            english: self.spell_english,
+            vietnamese: self.spell_vietnamese,
+        }
+    }
+
     /// The saved settings, or the defaults when there are none (or they can't be read).
     pub fn load() -> Self {
         let Ok(path) = path() else {
@@ -84,7 +155,33 @@ mod tests {
         let p = Prefs::from_json(br#"{"notifications": false}"#);
         assert!(!p.notifications);
         assert!(p.notification_preview && p.run_in_background);
+        assert_eq!(p.theme, ThemeChoice::System);
+        assert_eq!(
+            Prefs::from_json(br#"{"theme": "dark"}"#).theme,
+            ThemeChoice::Dark
+        );
         assert_eq!(Prefs::from_json(b"not json"), Prefs::default());
+        let p = Prefs::from_json(br#"{"chat_filter": "unread", "pinned": [5]}"#);
+        assert_eq!((p.chat_filter, p.pinned), (ChatFilter::Unread, vec![5]));
+        let p = Prefs::from_json(br#"{"spell_vietnamese": false}"#);
+        assert!(p.spell_check && p.spell_english && !p.spell_vietnamese);
+        assert!(p.dictionary.is_empty());
+    }
+
+    #[test]
+    fn spell_check_toggles_and_comes_back_with_a_language() {
+        let mut p = Prefs::default();
+        assert!(p.spell_check_on());
+        p.toggle_spell_check();
+        assert!(!p.spell_check_on() && !p.spell_check);
+        p.toggle_spell_check();
+        assert!(p.spell_check_on());
+        // On, but with no language: off. Turning it on again picks both.
+        p.spell_english = false;
+        p.spell_vietnamese = false;
+        assert!(!p.spell_check_on());
+        p.toggle_spell_check();
+        assert!(p.spell_check_on() && p.spell_english && p.spell_vietnamese);
     }
 
     #[test]
@@ -95,6 +192,20 @@ mod tests {
             run_in_background: false,
             start_on_login: true,
             told_about_tray: true,
+            theme: ThemeChoice::Dark,
+            chat_filter: ChatFilter::Groups,
+            pinned: vec![3, 1],
+            recent_stickers: vec![crate::model::Sticker {
+                id: "5".into(),
+                label: "Cat".into(),
+                url: "https://x/5.png".into(),
+                width: 240,
+                height: 240,
+            }],
+            spell_check: false,
+            spell_english: true,
+            spell_vietnamese: false,
+            dictionary: vec!["Coucou".into()],
         };
         let json = serde_json::to_vec(&p).unwrap();
         assert_eq!(Prefs::from_json(&json), p);

@@ -2,6 +2,7 @@
 
 pub mod client;
 pub mod socket;
+pub mod stickers;
 pub mod sync;
 
 // Ported modules keep the whole protocol surface of the Go original, so later stages

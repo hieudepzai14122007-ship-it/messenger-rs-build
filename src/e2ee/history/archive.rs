@@ -867,6 +867,7 @@ fn decode_echo(data: &[u8], id: &str) -> Result<Option<Restored>, HistoryError> 
                     text: text.clone(),
                     url,
                     title,
+                    description: String::new(),
                 }
             }
         }
@@ -966,6 +967,7 @@ mod tests {
             &Draft::Text {
                 text,
                 reply_to: None,
+                mentioned: &[],
             },
             "2@msgr",
             [0u8; 32],

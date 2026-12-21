@@ -23,6 +23,7 @@ pub const UNSENT_QUOTE: &str = "Message unsent";
 pub struct Typist {
     pub user_id: i64,
     pub name: String,
+    pub picture: Option<String>,
     until: Instant,
 }
 
@@ -61,8 +62,17 @@ impl Store {
         self.threads.values()
     }
 
+    /// Unread chats, not counting message requests.
     pub fn unread_count(&self) -> usize {
-        self.threads.values().filter(|t| t.unread).count()
+        self.threads
+            .values()
+            .filter(|t| t.unread && !t.request)
+            .count()
+    }
+
+    /// Message requests waiting for an answer.
+    pub fn request_count(&self) -> usize {
+        self.threads.values().filter(|t| t.request).count()
     }
 
     /// Thread keys sorted by last activity, newest first.
@@ -94,6 +104,12 @@ impl Store {
         self.order_dirty = true;
     }
 
+    /// Every chat whose messages are here (in no particular order).
+    /// Chats whose messages are loaded.
+    pub fn thread_keys(&self) -> impl Iterator<Item = ThreadKey> + '_ {
+        self.messages.keys().copied()
+    }
+
     pub fn messages(&self, thread: ThreadKey) -> &[ChatMessage] {
         self.messages.get(&thread).map_or(&[], Vec::as_slice)
     }
@@ -110,13 +126,30 @@ impl Store {
         self.receipts.insert(thread, receipts);
     }
 
+    /// Someone's profile picture, as seen from a chat: a member's, or in a
+    /// one-to-one chat the other person's (the chat's picture).
+    pub fn picture_of(&self, thread: ThreadKey, user_id: i64) -> Option<&str> {
+        let member = self
+            .receipts(thread)
+            .iter()
+            .find(|r| r.user_id == user_id)
+            .and_then(|r| r.picture_url.as_deref());
+        member.or_else(|| {
+            self.thread(thread)
+                .filter(|t| !t.is_group && t.key == user_id)
+                .and_then(|t| t.picture_url.as_deref())
+        })
+    }
+
     pub fn set_typing(&mut self, thread: ThreadKey, user_id: i64, name: String, typing: bool) {
+        let picture = self.picture_of(thread, user_id).map(str::to_string);
         let list = self.typing.entry(thread).or_default();
         list.retain(|t| t.user_id != user_id);
         if typing {
             list.push(Typist {
                 user_id,
                 name,
+                picture,
                 until: Instant::now() + TYPING_TIMEOUT,
             });
         }
@@ -333,6 +366,8 @@ mod tests {
             encrypted: false,
             picture_url: None,
             muted_until_ms: 0,
+            request: false,
+            read_watermark_ms: 0,
         }
     }
 

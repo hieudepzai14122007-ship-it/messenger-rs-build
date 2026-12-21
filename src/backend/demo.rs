@@ -24,17 +24,20 @@
 //! - Typing `/disconnect` in any chat simulates a dropped connection (Retry reconnects),
 //!   `/expire` simulates expired cookies (back to the login screen).
 
+use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use crate::model::{
     AttachmentKind, AttachmentSummary, ChatMessage, ConnState, DecodedAudio, DecodedImage,
-    EncryptionState, ImageKey, MediaSource, Person, Reaction, ReadReceipt, ReplyTo, ThreadKey,
-    ThreadSummary, UiCommand, UiEvent,
+    EncryptionState, ImageKey, LIKE_STICKER_ID, MediaSource, Person, Reaction, ReadReceipt,
+    ReplyTo, Sticker, StickerPack, ThreadKey, ThreadSummary, UiCommand, UiEvent,
 };
 
 /// The chat whose latest message follows a voice message.
 const VOICE_CHAT: &str = "Nguyễn Thị Hằng";
+/// The chat that is a message request (someone who is not a friend).
+const REQUEST_CHAT: &str = "Kevin Tran";
 
 /// Demo session that starts logged in (`--demo`).
 pub fn spawn(ctx: egui::Context) -> (Sender<UiCommand>, Receiver<UiEvent>) {
@@ -126,6 +129,8 @@ struct Demo {
     threads: Vec<DemoThread>,
     timers: Vec<(Instant, Action)>,
     sends: u32,
+    /// @mentions of messages being sent, by otid.
+    sending_mentions: HashMap<String, Vec<crate::model::Mention>>,
     open: Option<ThreadKey>,
     logged_in: bool,
     connected: bool,
@@ -144,6 +149,7 @@ impl Demo {
             threads: Vec::new(),
             timers: Vec::new(),
             sends: 0,
+            sending_mentions: HashMap::new(),
             open: None,
             logged_in: false,
             connected: false,
@@ -254,6 +260,7 @@ impl Demo {
                     && t.summary.unread
                 {
                     t.summary.unread = false;
+                    t.summary.read_watermark_ms = t.summary.last_activity_ms;
                     let summary = t.summary.clone();
                     self.emit(UiEvent::ThreadsUpserted(vec![summary]));
                 }
@@ -282,6 +289,143 @@ impl Demo {
                 }
                 self.emit(UiEvent::ThreadRemoved(thread));
             }
+            UiCommand::AcceptRequest { thread } => {
+                if let Some(t) = self.thread_mut(thread) {
+                    t.summary.request = false;
+                    let summary = t.summary.clone();
+                    self.emit(UiEvent::ThreadsUpserted(vec![summary]));
+                }
+            }
+            UiCommand::RenameGroup { thread, name } => {
+                if let Some(t) = self.thread_mut(thread) {
+                    t.summary.name = name;
+                    let summary = t.summary.clone();
+                    self.emit(UiEvent::ThreadsUpserted(vec![summary]));
+                }
+            }
+            UiCommand::AddMembers { thread, people } => {
+                let named: Vec<(i64, String)> = people
+                    .into_iter()
+                    .filter_map(|id| self.name_of(id).map(|name| (id, name)))
+                    .collect();
+                if let Some(t) = self.thread_mut(thread) {
+                    for (id, name) in named {
+                        if t.people.iter().any(|(p, _)| *p == id) {
+                            continue;
+                        }
+                        t.receipts.push(ReadReceipt {
+                            user_id: id,
+                            name: name.clone(),
+                            watermark_ms: 0,
+                            picture_url: demo_face(&name),
+                        });
+                        t.people.push((id, name));
+                    }
+                    self.emit_receipts(thread);
+                }
+            }
+            UiCommand::RemoveMember { thread, user_id } => {
+                if let Some(t) = self.thread_mut(thread) {
+                    t.people.retain(|(id, _)| *id != user_id);
+                    t.receipts.retain(|r| r.user_id != user_id);
+                    self.emit_receipts(thread);
+                }
+            }
+            UiCommand::LeaveGroup { thread } => {
+                self.threads.retain(|t| t.summary.key != thread);
+                self.answering.retain(|&k| k != thread);
+                if self.open == Some(thread) {
+                    self.open = None;
+                }
+                self.emit(UiEvent::ThreadRemoved(thread));
+            }
+            UiCommand::LoadStickerPacks => {
+                let packs = DEMO_STICKER_PACKS
+                    .iter()
+                    .map(|(id, name)| StickerPack {
+                        id: (*id).into(),
+                        name: (*name).into(),
+                    })
+                    .collect();
+                self.emit(UiEvent::StickerPacks(Ok(packs)));
+            }
+            UiCommand::LoadStickerPack { id } => {
+                let label = DEMO_STICKER_PACKS
+                    .iter()
+                    .find(|(p, _)| *p == id)
+                    .map_or("Sticker", |(_, name)| name);
+                let stickers = (1..=16)
+                    .map(|n| Sticker {
+                        id: format!("{id}{n:02}"),
+                        label: format!("{label} {n}"),
+                        url: format!("demo:sticker/{id}-{n}?240x240"),
+                        width: 240,
+                        height: 240,
+                    })
+                    .collect();
+                self.emit(UiEvent::StickerPackLoaded {
+                    id,
+                    stickers: Ok(stickers),
+                });
+            }
+            UiCommand::SendSticker {
+                thread,
+                otid,
+                sticker,
+                reply_to,
+            } => {
+                let reply_to = reply_to.and_then(|id| self.quote(thread, &id));
+                let like = sticker.id == LIKE_STICKER_ID.to_string();
+                let attachment = if like {
+                    demo_media(
+                        AttachmentKind::Sticker,
+                        "Like",
+                        "sticker/thumbs-up",
+                        (120, 120),
+                    )
+                } else {
+                    let url = Some(sticker.url.clone());
+                    AttachmentSummary {
+                        preview_url: url.clone(),
+                        width: 240,
+                        height: 240,
+                        ..AttachmentSummary::new(AttachmentKind::Sticker, sticker.label, url)
+                    }
+                };
+                let pending = ChatMessage {
+                    id: otid.clone(),
+                    otid: Some(otid.clone()),
+                    thread,
+                    sender_id: MY_ID,
+                    sender_name: MY_NAME.into(),
+                    text: if like { "👍".into() } else { String::new() },
+                    timestamp_ms: now_ms(),
+                    outgoing: true,
+                    pending: true,
+                    attachments: if like {
+                        Vec::new()
+                    } else {
+                        vec![attachment.clone()]
+                    },
+                    reply_to: reply_to.clone(),
+                    ..Default::default()
+                };
+                self.emit(UiEvent::MessagesUpserted {
+                    thread,
+                    messages: vec![pending],
+                });
+                self.after(
+                    SEND_DELAY,
+                    Action::SendDone {
+                        thread,
+                        otid,
+                        text: String::new(),
+                        attachments: vec![attachment],
+                        reply_to,
+                        fail: !self.connected,
+                    },
+                );
+            }
             UiCommand::SearchPeople { query } => {
                 let people = self.find_people(&query);
                 self.emit(UiEvent::PeopleFound {
@@ -300,6 +444,7 @@ impl Demo {
                 text,
                 otid,
                 reply_to,
+                mentions,
             } => {
                 self.sends += 1;
                 let fail = self.sends.is_multiple_of(5) || !self.connected;
@@ -318,8 +463,10 @@ impl Demo {
                     failed: false,
                     attachments: Vec::new(),
                     reply_to: reply_to.clone(),
+                    mentions: mentions.clone(),
                     ..Default::default()
                 };
+                self.sending_mentions.insert(otid.clone(), mentions);
                 self.emit(UiEvent::MessagesUpserted {
                     thread,
                     messages: vec![pending],
@@ -342,6 +489,53 @@ impl Demo {
                 otid,
                 reply_to,
             } => self.send_demo_file(thread, path, otid, reply_to),
+            UiCommand::Forward {
+                from,
+                message_id,
+                to,
+            } => {
+                let found = self
+                    .threads
+                    .iter()
+                    .find(|t| t.summary.key == from)
+                    .and_then(|t| t.messages.iter().find(|m| m.id == message_id))
+                    .cloned();
+                let Some(m) = found else {
+                    self.emit(UiEvent::Notice("That message is no longer here.".into()));
+                    return;
+                };
+                // The demo sends the copy in one go (the real backend re-sends the
+                // text, then each file).
+                let otid = crate::model::new_otid();
+                let pending = ChatMessage {
+                    id: otid.clone(),
+                    otid: Some(otid.clone()),
+                    thread: to,
+                    sender_id: MY_ID,
+                    sender_name: MY_NAME.into(),
+                    text: m.text.clone(),
+                    timestamp_ms: now_ms(),
+                    outgoing: true,
+                    pending: true,
+                    attachments: m.attachments.clone(),
+                    ..Default::default()
+                };
+                self.emit(UiEvent::MessagesUpserted {
+                    thread: to,
+                    messages: vec![pending],
+                });
+                self.after(
+                    SEND_DELAY,
+                    Action::SendDone {
+                        thread: to,
+                        otid,
+                        text: m.text,
+                        attachments: m.attachments,
+                        reply_to: None,
+                        fail: false,
+                    },
+                );
+            }
             UiCommand::SendPastedImage {
                 thread,
                 image,
@@ -797,6 +991,7 @@ impl Demo {
         }
         let mid = self.mid();
         let ts = now_ms();
+        let mentions = self.sending_mentions.remove(&otid).unwrap_or_default();
         let Some(t) = self.thread_mut(thread) else {
             return;
         };
@@ -813,6 +1008,7 @@ impl Demo {
             failed: false,
             attachments,
             reply_to,
+            mentions,
             ..Default::default()
         };
         t.messages.push(msg.clone());
@@ -971,6 +1167,27 @@ impl Demo {
 
     /// Everyone in the one-to-one demo chats, and a few people with no chat
     /// yet, whose name has `query` in it.
+    /// The name of someone the demo knows: in a chat, or one of the people
+    /// a search can find.
+    fn name_of(&self, id: i64) -> Option<String> {
+        self.threads
+            .iter()
+            .flat_map(|t| &t.people)
+            .find(|(p, _)| *p == id)
+            .map(|(_, name)| name.clone())
+            .or_else(|| {
+                let i = usize::try_from(id - 300_000).ok()?;
+                NEW_PEOPLE.get(i).map(|(name, _)| (*name).to_string())
+            })
+    }
+
+    fn emit_receipts(&mut self, thread: ThreadKey) {
+        if let Some(t) = self.threads.iter().find(|t| t.summary.key == thread) {
+            let receipts = t.receipts.clone();
+            self.emit(UiEvent::ReadReceipts { thread, receipts });
+        }
+    }
+
     fn find_people(&self, query: &str) -> Vec<Person> {
         let query = query.trim().to_lowercase();
         let in_chats = self
@@ -988,8 +1205,8 @@ impl Demo {
             .filter(|(_, name, _)| !query.is_empty() && name.to_lowercase().contains(&query))
             .map(|(id, name, detail)| Person {
                 id,
+                picture_url: demo_face(&name),
                 name,
-                picture_url: None,
                 detail: detail.into(),
             })
             .collect()
@@ -1016,8 +1233,10 @@ impl Demo {
                 unread: false,
                 is_group: false,
                 encrypted: true,
-                picture_url: None,
+                picture_url: person.picture_url.clone(),
                 muted_until_ms: 0,
+                request: false,
+                read_watermark_ms: 0,
             },
             lang: Lang::En,
             people: vec![(person.id, person.name)],
@@ -1064,8 +1283,13 @@ impl Demo {
                     unread: spec.unread,
                     is_group: spec.people.len() > 1,
                     encrypted: spec.encrypted,
-                    picture_url: None,
+                    picture_url: match spec.people {
+                        [one] => demo_face(one),
+                        _ => None,
+                    },
                     muted_until_ms: 0,
+                    request: false,
+                    read_watermark_ms: 0,
                 },
                 lang: spec.lang,
                 people,
@@ -1126,6 +1350,17 @@ impl Demo {
             // for us... and in every third one, where our last message waits.
             let latest = t.messages.last().map_or(last_ts, |m| m.timestamp_ms);
             let read_up_to = if i % 3 == 1 { latest - 1 } else { latest };
+            // Our own read position: unread chats have news since then (a group
+            // several messages, so it opens on the "New messages" line).
+            t.summary.read_watermark_ms = if spec.unread {
+                let back = if t.summary.is_group { 7 } else { 2 };
+                let n = t.messages.len();
+                t.messages
+                    .get(n.saturating_sub(back))
+                    .map_or(0, |m| m.timestamp_ms)
+            } else {
+                latest
+            };
             t.receipts = t
                 .people
                 .iter()
@@ -1133,8 +1368,22 @@ impl Demo {
                     user_id: *id,
                     name: name.clone(),
                     watermark_ms: read_up_to,
+                    picture_url: demo_face(name),
                 })
                 .collect();
+            if spec.name == REQUEST_CHAT {
+                // A stranger's first message, nothing before it.
+                t.summary.request = true;
+                t.messages.drain(..t.messages.len().saturating_sub(1));
+                t.older.clear();
+                for m in &mut t.messages {
+                    m.reply_to = None;
+                }
+                for r in &mut t.receipts {
+                    r.watermark_ms = 0;
+                }
+                t.summary.read_watermark_ms = 0;
+            }
             out.push(t);
         }
         out
@@ -1157,6 +1406,21 @@ impl Demo {
                 "Báo cáo quý 4.pdf",
                 Some("https://example.com/files/bao-cao-quy-4.pdf".into()),
             )],
+            // A shared link with the preview Messenger makes for it.
+            Some(AttachmentKind::Link) => vec![AttachmentSummary {
+                preview_url: Some("demo:piranesi?800x420".into()),
+                width: 800,
+                height: 420,
+                description: "A novel about a man who lives in a house of endless halls \
+                              and tides."
+                    .into(),
+                source: "en.wikipedia.org".into(),
+                ..AttachmentSummary::new(
+                    AttachmentKind::Link,
+                    "Piranesi (novel) - Wikipedia",
+                    Some("https://en.wikipedia.org/wiki/Piranesi_(novel)".into()),
+                )
+            }],
             _ => Vec::new(),
         };
         ChatMessage {
@@ -1404,11 +1668,18 @@ fn voice_message(lang: Lang, seconds: u32, seed: u32) -> AttachmentSummary {
 fn other_attachment(lang: Lang, rng: &mut Rng) -> AttachmentSummary {
     let vi = lang == Lang::Vi;
     match rng.below(5) {
-        0 => AttachmentSummary::new(
-            AttachmentKind::Link,
-            "Rust 1.88.0 is out",
-            Some("https://blog.rust-lang.org/".into()),
-        ),
+        0 => AttachmentSummary {
+            preview_url: Some("demo:rust-blog?1200x630".into()),
+            width: 1200,
+            height: 630,
+            description: "The Rust team is happy to announce a new version of Rust.".into(),
+            source: "blog.rust-lang.org".into(),
+            ..AttachmentSummary::new(
+                AttachmentKind::Link,
+                "Rust 1.88.0 is out",
+                Some("https://blog.rust-lang.org/".into()),
+            )
+        },
         1 => AttachmentSummary::new(
             AttachmentKind::File,
             if vi {
@@ -1437,6 +1708,13 @@ fn other_attachment(lang: Lang, rng: &mut Rng) -> AttachmentSummary {
         ),
     }
 }
+
+/// The demo's sticker tray: (pack id, name).
+const DEMO_STICKER_PACKS: &[(&str, &str)] = &[
+    ("1001", "Happy faces"),
+    ("1002", "Cool cats"),
+    ("1003", "Party time"),
+];
 
 /// People found by the demo's new-chat search who have no chat yet.
 const NEW_PEOPLE: &[(&str, &str)] = &[
@@ -1525,7 +1803,7 @@ const SPECS: &[Spec] = &[
         encrypted: false,
         last_from: Some(0),
         last_text: "Next pick: Piranesi. Thoughts?",
-        last_attachment: None,
+        last_attachment: Some(AttachmentKind::Link),
     },
     Spec {
         name: "Lê Hoàng Phúc",
@@ -1597,6 +1875,17 @@ const SPECS: &[Spec] = &[
         last_from: None,
         last_text: "",
         last_attachment: Some(AttachmentKind::File),
+    },
+    Spec {
+        name: REQUEST_CHAT,
+        lang: Lang::En,
+        people: &[REQUEST_CHAT],
+        minutes_ago: 50,
+        unread: true,
+        encrypted: false,
+        last_from: Some(0),
+        last_text: "Hi! I found you through the Rust Vietnam group. Are you still running the meetup?",
+        last_attachment: None,
     },
 ];
 
@@ -1693,6 +1982,16 @@ impl Rng {
             (self.next() % n as u64) as usize
         }
     }
+}
+
+/// A made-up profile picture for someone in the demo, drawn by `draw_demo_picture`.
+/// Some people have none, so their initials show, as for real accounts.
+fn demo_face(name: &str) -> Option<String> {
+    let seed = name
+        .bytes()
+        .fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
+    let slug: String = name.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    (seed % 4 != 0).then(|| format!("demo:face-{slug}?128x128"))
 }
 
 /// Answer a `LoadImage` in the demo: local files are decoded for real, `demo:` pictures
@@ -1814,13 +2113,24 @@ fn draw_demo_picture(spec: &str, max_side: u32) -> DecodedImage {
         .fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
     let hue = (seed % 360) as f32;
     let sticker = name.starts_with("sticker");
+    let face = name.starts_with("face");
     let video = name.starts_with("video");
     let aspect = h as f32 / w as f32;
     let mut px = vec![0u8; (w * h * 4) as usize];
     for y in 0..h {
         for x in 0..w {
             let (fx, fy) = (x as f32 / w as f32, y as f32 / h as f32);
-            let rgba: [f32; 4] = if sticker {
+            let rgba: [f32; 4] = if face {
+                // Head and shoulders on a coloured background.
+                let head = ((fx - 0.5).powi(2) + (fy - 0.4).powi(2)).sqrt() < 0.19;
+                let body = ((fx - 0.5).powi(2) / 0.12 + (fy - 1.02).powi(2) / 0.16) < 1.0;
+                let c = if head || body {
+                    hsv(hue + 30.0, 0.25, 0.97)
+                } else {
+                    hsv(hue, 0.55, 0.75 - 0.2 * fy)
+                };
+                [c[0], c[1], c[2], 1.0]
+            } else if sticker {
                 let (dx, dy) = (fx - 0.5, fy - 0.5);
                 let r = (dx * dx + dy * dy).sqrt();
                 let eye = ((fx - 0.36).powi(2) + (fy - 0.4).powi(2)).sqrt() < 0.05
@@ -1830,8 +2140,12 @@ fn draw_demo_picture(spec: &str, max_side: u32) -> DecodedImage {
                     [0.0, 0.0, 0.0, 0.0]
                 } else if eye || smile {
                     [0.25, 0.15, 0.05, 1.0]
-                } else {
+                } else if name.contains("thumbs") {
                     [1.0, 0.8, 0.2, 1.0]
+                } else {
+                    // The picker's stickers: one colour each.
+                    let c = hsv(hue, 0.55, 1.0);
+                    [c[0], c[1], c[2], 1.0]
                 }
             } else {
                 let hills = 0.62 + 0.08 * (fx * 9.0 + seed as f32).sin();

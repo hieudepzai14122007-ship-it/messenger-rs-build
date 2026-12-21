@@ -17,11 +17,13 @@ use tokio::sync::{mpsc, oneshot};
 use super::dgw::{PersistentStream, Socket, StreamInit};
 use super::lightspeed::parse_publish_payload;
 use super::socket::{
-    Counters, CreateThreadTask, CreateWhatsAppThreadTask, DeleteMessageTask, DeleteThreadTask,
-    EditMessageTask, FetchMessagesTask, FetchThreadsTask, GetContactsFullTask, IssuedTask,
-    LS_TYPE_STATELESS, LS_TYPE_TASKS, MuteCallsFromThreadTask, MuteThreadTask, PublishResponse,
-    SearchUserTask, SendMessageTask, SendReactionTask, TOP_OF_INBOX_TS, Task, TaskBatch,
-    ThreadMarkReadTask, UpdatePresenceTask, encode_ls_request, epoch_id, now_ms, stateless_task,
+    AcceptMessageRequestTask, AddParticipantsTask, Counters, CreateThreadTask,
+    CreateWhatsAppThreadTask, DeleteMessageTask, DeleteThreadTask, EditMessageTask,
+    FetchMessagesTask, FetchThreadsTask, GetContactsFullTask, IssuedTask, LS_TYPE_STATELESS,
+    LS_TYPE_TASKS, MentionData, MuteCallsFromThreadTask, MuteThreadTask, PublishResponse,
+    RemoveParticipantTask, RenameThreadTask, SearchUserTask, SendMessageTask, SendReactionTask,
+    TOP_OF_INBOX_TS, Task, TaskBatch, ThreadMarkReadTask, UpdatePresenceTask, encode_ls_request,
+    epoch_id, now_ms, stateless_task,
 };
 use super::sync::{
     KeyStore, MINIMAL_FB_SYNC, SYNC_STATUS_RESYNC, SyncBlock, SyncState, ThreadRange,
@@ -497,9 +499,30 @@ impl Client {
         otid: &str,
         text: &str,
         reply_to: Option<&str>,
+        mentions: Option<MentionData>,
+        from_requests: bool,
     ) -> Result<String> {
         let otid_num: i64 = otid.parse().context("bad otid")?;
-        let task = SendMessageTask::text(thread, otid_num, text).replying_to(reply_to);
+        let mut task = SendMessageTask::text(thread, otid_num, text)
+            .replying_to(reply_to)
+            .sent_from_requests(from_requests);
+        task.mention_data = mentions;
+        self.send_message(task, otid).await
+    }
+
+    /// Send a sticker, maybe as a reply; returns the message id.
+    pub async fn send_sticker(
+        &self,
+        thread: ThreadKey,
+        otid: &str,
+        sticker_id: i64,
+        reply_to: Option<&str>,
+        from_requests: bool,
+    ) -> Result<String> {
+        let otid_num: i64 = otid.parse().context("bad otid")?;
+        let task = SendMessageTask::sticker(thread, otid_num, sticker_id)
+            .replying_to(reply_to)
+            .sent_from_requests(from_requests);
         self.send_message(task, otid).await
     }
 
@@ -511,9 +534,12 @@ impl Client {
         otid: &str,
         fbids: Vec<i64>,
         reply_to: Option<&str>,
+        from_requests: bool,
     ) -> Result<String> {
         let otid_num: i64 = otid.parse().context("bad otid")?;
-        let task = SendMessageTask::media(thread, otid_num, fbids).replying_to(reply_to);
+        let task = SendMessageTask::media(thread, otid_num, fbids)
+            .replying_to(reply_to)
+            .sent_from_requests(from_requests);
         self.send_message(task, otid).await
     }
 
@@ -664,6 +690,55 @@ impl Client {
             sync_group,
         };
         let resp = self.execute(&[&mute, &calls]).await?;
+        task_outcome(&resp)
+    }
+
+    /// Accept a message request (MX `HandleMatrixAcceptMessageRequest`).
+    pub async fn accept_request(&self, thread: ThreadKey, sync_group: i64) -> Result<()> {
+        let resp = self
+            .execute(&[&AcceptMessageRequestTask {
+                thread_key: thread,
+                sync_group,
+                ig_folder: None,
+            }])
+            .await?;
+        task_outcome(&resp)
+    }
+
+    /// Rename a group (MX `HandleMatrixRoomName`).
+    pub async fn rename_thread(&self, thread: ThreadKey, name: &str) -> Result<()> {
+        let resp = self
+            .execute(&[&RenameThreadTask {
+                thread_key: thread,
+                thread_name: name.to_string(),
+                sync_group: 1,
+            }])
+            .await?;
+        task_outcome(&resp)
+    }
+
+    /// Add people to a group (MX `HandleMatrixMembership`, invite).
+    pub async fn add_participants(&self, thread: ThreadKey, people: &[i64]) -> Result<()> {
+        let resp = self
+            .execute(&[&AddParticipantsTask {
+                thread_key: thread,
+                contact_ids: people.to_vec(),
+                sync_group: 1,
+            }])
+            .await?;
+        task_outcome(&resp)
+    }
+
+    /// Remove someone from a group, or ourselves to leave it (MX
+    /// `HandleMatrixMembership`, kick and leave).
+    pub async fn remove_participant(&self, thread: ThreadKey, user: i64) -> Result<()> {
+        let resp = self
+            .execute(&[&RemoveParticipantTask {
+                thread_id: thread,
+                contact_id: user,
+                sync_group: 1,
+            }])
+            .await?;
         task_outcome(&resp)
     }
 
@@ -1178,7 +1253,7 @@ mod tests {
         // Send: the server confirms with the message id.
         let mid = timeout(
             WAIT,
-            client.send_text(THREAD, "7000000000000000001", "hi", None),
+            client.send_text(THREAD, "7000000000000000001", "hi", None, None, false),
         )
         .await
         .expect("send timed out")
@@ -1192,7 +1267,13 @@ mod tests {
         // Media: the uploaded ids go in attachment_fbids with send_type 3.
         let mid = timeout(
             WAIT,
-            client.send_media(THREAD, "7000000000000000002", vec![9007199254740993], None),
+            client.send_media(
+                THREAD,
+                "7000000000000000002",
+                vec![9007199254740993],
+                None,
+                false,
+            ),
         )
         .await
         .expect("media send timed out")

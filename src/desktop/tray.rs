@@ -148,6 +148,13 @@ mod platform {
                     ..Default::default()
                 }
                 .into(),
+                StandardItem {
+                    label: "Mark all as read".into(),
+                    enabled: self.unread > 0,
+                    activate: Box::new(|t: &mut Self| t.events.send(DesktopEvent::MarkAllRead)),
+                    ..Default::default()
+                }
+                .into(),
                 ksni::MenuItem::Separator,
                 StandardItem {
                     label: "Quit".into(),
@@ -215,6 +222,7 @@ mod platform {
 
     const OPEN: &str = "open";
     const NOTIFICATIONS: &str = "notifications";
+    const MARK_ALL_READ: &str = "mark-all-read";
     const QUIT: &str = "quit";
 
     pub struct Inner {
@@ -235,6 +243,7 @@ mod platform {
             menu.append_items(&[
                 &MenuItem::with_id(OPEN, "Open Messenger", true, None),
                 &check,
+                &MenuItem::with_id(MARK_ALL_READ, "Mark all as read", true, None),
                 &PredefinedMenuItem::separator(),
                 &MenuItem::with_id(QUIT, "Quit", true, None),
             ])
@@ -245,6 +254,7 @@ mod platform {
             MenuEvent::set_event_handler(Some(move |e: MenuEvent| match e.id.as_ref() {
                 OPEN => on_menu.send(DesktopEvent::Show),
                 NOTIFICATIONS => on_menu.send(DesktopEvent::ToggleNotifications),
+                MARK_ALL_READ => on_menu.send(DesktopEvent::MarkAllRead),
                 QUIT => on_menu.send(DesktopEvent::Quit),
                 _ => {}
             }));
