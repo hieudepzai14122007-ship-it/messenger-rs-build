@@ -4,10 +4,12 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::model::{
-    AttachmentKind, AttachmentSummary, ChatMessage, Mention, Person, ReadReceipt, ReplyTo,
+    AttachmentKind, AttachmentSummary, ChatMessage, Mention, Person, Poll, ReadReceipt, ReplyTo,
     ThreadKey, ThreadSummary, UiEvent,
 };
-use crate::proto::table::LsTable;
+use crate::proto::table::{LsTable, PollData, PollEventType, WrappedMessage};
+
+use super::polls;
 
 /// Messages kept per thread (older ones are dropped from memory, not from the UI).
 const MAX_MESSAGES_PER_THREAD: usize = 3000;
@@ -199,6 +201,8 @@ pub struct Mapper {
     /// Chats in Messenger's spam folder: not shown, and nothing of them
     /// (messages, receipts, typing) goes to the UI, so they never notify.
     spam: HashSet<ThreadKey>,
+    /// Polls to ask Messenger for in full (chat, poll id), taken by the backend.
+    poll_fetches: Vec<(ThreadKey, i64)>,
 }
 
 /// Chats kept in the cache, newest first.
@@ -208,7 +212,7 @@ const CACHED_CHATS_WITH_MESSAGES: usize = 60;
 /// Newest messages kept per chat in the cache.
 const CACHED_MESSAGES: usize = 40;
 /// Bumped when the cache's layout changes: an older cache is ignored.
-const CACHE_VERSION: u32 = 6;
+const CACHE_VERSION: u32 = 7;
 
 /// What the app keeps between runs so it opens with the chat list (names,
 /// pictures, previews) and the newest messages of recent chats, before
@@ -1079,6 +1083,7 @@ impl Mapper {
                     msg.attachments = old.attachments.clone();
                 }
                 msg.reactions = old.reactions.clone();
+                msg.poll = old.poll.clone();
             }
             thread_msgs.insert(msg.id.clone(), msg);
             touched
@@ -1163,6 +1168,13 @@ impl Mapper {
             );
         }
         for a in &t.ls_insert_xma_attachment {
+            // A poll's card: the poll is shown instead (step 4b).
+            if t.ls_insert_attachment_cta
+                .iter()
+                .any(|c| c.attachment_fbid == a.attachment_fbid && c.type_.starts_with("xma_poll_"))
+            {
+                continue;
+            }
             let title = [&a.title_text, &a.subtitle_text, &a.filename]
                 .into_iter()
                 .find(|s| !s.is_empty())
@@ -1212,6 +1224,23 @@ impl Mapper {
                     ..AttachmentSummary::new(AttachmentKind::Sticker, title, preview)
                 },
             );
+        }
+
+        // 4b. Polls: started, given options, voted in, or loaded in full.
+        let poll_news = if polls::has_poll_rows(t) {
+            polls::poll_messages(t)
+        } else {
+            Vec::new()
+        };
+        for w in &poll_news {
+            if let Some(id) = self.apply_poll(w) {
+                touched.entry(w.thread_key).or_default().insert(id);
+            }
+        }
+        for snap in t.wrap_poll_data() {
+            if let Some((thread, id)) = self.apply_poll_snapshot(&snap) {
+                touched.entry(thread).or_default().insert(id);
+            }
         }
 
         // 5. Reactions and edits.
@@ -1724,6 +1753,97 @@ impl Mapper {
         row.marked_unread = true;
         row.refresh_unread();
         Some(UiEvent::ThreadsUpserted(vec![row.summary.clone()]))
+    }
+
+    /// What a message says about a poll, applied to the poll's message.
+    /// Returns that message's id when it changed.
+    fn apply_poll(&mut self, u: &WrappedMessage) -> Option<String> {
+        if u.poll_event_type == PollEventType::CREATE {
+            let new = polls::started(u)?;
+            let msg = self
+                .messages
+                .get_mut(&u.thread_key)?
+                .get_mut(&u.message_id)?;
+            let poll = match &mut msg.poll {
+                // Again (history, or the cache): keep the votes we have.
+                Some(p) if p.id == new.id => {
+                    p.question.clone_from(&new.question);
+                    if !p.fetched {
+                        p.options.clone_from(&new.options);
+                        p.fetched = new.fetched;
+                    }
+                    p
+                }
+                slot => slot.insert(new),
+            };
+            if !poll.fetched {
+                self.poll_fetches.push((u.thread_key, u.poll_id));
+            }
+            return Some(u.message_id.clone());
+        }
+        let (id, poll) = self.poll_mut(u.thread_key, u.poll_id)?;
+        let changed = match u.poll_event_type {
+            PollEventType::ADD_OPTION => polls::add_options(poll, u),
+            PollEventType::VOTE if poll.fetched => polls::apply_vote(poll, u),
+            _ => false,
+        };
+        // A vote for a poll we don't have in full, or one that names no
+        // choice (MX `fetchPollForVote`): ask for the whole poll.
+        let missed = u.poll_event_type == PollEventType::VOTE && (!poll.fetched || !changed);
+        if missed {
+            self.poll_fetches.push((u.thread_key, u.poll_id));
+        }
+        changed.then_some(id)
+    }
+
+    /// A poll's full state arrived: applied to its message, in whichever chat.
+    fn apply_poll_snapshot(&mut self, snap: &PollData) -> Option<(ThreadKey, String)> {
+        let thread = self.messages.iter().find_map(|(k, msgs)| {
+            msgs.values()
+                .any(|m| m.poll.as_ref().is_some_and(|p| p.id == snap.poll_id))
+                .then_some(*k)
+        })?;
+        let (id, poll) = self.poll_mut(thread, snap.poll_id)?;
+        polls::apply_snapshot(poll, snap);
+        Some((thread, id))
+    }
+
+    /// The message that started poll `poll_id` in `thread`, and its poll.
+    fn poll_mut(&mut self, thread: ThreadKey, poll_id: i64) -> Option<(String, &mut Poll)> {
+        self.messages
+            .get_mut(&thread)?
+            .values_mut()
+            .find_map(|m| match &mut m.poll {
+                Some(p) if p.id == poll_id => Some((m.id.clone(), p)),
+                _ => None,
+            })
+    }
+
+    /// Polls to load in full, each once.
+    pub fn take_poll_fetches(&mut self) -> Vec<(ThreadKey, i64)> {
+        let mut out = std::mem::take(&mut self.poll_fetches);
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Our own choices in a poll, shown at once: the message before and
+    /// after, the poll's id and the choices to send (sorted, real options).
+    /// `None` when the poll is not there or not loaded in full yet.
+    pub fn set_poll_choices(
+        &mut self,
+        thread: ThreadKey,
+        message_id: &str,
+        options: &[i64],
+        now_ms: i64,
+    ) -> Option<(ChatMessage, ChatMessage, i64, Vec<i64>)> {
+        let me = self.me;
+        let m = self.messages.get_mut(&thread)?.get_mut(message_id)?;
+        let before = m.clone();
+        let poll = m.poll.as_mut().filter(|p| p.fetched)?;
+        let chosen = polls::set_choices(poll, me, options, now_ms);
+        let id = poll.id;
+        Some((before, m.clone(), id, chosen))
     }
 
     /// The person at the other end of a one-to-one chat: the chat's own key,
@@ -3103,6 +3223,100 @@ mod tests {
             !t.encrypted && t.unread,
             "an existing chat is left as it is"
         );
+    }
+
+    #[test]
+    fn a_poll_arrives_as_a_card_and_takes_votes() {
+        const POLL: i64 = 4242;
+        let mut m = Mapper::new(ME);
+        m.apply(&thread(GROUP, ThreadType::GROUP_THREAD, "Team", 10, 10));
+        let mut t = LsTable::default();
+        t.ls_insert_message
+            .push(message(GROUP, "mid.p", BOB, "Bob created a poll", 20));
+        t.ls_add_poll_for_thread.push(LsAddPollForThread {
+            poll_id: POLL,
+            thread_key: GROUP,
+            last_update_message_id: "mid.p".into(),
+            last_update_message_event_type: PollEventType::CREATE,
+            ..Default::default()
+        });
+        t.ls_insert_xma_attachment.push(LsInsertXmaAttachment {
+            thread_key: GROUP,
+            message_id: "mid.p".into(),
+            attachment_fbid: POLL.to_string(),
+            title_text: "Poll".into(),
+            list_items_description_text: "Lunch?".into(),
+            list_item_id1: 1,
+            list_item_title_text1: "Phở".into(),
+            list_item_id2: 2,
+            list_item_title_text2: "Bún".into(),
+            ..Default::default()
+        });
+        t.ls_insert_attachment_cta.push(LsInsertAttachmentCta {
+            attachment_fbid: POLL.to_string(),
+            type_: "xma_poll_details_card".into(),
+            ..Default::default()
+        });
+        let ev = m.apply(&t);
+        let msg = &messages_of(&ev)[0];
+        let poll = msg.poll.as_ref().expect("a poll");
+        assert_eq!(poll.question, "Lunch?");
+        assert_eq!(poll.options.len(), 2);
+        assert!(msg.attachments.is_empty(), "the poll's card is the poll");
+        // From the card only: it is loaded in full, once.
+        assert!(!poll.fetched);
+        assert_eq!(m.take_poll_fetches(), [(GROUP, POLL)]);
+        assert!(m.take_poll_fetches().is_empty());
+        // Votes wait for the full poll (and ask for it again).
+        let mut v = LsTable::default();
+        v.ls_insert_message
+            .push(message(GROUP, "mid.v", BOB, "Bob voted", 30));
+        v.ls_add_poll_vote_v2.push(LsAddPollVote {
+            option_id: 2,
+            poll_id: POLL,
+            contact_id: BOB,
+            thread_key: GROUP,
+            message_id: "mid.v".into(),
+            message_event_type: PollEventType::VOTE,
+            ..Default::default()
+        });
+        m.apply(&v);
+        assert_eq!(m.take_poll_fetches(), [(GROUP, POLL)]);
+        // The full poll arrives, then the vote counts.
+        let mut full = LsTable::default();
+        full.ls_handle_placeholder_poll_data
+            .push(LsHandlePlaceholderPollData {
+                poll_id: POLL,
+                ..Default::default()
+            });
+        for (id, text) in [(1, "Phở"), (2, "Bún"), (3, "Cơm")] {
+            full.ls_add_poll_option.push(LsAddPollOption {
+                option_id: id,
+                poll_id: POLL,
+                option_text: text.into(),
+                sort_key_creation_timestamp: id,
+                ..Default::default()
+            });
+        }
+        let ev = m.apply(&full);
+        let poll = messages_of(&ev)[0].poll.clone().unwrap();
+        assert!(poll.fetched);
+        assert_eq!(poll.options.len(), 3);
+        let ev = m.apply(&v);
+        let poll = messages_of(&ev)
+            .into_iter()
+            .find_map(|m| m.poll.clone())
+            .expect("the poll changed");
+        assert_eq!(poll.choices_of(BOB), [2]);
+        // The poll stays when its message comes again.
+        m.apply(&t);
+        let kept = m.message(GROUP, "mid.p").unwrap().poll.clone().unwrap();
+        assert_eq!(kept.choices_of(BOB), [2]);
+        assert_eq!(kept.options.len(), 3);
+        // Our own vote, at once.
+        let (_, after, id, chosen) = m.set_poll_choices(GROUP, "mid.p", &[3, 1], 99).unwrap();
+        assert_eq!((id, chosen.as_slice()), (POLL, &[1, 3][..]));
+        assert_eq!(after.poll.unwrap().choices_of(ME), [1, 3]);
     }
 
     #[test]

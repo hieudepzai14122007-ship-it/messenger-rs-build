@@ -339,6 +339,11 @@ enum Action {
     AskUnsend(String),
     /// Ask before removing a message for us only.
     AskRemoveForMe(String),
+    /// Our new choices in the poll of this message.
+    VotePoll {
+        id: String,
+        options: Vec<i64>,
+    },
     Copy(String),
     /// Open the "Forward" dialog for this message.
     Forward(String),
@@ -603,6 +608,7 @@ impl App {
         let mut typed = false;
         let mut sticker = None;
         let mut need = None;
+        let mut new_poll = false;
         let mut spell_action = None;
         let composer_id = Id::unique(("composer", key));
         let mention_list = self.mention_keys(ui.ctx(), thread, composer_id);
@@ -639,6 +645,14 @@ impl App {
             voice::mic_icon(ui.painter(), mic.rect.center(), 17.0, p.accent);
             if mic.clicked() {
                 record = true;
+            }
+            // Polls: in groups that are not encrypted.
+            if thread.is_group && !thread.encrypted {
+                let button = voice::round_button(ui, p.field_bg, "Create a poll");
+                super::poll::poll_icon(ui.painter(), button.rect.center(), 16.0, p.accent);
+                if button.clicked() {
+                    new_poll = true;
+                }
             }
             let text_width =
                 (ui.available_width() - button_size.x - attach_size.x - 2.0 * gap).max(80.0);
@@ -863,6 +877,9 @@ impl App {
         }
         if pick {
             self.pick_files(key);
+        }
+        if new_poll {
+            self.poll_draft = Some(super::poll::PollDraft::new(key));
         }
         if record && let Err(e) = self.voice.start_recording(key) {
             tracing::warn!(error = %e, "could not start recording");
@@ -1781,6 +1798,7 @@ impl App {
                     editing: view.editing.as_ref().is_some_and(|(id, _)| *id == m.id),
                     my_reaction: my_reaction(m),
                     sender_picture: store.picture_of(thread.key, m.sender_id),
+                    people: store.receipts(thread.key),
                 };
                 let top = ui.cursor().top();
                 // Far outside the view and unchanged since it was last laid out: only
@@ -1961,6 +1979,11 @@ impl App {
                 Action::AskRemoveForMe(id) => {
                     self.view(key).confirm_remove = Some(Removal::ForMe(id));
                 }
+                Action::VotePoll { id, options } => self.send(UiCommand::VotePoll {
+                    thread: key,
+                    message_id: id,
+                    options,
+                }),
                 Action::Forward(id) => {
                     if let Some(m) = self.store.message(key, &id) {
                         let preview = quote_of(m).text;
@@ -2131,6 +2154,8 @@ struct MessageRow<'a> {
     my_reaction: Option<String>,
     /// The sender's profile picture (incoming messages).
     sender_picture: Option<&'a str>,
+    /// The people of the chat, for the names of who voted in a poll.
+    people: &'a [crate::model::ReadReceipt],
 }
 
 impl MessageRow<'_> {
@@ -2168,6 +2193,13 @@ impl MessageRow<'_> {
         }
         for r in &m.reactions {
             (r.actor_id, &r.emoji).hash(&mut h);
+        }
+        // A poll card's height depends on its texts.
+        if let Some(poll) = &m.poll {
+            poll.question.hash(&mut h);
+            for o in &poll.options {
+                o.text.hash(&mut h);
+            }
         }
         m.reply_to
             .as_ref()
@@ -2570,33 +2602,35 @@ impl MessageRow<'_> {
             .iter()
             .filter_map(|x| crate::mentions::byte_range(&m.text, x))
             .collect();
-        let text_galley: Option<Arc<Galley>> = (!m.text.is_empty()).then(|| {
-            if hits.is_empty() && mentions.is_empty() {
-                widgets::wrapped(
-                    ui,
-                    &m.text,
-                    FontId::proportional(14.5),
-                    text_color,
-                    inner_max,
-                )
-            } else {
-                let style = widgets::TextStyle {
-                    font: FontId::proportional(14.5),
-                    color: text_color,
-                    // Our own bubbles are blue: mentions stay white there.
-                    mention_color: if m.outgoing { text_color } else { p.accent },
-                };
-                widgets::wrapped_styled(
-                    ui,
-                    &m.text,
-                    &style,
-                    inner_max,
-                    &hits,
-                    self.current_match,
-                    &mentions,
-                )
-            }
-        });
+        // A poll's message text only names the poll: the card shows it.
+        let text_galley: Option<Arc<Galley>> =
+            (!m.text.is_empty() && m.poll.is_none()).then(|| {
+                if hits.is_empty() && mentions.is_empty() {
+                    widgets::wrapped(
+                        ui,
+                        &m.text,
+                        FontId::proportional(14.5),
+                        text_color,
+                        inner_max,
+                    )
+                } else {
+                    let style = widgets::TextStyle {
+                        font: FontId::proportional(14.5),
+                        color: text_color,
+                        // Our own bubbles are blue: mentions stay white there.
+                        mention_color: if m.outgoing { text_color } else { p.accent },
+                    };
+                    widgets::wrapped_styled(
+                        ui,
+                        &m.text,
+                        &style,
+                        inner_max,
+                        &hits,
+                        self.current_match,
+                        &mentions,
+                    )
+                }
+            });
         // Links with a preview: cards under the message (see `link_card`).
         let cards: Vec<&AttachmentSummary> = m
             .attachments
@@ -2605,7 +2639,8 @@ impl MessageRow<'_> {
             .collect();
         let text_urls = text::find_urls(&m.text);
         // A link typed in the text and shown as a card is not listed again.
-        let text_urls = if !cards.is_empty() && text_urls.len() <= cards.len() {
+        let text_urls = if m.poll.is_some() || (!cards.is_empty() && text_urls.len() <= cards.len())
+        {
             Vec::new()
         } else {
             text_urls
@@ -2677,6 +2712,11 @@ impl MessageRow<'_> {
             .iter()
             .map(|a| link_card::layout(ui, a, max_bubble_w, p))
             .collect();
+        // A poll: a card after everything else.
+        let poll_card = m
+            .poll
+            .as_ref()
+            .map(|poll| super::poll::layout(ui, poll, max_bubble_w, p));
         // Tiles: the visuals, then the link cards.
         let tile_sizes: Vec<egui::Vec2> = visuals
             .iter()
@@ -2689,6 +2729,7 @@ impl MessageRow<'_> {
                 media::tile_size(a, loaded, max_bubble_w)
             })
             .chain(card_layouts.iter().map(|c| c.size))
+            .chain(poll_card.iter().map(|c| c.size))
             .collect();
         let mut total_h = bubble_size.y;
         for (i, t) in tile_sizes.iter().enumerate() {
@@ -2787,6 +2828,26 @@ impl MessageRow<'_> {
                         if let Some(a) = self.menu_items(ui, true) {
                             action = Some(a);
                         }
+                    });
+                }
+            }
+            if let (Some(poll), Some(card), Some(r)) = (&m.poll, &poll_card, tile_rects.last()) {
+                let name_of = |id: i64| {
+                    self.people
+                        .iter()
+                        .find(|p| p.user_id == id)
+                        .map_or_else(|| "Someone".to_string(), |p| p.name.clone())
+                };
+                let look = super::poll::Look {
+                    me: self.me,
+                    name_of: &name_of,
+                    faded: m.pending || m.failed,
+                };
+                let id = Id::unique(("poll", &m.id));
+                if let Some(options) = super::poll::paint(ui, *r, card, poll, &look, id, p) {
+                    action = Some(Action::VotePoll {
+                        id: m.id.clone(),
+                        options,
                     });
                 }
             }

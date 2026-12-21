@@ -233,6 +233,99 @@ pub struct ChatMessage {
     pub unsent: bool,
     /// People @mentioned in the text.
     pub mentions: Vec<Mention>,
+    /// The poll this message started, shown as a card.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub poll: Option<Poll>,
+}
+
+/// A poll, as mautrix-meta keeps it with the message that started it.
+#[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Poll {
+    pub id: i64,
+    pub question: String,
+    pub options: Vec<PollOption>,
+    /// Each person's choices, by user id.
+    pub votes: std::collections::BTreeMap<i64, PollVote>,
+    /// The options and votes are complete (MX `PollFetched`): votes can be
+    /// counted, and cast.
+    pub fetched: bool,
+    /// When the options last changed (ms since the epoch).
+    pub updated_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub struct PollOption {
+    pub id: i64,
+    pub text: String,
+}
+
+/// Someone's choices in a poll: option ids, sorted, and when they chose.
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub struct PollVote {
+    pub options: Vec<i64>,
+    pub timestamp_ms: i64,
+}
+
+impl Poll {
+    /// How many people chose `option`.
+    pub fn count(&self, option: i64) -> usize {
+        self.votes
+            .values()
+            .filter(|v| v.options.contains(&option))
+            .count()
+    }
+
+    /// The options `user` chose.
+    pub fn choices_of(&self, user: i64) -> &[i64] {
+        self.votes.get(&user).map_or(&[], |v| v.options.as_slice())
+    }
+
+    /// The people who chose `option`.
+    pub fn voters(&self, option: i64) -> Vec<i64> {
+        self.votes
+            .iter()
+            .filter(|(_, v)| v.options.contains(&option))
+            .map(|(&id, _)| id)
+            .collect()
+    }
+}
+
+/// The longest a poll's question or option may be, in UTF-16 units
+/// (mautrix-meta `PollStartToMeta`).
+pub const POLL_TEXT_MAX: usize = 140;
+
+/// What is wrong with a new poll, as mautrix-meta `PollStartToMeta` checks
+/// it; `None` when it can be sent. Options are taken trimmed, and empty
+/// ones are left out first (they are the dialog's blank rows).
+pub fn poll_problem(question: &str, options: &[String]) -> Option<&'static str> {
+    let units = |s: &str| s.encode_utf16().count();
+    let question = question.trim();
+    if question.is_empty() {
+        return Some("Ask a question.");
+    }
+    if units(question) > POLL_TEXT_MAX {
+        return Some("The question is too long (140 characters at most).");
+    }
+    let options: Vec<&str> = options
+        .iter()
+        .map(|o| o.trim())
+        .filter(|o| !o.is_empty())
+        .collect();
+    if options.len() < 2 {
+        return Some("Add at least two options.");
+    }
+    if options.iter().any(|o| units(o) > POLL_TEXT_MAX) {
+        return Some("An option is too long (140 characters at most).");
+    }
+    if options
+        .iter()
+        .enumerate()
+        .any(|(i, o)| options[..i].contains(o))
+    {
+        return Some("Two options are the same.");
+    }
+    None
 }
 
 /// Someone @mentioned in a message: `len` characters of its text from `start`
@@ -362,6 +455,19 @@ pub enum UiCommand {
     Unsend {
         thread: ThreadKey,
         message_id: String,
+    },
+    /// Start a poll in a chat (not encrypted). Options are sent trimmed,
+    /// without the empty ones.
+    CreatePoll {
+        thread: ThreadKey,
+        question: String,
+        options: Vec<String>,
+    },
+    /// Our choices in a poll, in full (empty: none).
+    VotePoll {
+        thread: ThreadKey,
+        message_id: String,
+        options: Vec<i64>,
     },
     /// Remove a message from our own view of the chat; the others still
     /// see it. Not in encrypted chats.
@@ -614,4 +720,46 @@ pub fn new_otid() -> String {
         .unwrap_or(0);
     let rand_bits = (rand::random::<u32>() & 0x3f_ffff) as i64;
     ((ms << 22) | rand_bits).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn opts(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_poll_needs_a_question_and_two_different_options() {
+        assert_eq!(poll_problem("Lunch?", &opts(&["Pho", "Bun cha"])), None);
+        assert_eq!(
+            poll_problem("   ", &opts(&["Pho", "Bun cha"])),
+            Some("Ask a question.")
+        );
+        assert_eq!(
+            poll_problem("Lunch?", &opts(&["Pho", "  ", ""])),
+            Some("Add at least two options.")
+        );
+        assert_eq!(
+            poll_problem("Lunch?", &opts(&["Pho", " Pho "])),
+            Some("Two options are the same.")
+        );
+        // Empty rows are left out, not counted.
+        assert_eq!(poll_problem("Lunch?", &opts(&["Pho", "", "Com"])), None);
+    }
+
+    #[test]
+    fn poll_texts_are_measured_in_utf16_units() {
+        let at_max = "a".repeat(POLL_TEXT_MAX);
+        let over = "a".repeat(POLL_TEXT_MAX + 1);
+        assert_eq!(poll_problem(&at_max, &opts(&["x", "y"])), None);
+        assert!(poll_problem(&over, &opts(&["x", "y"])).is_some());
+        assert!(poll_problem("Q", &opts(&["x", &over])).is_some());
+        // An emoji is two UTF-16 units: 70 of them fill the limit.
+        let emoji = "😀".repeat(POLL_TEXT_MAX / 2);
+        assert_eq!(poll_problem(&emoji, &opts(&["x", "y"])), None);
+        let emoji_over = "😀".repeat(POLL_TEXT_MAX / 2 + 1);
+        assert!(poll_problem(&emoji_over, &opts(&["x", "y"])).is_some());
+    }
 }

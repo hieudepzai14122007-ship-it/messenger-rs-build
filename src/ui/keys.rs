@@ -90,6 +90,7 @@ impl App {
             || self.forward.is_some()
             || self.confirm_delete.is_some()
             || self.confirm_block.is_some()
+            || self.poll_draft.is_some()
             || self.group_confirm.is_some()
             || self.group_rename.is_some()
             || self.confirm_logout

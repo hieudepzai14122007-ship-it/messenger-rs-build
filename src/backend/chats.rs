@@ -9,7 +9,7 @@ use crate::proto::socket::now_ms;
 use crate::proto::table::LsInsertSearchResult;
 
 /// Shown when something needs the connection and there is none.
-const OFFLINE: &str = "Not connected to Messenger: try again once connected.";
+pub(super) const OFFLINE: &str = "Not connected to Messenger: try again once connected.";
 
 /// What came back from Messenger for a chat action.
 #[derive(Debug)]
@@ -38,6 +38,10 @@ pub(super) enum Done {
         result: Result<Vec<Person>, String>,
     },
     ChatStartFailed(String),
+    /// Messenger refused a new poll.
+    PollRefused(String),
+    /// A poll's loading ended (well or not): it may be asked for again.
+    PollLoaded(i64),
     GroupCreated {
         people: Vec<Person>,
         name: String,
@@ -448,6 +452,13 @@ impl Backend {
             Done::GroupCreated { result: Err(e), .. } => {
                 tracing::warn!(error = %e, "creating a group failed");
                 self.emit(UiEvent::Notice(format!("Could not create the group: {e}")));
+            }
+            Done::PollRefused(e) => {
+                tracing::warn!(error = %e, "creating a poll failed");
+                self.emit(UiEvent::Notice(format!("Could not create the poll: {e}")));
+            }
+            Done::PollLoaded(poll) => {
+                self.polls_loading.remove(&poll);
             }
             Done::ChatStartFailed(e) => {
                 tracing::warn!(error = %e, "starting the chat failed");

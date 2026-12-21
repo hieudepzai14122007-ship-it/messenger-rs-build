@@ -9,6 +9,7 @@ pub(crate) use encrypted::UNDECRYPTABLE_TEXT;
 mod history;
 mod mapper;
 mod media;
+mod polls;
 mod stickers;
 pub(crate) mod store;
 
@@ -289,6 +290,8 @@ struct Backend {
     updating: bool,
     /// The build already put in place (it runs from the next start).
     installed: u64,
+    /// Polls being loaded in full, by id.
+    polls_loading: std::collections::HashSet<i64>,
 }
 
 struct Session {
@@ -324,6 +327,7 @@ impl Backend {
             update: None,
             updating: false,
             installed: 0,
+            polls_loading: std::collections::HashSet::new(),
         }
     }
 
@@ -931,6 +935,16 @@ impl Backend {
                     }
                 });
             }
+            UiCommand::CreatePoll {
+                thread,
+                question,
+                options,
+            } => self.create_poll(thread, question, options),
+            UiCommand::VotePoll {
+                thread,
+                message_id,
+                options,
+            } => self.vote_poll(thread, message_id, options),
             UiCommand::DeleteForMe { thread, .. } if self.is_encrypted(thread) => {
                 // The UI does not offer it: there is no such request for
                 // encrypted chats in what is ported.
@@ -1403,6 +1417,7 @@ impl Backend {
                 if let Some(page) = page {
                     let evs = self.mapper.apply(&page);
                     self.emit_all(evs);
+                    self.load_polls();
                 }
                 let account = history::Account {
                     fbid: me,
@@ -1506,6 +1521,7 @@ impl Backend {
                 }
                 let evs = self.mapper.apply(&table);
                 self.emit_all(evs);
+                self.load_polls();
                 self.ask_unknown_people();
                 if !table.ls_delete_then_insert_thread.is_empty()
                     || !table.ls_update_or_insert_thread.is_empty()

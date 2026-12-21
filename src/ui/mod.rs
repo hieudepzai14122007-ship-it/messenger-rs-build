@@ -17,6 +17,7 @@ mod media;
 mod mention_pick;
 mod new_chat;
 mod pictures;
+mod poll;
 mod reactions;
 mod search;
 mod search_all;
@@ -90,6 +91,8 @@ pub struct App {
     confirm_delete: Option<ThreadKey>,
     /// A one-to-one chat waiting for the "block them?" confirmation.
     confirm_block: Option<ThreadKey>,
+    /// The "Create a poll" dialog, while open.
+    poll_draft: Option<poll::PollDraft>,
     /// A group change waiting for a yes.
     group_confirm: Option<group::Confirm>,
     /// The group name being typed in the details panel.
@@ -136,6 +139,7 @@ impl App {
             new_chat: None,
             confirm_delete: None,
             confirm_block: None,
+            poll_draft: None,
             group_confirm: None,
             group_rename: None,
             stickers: stickers::Shelf::default(),
@@ -195,6 +199,7 @@ impl App {
         self.new_chat = None;
         self.confirm_delete = None;
         self.confirm_block = None;
+        self.poll_draft = None;
         self.group_confirm = None;
         self.group_rename = None;
         self.stickers.clear();
@@ -421,6 +426,7 @@ impl eframe::App for App {
                     self.settings_dialog(&ctx);
                     self.delete_dialog(&ctx);
                     self.block_dialog(&ctx);
+                    self.poll_dialog(&ctx);
                     self.group_dialog(&ctx);
                     self.new_chat_dialog(&ctx);
                     self.forward_dialog(&ctx);
