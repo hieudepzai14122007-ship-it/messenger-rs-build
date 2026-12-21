@@ -31,8 +31,8 @@ use std::time::{Duration, Instant};
 use crate::model::{
     AttachmentKind, AttachmentSummary, ChatMessage, ConnState, DecodedAudio, DecodedImage,
     EncryptionState, ImageKey, LIKE_STICKER_ID, MediaSource, Person, Poll, PollOption, PollVote,
-    Reaction, ReadReceipt, ReplyTo, Sticker, StickerPack, ThreadKey, ThreadSummary, UiCommand,
-    UiEvent,
+    Presence, Reaction, ReadReceipt, ReplyTo, Sticker, StickerPack, ThreadKey, ThreadSummary,
+    UiCommand, UiEvent,
 };
 
 /// The chat whose latest message follows a voice message.
@@ -74,6 +74,14 @@ enum Lang {
     Vi,
     En,
 }
+
+/// Who shows as active in the demo: (chat, minutes since they were active;
+/// 0 for active now).
+const DEMO_ACTIVE: &[(&str, i64)] = &[
+    ("Nguyễn Thị Hằng", 0),
+    ("Sarah Johnson", 0),
+    ("Lê Hoàng Phúc", 12),
+];
 
 struct DemoThread {
     summary: ThreadSummary,
@@ -182,6 +190,27 @@ impl Demo {
                 Err(RecvTimeoutError::Disconnected) => return,
             }
             self.fire_due_timers();
+        }
+    }
+
+    /// The people in `DEMO_ACTIVE`, as Messenger's presence rows would say.
+    fn demo_presence(&self) -> UiEvent {
+        let now = now_ms();
+        let people = DEMO_ACTIVE
+            .iter()
+            .filter_map(|&(name, minutes)| {
+                let t = self.threads.iter().find(|t| t.summary.name == name)?;
+                let last_active_ms = now - minutes * 60_000;
+                Some(Presence {
+                    user_id: t.summary.key,
+                    last_active_ms,
+                    active_until_ms: if minutes == 0 { now + 3_600_000 } else { 0 },
+                })
+            })
+            .collect();
+        UiEvent::Presence {
+            clear: true,
+            people,
         }
     }
 
@@ -849,6 +878,7 @@ impl Demo {
                     self.emit(UiEvent::Notice(
                         "Demo mode: all chats and people here are made up.".into(),
                     ));
+                    self.emit(self.demo_presence());
                     let delay = self.incoming_delay();
                     self.after(delay, Action::Incoming);
                 }

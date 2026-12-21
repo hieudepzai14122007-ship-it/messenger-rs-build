@@ -16,7 +16,7 @@ use super::voice::{self, Voice};
 use super::{App, emoji, fonts, link_card, reactions, text, theme, widgets};
 use crate::model::{
     AttachmentKind, AttachmentSummary, ChatMessage, EncryptionState, HistoryState, ImageKey,
-    PastedImage, ReadReceipt, ReplyTo, ThreadKey, ThreadSummary, UiCommand,
+    PastedImage, Presence, ReadReceipt, ReplyTo, ThreadKey, ThreadSummary, UiCommand,
 };
 
 /// Most files sent at once (picker or drop).
@@ -513,7 +513,15 @@ impl App {
                     .fill(p.bg)
                     .inner_margin(Margin::symmetric(16, 10)),
             )
-            .show(ui, |ui| header_ui(ui, &thread, self.info_open))
+            .show(ui, |ui| {
+                let presence = self
+                    .desktop
+                    .prefs
+                    .show_active
+                    .then(|| self.store.presence_in(&thread))
+                    .flatten();
+                header_ui(ui, &thread, presence, self.info_open)
+            })
             .inner;
         match header {
             HeaderClick::Search => self.view(key).open_search(),
@@ -2035,9 +2043,15 @@ enum HeaderClick {
     Info,
 }
 
-/// The chat's name and kind, the search and info buttons. `info_open`: the
-/// details panel is shown (its button is highlighted).
-fn header_ui(ui: &mut egui::Ui, thread: &ThreadSummary, info_open: bool) -> HeaderClick {
+/// The chat's name and kind (or when the other person was last active), the
+/// search and info buttons. `info_open`: the details panel is shown (its
+/// button is highlighted).
+fn header_ui(
+    ui: &mut egui::Ui,
+    thread: &ThreadSummary,
+    presence: Option<Presence>,
+    info_open: bool,
+) -> HeaderClick {
     let p = theme::palette(ui.ctx());
     let mut click = HeaderClick::None;
     ui.horizontal(|ui| {
@@ -2050,6 +2064,15 @@ fn header_ui(ui: &mut egui::Ui, thread: &ThreadSummary, info_open: bool) -> Head
             thread.key,
             thread.picture_url.as_deref(),
         );
+        let now = text::now_ms();
+        if presence.is_some_and(|a| a.active_now(now)) {
+            widgets::active_dot(ui.painter(), rect.center(), 20.0, p.bg, p.ok);
+        }
+        // "Active 5m ago" changes by itself: look again in a minute.
+        if presence.is_some() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs(60));
+        }
         let mut info = avatar
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .clicked();
@@ -2069,10 +2092,13 @@ fn header_ui(ui: &mut egui::Ui, thread: &ThreadSummary, info_open: bool) -> Head
             info |= name
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .clicked();
+            let active = presence.and_then(|a| a.line(now));
             let subtitle = if thread.encrypted {
                 "End-to-end encrypted"
             } else if thread.is_group {
                 "Group chat"
+            } else if let Some(line) = &active {
+                line
             } else {
                 "Messenger"
             };

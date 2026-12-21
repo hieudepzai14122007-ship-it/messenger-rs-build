@@ -4,8 +4,8 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::model::{
-    AttachmentKind, AttachmentSummary, ChatMessage, Mention, Person, Poll, ReadReceipt, ReplyTo,
-    ThreadKey, ThreadSummary, UiEvent,
+    AttachmentKind, AttachmentSummary, ChatMessage, Mention, Person, Poll, Presence, ReadReceipt,
+    ReplyTo, ThreadKey, ThreadSummary, UiEvent,
 };
 use crate::proto::table::{LsTable, PollData, PollEventType, WrappedMessage};
 
@@ -949,6 +949,9 @@ impl Mapper {
                 row.summary.blocked = blocked;
                 changed_threads.insert(v.thread_key);
             }
+        }
+        if let Some(e) = presence_event(t) {
+            events.push(e);
         }
         for m in &t.ls_update_thread_mute_setting {
             if let Some(row) = self.threads.get_mut(&m.thread_key) {
@@ -2040,6 +2043,33 @@ impl Mapper {
 
 /// An empty message that attachments or reactions can hang on until its row arrives
 /// (timestamp 0: never shown).
+/// Who is active, from the table's presence rows. Neither messagix nor
+/// mautrix-meta reads these rows, so only what the field names say is used:
+/// `status` is logged, not guessed at.
+fn presence_event(t: &LsTable) -> Option<UiEvent> {
+    let clear = t
+        .ls_truncate_presence_database
+        .iter()
+        .any(|r| r.should_truncate);
+    let rows = &t.ls_delete_then_insert_contact_presence;
+    if !clear && rows.is_empty() {
+        return None;
+    }
+    let people = rows
+        .iter()
+        .filter(|r| r.contact_id != 0)
+        .map(|r| {
+            tracing::debug!(status = r.status, "presence row");
+            Presence {
+                user_id: r.contact_id,
+                last_active_ms: r.last_active_timestamp_ms,
+                active_until_ms: r.expiration_timestamp_ms,
+            }
+        })
+        .collect();
+    Some(UiEvent::Presence { clear, people })
+}
+
 fn placeholder(thread: ThreadKey, id: &str) -> ChatMessage {
     ChatMessage {
         id: id.to_string(),
@@ -3349,6 +3379,54 @@ mod tests {
         t.ls_change_viewer_status[0].thread_key = GROUP;
         m.apply(&t);
         assert!(!m.thread(GROUP).unwrap().blocked);
+    }
+
+    #[test]
+    fn presence_rows_say_who_is_active() {
+        let mut m = Mapper::new(ME);
+        assert!(
+            !m.apply(&LsTable::default())
+                .iter()
+                .any(|e| matches!(e, UiEvent::Presence { .. }))
+        );
+        let mut t = LsTable::default();
+        t.ls_delete_then_insert_contact_presence
+            .push(LsDeleteThenInsertContactPresence {
+                contact_id: BOB,
+                status: 2,
+                last_active_timestamp_ms: 1_000,
+                expiration_timestamp_ms: 2_000,
+                ..Default::default()
+            });
+        t.ls_delete_then_insert_contact_presence
+            .push(LsDeleteThenInsertContactPresence::default());
+        let ev = m.apply(&t);
+        let people = ev.iter().find_map(|e| match e {
+            UiEvent::Presence { clear, people } => Some((*clear, people.clone())),
+            _ => None,
+        });
+        assert_eq!(
+            people,
+            Some((
+                false,
+                vec![Presence {
+                    user_id: BOB,
+                    last_active_ms: 1_000,
+                    active_until_ms: 2_000,
+                }]
+            )),
+            "a row without a contact is skipped"
+        );
+        let mut t = LsTable::default();
+        t.ls_truncate_presence_database
+            .push(LsTruncatePresenceDatabase {
+                should_truncate: true,
+                ..Default::default()
+            });
+        assert!(m.apply(&t).iter().any(|e| matches!(
+            e,
+            UiEvent::Presence { clear: true, people } if people.is_empty()
+        )));
     }
 
     #[test]

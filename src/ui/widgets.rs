@@ -37,6 +37,15 @@ pub fn avatar(
     );
 }
 
+/// The green "active now" dot on the lower right of an avatar of `radius`,
+/// ringed with `ring` (the colour behind the avatar).
+pub fn active_dot(painter: &Painter, center: Pos2, radius: f32, ring: Color32, green: Color32) {
+    let dot = (radius * 0.28).max(4.0);
+    let at = center + vec2(1.0, 1.0) * (radius * std::f32::consts::FRAC_1_SQRT_2);
+    painter.circle_filled(at, dot + 2.0, ring);
+    painter.circle_filled(at, dot, green);
+}
+
 /// A small padlock, `size` points tall, centred on `center`.
 pub fn lock_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
     let body = Rect::from_center_size(

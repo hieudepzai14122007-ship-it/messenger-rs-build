@@ -104,6 +104,8 @@ impl App {
                         ui.add_space(14.0);
                         self.notifications_section(ui, &p);
                         ui.add_space(14.0);
+                        self.active_section(ui, &p);
+                        ui.add_space(14.0);
                         self.background_section(ui, &p);
                         ui.add_space(14.0);
                         self.updates_section(ui, &p);
@@ -284,6 +286,19 @@ impl App {
         hint(
             ui,
             "Muted chats and the chat you're reading never notify.",
+            p.text_weak,
+        );
+    }
+
+    fn active_section(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
+        section(ui, "Active status", p.text);
+        ui.checkbox(
+            &mut self.desktop.prefs.show_active,
+            "Show when people are active",
+        );
+        hint(
+            ui,
+            "Who can see that you're active is set in Messenger's own settings.",
             p.text_weak,
         );
     }

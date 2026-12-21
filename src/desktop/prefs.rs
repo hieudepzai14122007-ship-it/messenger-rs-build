@@ -35,6 +35,8 @@ pub struct Prefs {
     pub spell_vietnamese: bool,
     /// Words added with "Add to dictionary".
     pub dictionary: Vec<String>,
+    /// Show who is active (a green dot, "Active 5m ago").
+    pub show_active: bool,
 }
 
 /// Which chats the list shows.
@@ -76,6 +78,7 @@ impl Default for Prefs {
             spell_english: true,
             spell_vietnamese: true,
             dictionary: Vec::new(),
+            show_active: true,
         }
     }
 }
@@ -207,6 +210,7 @@ mod tests {
             spell_english: true,
             spell_vietnamese: false,
             dictionary: vec!["Coucou".into()],
+            show_active: false,
         };
         let json = serde_json::to_vec(&p).unwrap();
         assert_eq!(Prefs::from_json(&json), p);

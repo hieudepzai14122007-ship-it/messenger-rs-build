@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use crate::model::{ChatMessage, ReadReceipt, ThreadKey, ThreadSummary};
+use crate::model::{ChatMessage, Presence, ReadReceipt, ThreadKey, ThreadSummary};
 
 /// A typing indicator goes away this long after the last "typing" from the server
 /// (it repeats them every ~3 s while someone types).
@@ -43,6 +43,8 @@ pub struct Store {
     /// The other people's read positions, per chat.
     receipts: HashMap<ThreadKey, Vec<ReadReceipt>>,
     typing: HashMap<ThreadKey, Vec<Typist>>,
+    /// When people were last on Messenger, by user id.
+    presence: HashMap<i64, Presence>,
 }
 
 impl Store {
@@ -139,6 +141,25 @@ impl Store {
                 .filter(|t| !t.is_group && t.key == user_id)
                 .and_then(|t| t.picture_url.as_deref())
         })
+    }
+
+    pub fn set_presence(&mut self, clear: bool, people: Vec<Presence>) {
+        if clear {
+            self.presence.clear();
+        }
+        for p in people {
+            self.presence.insert(p.user_id, p);
+        }
+    }
+
+    /// The other person's presence in a one-to-one chat (whose key is their
+    /// user id). Nothing for groups, nor for encrypted chats, whose WhatsApp
+    /// presence isn't asked for (mautrix-meta doesn't either).
+    pub fn presence_in(&self, thread: &ThreadSummary) -> Option<Presence> {
+        if thread.is_group || thread.encrypted {
+            return None;
+        }
+        self.presence.get(&thread.key).copied()
     }
 
     pub fn set_typing(&mut self, thread: ThreadKey, user_id: i64, name: String, typing: bool) {

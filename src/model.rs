@@ -671,6 +671,53 @@ pub enum UiEvent {
     ChatStarted(ThreadKey),
     /// Drafts kept from the last run.
     Drafts(Vec<(ThreadKey, String)>),
+    /// When people were last on Messenger. `clear`: forget what was known
+    /// first (Messenger emptied its presence list).
+    Presence {
+        clear: bool,
+        people: Vec<Presence>,
+    },
+}
+
+/// How long "Active Xm ago" is shown: after a day, nothing is.
+pub const ACTIVE_SHOWN_FOR_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// When someone was last on Messenger, from its presence rows
+/// (`LSDeleteThenInsertContactPresence`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Presence {
+    pub user_id: i64,
+    /// `last_active_timestamp_ms`; 0 when unknown.
+    pub last_active_ms: i64,
+    /// `expiration_timestamp_ms`: they count as active until then.
+    pub active_until_ms: i64,
+}
+
+impl Presence {
+    pub fn active_now(&self, now_ms: i64) -> bool {
+        self.active_until_ms > now_ms
+    }
+
+    /// "Active now", "Active 5m ago", "Active 3h ago", or nothing when it's
+    /// unknown or more than a day ago.
+    pub fn line(&self, now_ms: i64) -> Option<String> {
+        if self.active_now(now_ms) {
+            return Some("Active now".into());
+        }
+        if self.last_active_ms <= 0 {
+            return None;
+        }
+        let ago = (now_ms - self.last_active_ms).max(0);
+        if ago >= ACTIVE_SHOWN_FOR_MS {
+            return None;
+        }
+        let minutes = (ago / 60_000).max(1);
+        Some(if minutes < 60 {
+            format!("Active {minutes}m ago")
+        } else {
+            format!("Active {}h ago", minutes / 60)
+        })
+    }
 }
 
 /// Someone found by a people search.
@@ -747,6 +794,34 @@ mod tests {
         );
         // Empty rows are left out, not counted.
         assert_eq!(poll_problem("Lunch?", &opts(&["Pho", "", "Com"])), None);
+    }
+
+    #[test]
+    fn presence_says_active_now_then_how_long_ago() {
+        let now = 10 * ACTIVE_SHOWN_FOR_MS;
+        let p = |last: i64, until: i64| Presence {
+            user_id: 1,
+            last_active_ms: last,
+            active_until_ms: until,
+        };
+        assert_eq!(p(now, now + 1).line(now).as_deref(), Some("Active now"));
+        assert!(p(now, now + 1).active_now(now));
+        assert!(!p(now, now).active_now(now));
+        // Just gone: never "0m".
+        assert_eq!(
+            p(now - 5_000, 0).line(now).as_deref(),
+            Some("Active 1m ago")
+        );
+        assert_eq!(
+            p(now - 12 * 60_000, now - 60_000).line(now).as_deref(),
+            Some("Active 12m ago")
+        );
+        assert_eq!(
+            p(now - 3 * 3_600_000 - 1, 0).line(now).as_deref(),
+            Some("Active 3h ago")
+        );
+        assert_eq!(p(now - ACTIVE_SHOWN_FOR_MS, 0).line(now), None);
+        assert_eq!(p(0, 0).line(now), None);
     }
 
     #[test]

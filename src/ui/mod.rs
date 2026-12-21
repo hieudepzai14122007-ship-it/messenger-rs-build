@@ -298,6 +298,7 @@ impl App {
                 }
                 self.voice.loaded(source, result);
             }
+            UiEvent::Presence { clear, people } => self.store.set_presence(clear, people),
             UiEvent::Typing {
                 thread,
                 user_id,
