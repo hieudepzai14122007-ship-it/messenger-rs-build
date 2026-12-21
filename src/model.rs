@@ -32,6 +32,10 @@ pub struct ThreadSummary {
     /// Messages up to this time (ms since the epoch) are read by us.
     #[serde(default)]
     pub read_watermark_ms: i64,
+    /// One-to-one chats: we blocked this person, so neither can message the
+    /// other.
+    #[serde(default)]
+    pub blocked: bool,
 }
 
 impl ThreadSummary {
@@ -229,6 +233,99 @@ pub struct ChatMessage {
     pub unsent: bool,
     /// People @mentioned in the text.
     pub mentions: Vec<Mention>,
+    /// The poll this message started, shown as a card.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub poll: Option<Poll>,
+}
+
+/// A poll, as mautrix-meta keeps it with the message that started it.
+#[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Poll {
+    pub id: i64,
+    pub question: String,
+    pub options: Vec<PollOption>,
+    /// Each person's choices, by user id.
+    pub votes: std::collections::BTreeMap<i64, PollVote>,
+    /// The options and votes are complete (MX `PollFetched`): votes can be
+    /// counted, and cast.
+    pub fetched: bool,
+    /// When the options last changed (ms since the epoch).
+    pub updated_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub struct PollOption {
+    pub id: i64,
+    pub text: String,
+}
+
+/// Someone's choices in a poll: option ids, sorted, and when they chose.
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub struct PollVote {
+    pub options: Vec<i64>,
+    pub timestamp_ms: i64,
+}
+
+impl Poll {
+    /// How many people chose `option`.
+    pub fn count(&self, option: i64) -> usize {
+        self.votes
+            .values()
+            .filter(|v| v.options.contains(&option))
+            .count()
+    }
+
+    /// The options `user` chose.
+    pub fn choices_of(&self, user: i64) -> &[i64] {
+        self.votes.get(&user).map_or(&[], |v| v.options.as_slice())
+    }
+
+    /// The people who chose `option`.
+    pub fn voters(&self, option: i64) -> Vec<i64> {
+        self.votes
+            .iter()
+            .filter(|(_, v)| v.options.contains(&option))
+            .map(|(&id, _)| id)
+            .collect()
+    }
+}
+
+/// The longest a poll's question or option may be, in UTF-16 units
+/// (mautrix-meta `PollStartToMeta`).
+pub const POLL_TEXT_MAX: usize = 140;
+
+/// What is wrong with a new poll, as mautrix-meta `PollStartToMeta` checks
+/// it; `None` when it can be sent. Options are taken trimmed, and empty
+/// ones are left out first (they are the dialog's blank rows).
+pub fn poll_problem(question: &str, options: &[String]) -> Option<&'static str> {
+    let units = |s: &str| s.encode_utf16().count();
+    let question = question.trim();
+    if question.is_empty() {
+        return Some("Ask a question.");
+    }
+    if units(question) > POLL_TEXT_MAX {
+        return Some("The question is too long (140 characters at most).");
+    }
+    let options: Vec<&str> = options
+        .iter()
+        .map(|o| o.trim())
+        .filter(|o| !o.is_empty())
+        .collect();
+    if options.len() < 2 {
+        return Some("Add at least two options.");
+    }
+    if options.iter().any(|o| units(o) > POLL_TEXT_MAX) {
+        return Some("An option is too long (140 characters at most).");
+    }
+    if options
+        .iter()
+        .enumerate()
+        .any(|(i, o)| options[..i].contains(o))
+    {
+        return Some("Two options are the same.");
+    }
+    None
 }
 
 /// Someone @mentioned in a message: `len` characters of its text from `start`
@@ -359,6 +456,25 @@ pub enum UiCommand {
         thread: ThreadKey,
         message_id: String,
     },
+    /// Start a poll in a chat (not encrypted). Options are sent trimmed,
+    /// without the empty ones.
+    CreatePoll {
+        thread: ThreadKey,
+        question: String,
+        options: Vec<String>,
+    },
+    /// Our choices in a poll, in full (empty: none).
+    VotePoll {
+        thread: ThreadKey,
+        message_id: String,
+        options: Vec<i64>,
+    },
+    /// Remove a message from our own view of the chat; the others still
+    /// see it. Not in encrypted chats.
+    DeleteForMe {
+        thread: ThreadKey,
+        message_id: String,
+    },
     /// Change the text of one of our messages.
     Edit {
         thread: ThreadKey,
@@ -387,6 +503,11 @@ pub enum UiCommand {
     Mute {
         thread: ThreadKey,
         until_ms: i64,
+    },
+    /// Block (or unblock) the person in a one-to-one chat.
+    SetBlocked {
+        thread: ThreadKey,
+        blocked: bool,
     },
     /// Show a chat as unread again. Messenger has no way to say this, so it
     /// stays on this computer, until the chat is opened.
@@ -433,6 +554,12 @@ pub enum UiCommand {
     /// Load the stickers in a pack; answered with `StickerPackLoaded`.
     LoadStickerPack {
         id: String,
+    },
+    /// Make a group with these people (2 or more), named `name` if it is not
+    /// empty; answered with `ChatStarted`.
+    CreateGroup {
+        people: Vec<Person>,
+        name: String,
     },
     /// Find people to start a chat with; answered with `PeopleFound`.
     SearchPeople {
@@ -544,6 +671,53 @@ pub enum UiEvent {
     ChatStarted(ThreadKey),
     /// Drafts kept from the last run.
     Drafts(Vec<(ThreadKey, String)>),
+    /// When people were last on Messenger. `clear`: forget what was known
+    /// first (Messenger emptied its presence list).
+    Presence {
+        clear: bool,
+        people: Vec<Presence>,
+    },
+}
+
+/// How long "Active Xm ago" is shown: after a day, nothing is.
+pub const ACTIVE_SHOWN_FOR_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// When someone was last on Messenger, from its presence rows
+/// (`LSDeleteThenInsertContactPresence`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Presence {
+    pub user_id: i64,
+    /// `last_active_timestamp_ms`; 0 when unknown.
+    pub last_active_ms: i64,
+    /// `expiration_timestamp_ms`: they count as active until then.
+    pub active_until_ms: i64,
+}
+
+impl Presence {
+    pub fn active_now(&self, now_ms: i64) -> bool {
+        self.active_until_ms > now_ms
+    }
+
+    /// "Active now", "Active 5m ago", "Active 3h ago", or nothing when it's
+    /// unknown or more than a day ago.
+    pub fn line(&self, now_ms: i64) -> Option<String> {
+        if self.active_now(now_ms) {
+            return Some("Active now".into());
+        }
+        if self.last_active_ms <= 0 {
+            return None;
+        }
+        let ago = (now_ms - self.last_active_ms).max(0);
+        if ago >= ACTIVE_SHOWN_FOR_MS {
+            return None;
+        }
+        let minutes = (ago / 60_000).max(1);
+        Some(if minutes < 60 {
+            format!("Active {minutes}m ago")
+        } else {
+            format!("Active {}h ago", minutes / 60)
+        })
+    }
 }
 
 /// Someone found by a people search.
@@ -593,4 +767,74 @@ pub fn new_otid() -> String {
         .unwrap_or(0);
     let rand_bits = (rand::random::<u32>() & 0x3f_ffff) as i64;
     ((ms << 22) | rand_bits).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn opts(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_poll_needs_a_question_and_two_different_options() {
+        assert_eq!(poll_problem("Lunch?", &opts(&["Pho", "Bun cha"])), None);
+        assert_eq!(
+            poll_problem("   ", &opts(&["Pho", "Bun cha"])),
+            Some("Ask a question.")
+        );
+        assert_eq!(
+            poll_problem("Lunch?", &opts(&["Pho", "  ", ""])),
+            Some("Add at least two options.")
+        );
+        assert_eq!(
+            poll_problem("Lunch?", &opts(&["Pho", " Pho "])),
+            Some("Two options are the same.")
+        );
+        // Empty rows are left out, not counted.
+        assert_eq!(poll_problem("Lunch?", &opts(&["Pho", "", "Com"])), None);
+    }
+
+    #[test]
+    fn presence_says_active_now_then_how_long_ago() {
+        let now = 10 * ACTIVE_SHOWN_FOR_MS;
+        let p = |last: i64, until: i64| Presence {
+            user_id: 1,
+            last_active_ms: last,
+            active_until_ms: until,
+        };
+        assert_eq!(p(now, now + 1).line(now).as_deref(), Some("Active now"));
+        assert!(p(now, now + 1).active_now(now));
+        assert!(!p(now, now).active_now(now));
+        // Just gone: never "0m".
+        assert_eq!(
+            p(now - 5_000, 0).line(now).as_deref(),
+            Some("Active 1m ago")
+        );
+        assert_eq!(
+            p(now - 12 * 60_000, now - 60_000).line(now).as_deref(),
+            Some("Active 12m ago")
+        );
+        assert_eq!(
+            p(now - 3 * 3_600_000 - 1, 0).line(now).as_deref(),
+            Some("Active 3h ago")
+        );
+        assert_eq!(p(now - ACTIVE_SHOWN_FOR_MS, 0).line(now), None);
+        assert_eq!(p(0, 0).line(now), None);
+    }
+
+    #[test]
+    fn poll_texts_are_measured_in_utf16_units() {
+        let at_max = "a".repeat(POLL_TEXT_MAX);
+        let over = "a".repeat(POLL_TEXT_MAX + 1);
+        assert_eq!(poll_problem(&at_max, &opts(&["x", "y"])), None);
+        assert!(poll_problem(&over, &opts(&["x", "y"])).is_some());
+        assert!(poll_problem("Q", &opts(&["x", &over])).is_some());
+        // An emoji is two UTF-16 units: 70 of them fill the limit.
+        let emoji = "😀".repeat(POLL_TEXT_MAX / 2);
+        assert_eq!(poll_problem(&emoji, &opts(&["x", "y"])), None);
+        let emoji_over = "😀".repeat(POLL_TEXT_MAX / 2 + 1);
+        assert!(poll_problem(&emoji_over, &opts(&["x", "y"])).is_some());
+    }
 }

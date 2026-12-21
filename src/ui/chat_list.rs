@@ -235,6 +235,18 @@ impl App {
             t.key,
             t.picture_url.as_deref(),
         );
+        if self.desktop.prefs.show_active
+            && self.store.presence_in(t).is_some_and(|a| a.active_now(now))
+        {
+            let ring = if selected {
+                p.row_selected
+            } else if response.hovered() {
+                p.row_hover
+            } else {
+                p.sidebar_bg
+            };
+            widgets::active_dot(&painter, avatar_center, AVATAR_RADIUS, ring, p.ok);
+        }
 
         let text_left = avatar_center.x + AVATAR_RADIUS + 12.0;
         let right = bg_rect.right() - 12.0;

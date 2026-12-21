@@ -9,6 +9,7 @@ pub(crate) use encrypted::UNDECRYPTABLE_TEXT;
 mod history;
 mod mapper;
 mod media;
+mod polls;
 mod stickers;
 pub(crate) mod store;
 
@@ -289,6 +290,8 @@ struct Backend {
     updating: bool,
     /// The build already put in place (it runs from the next start).
     installed: u64,
+    /// Polls being loaded in full, by id.
+    polls_loading: std::collections::HashSet<i64>,
 }
 
 struct Session {
@@ -324,6 +327,7 @@ impl Backend {
             update: None,
             updating: false,
             installed: 0,
+            polls_loading: std::collections::HashSet::new(),
         }
     }
 
@@ -819,6 +823,7 @@ impl Backend {
             UiCommand::MarkRead { thread } => self.mark_read(thread),
             UiCommand::MarkUnread { thread } => self.mark_unread(thread),
             UiCommand::Mute { thread, until_ms } => self.mute(thread, until_ms),
+            UiCommand::SetBlocked { thread, blocked } => self.set_blocked(thread, blocked),
             UiCommand::DeleteThread { thread } => self.delete_thread(thread),
             UiCommand::AcceptRequest { thread } => self.accept_request(thread),
             UiCommand::RenameGroup { thread, name } => {
@@ -841,6 +846,7 @@ impl Backend {
             UiCommand::LoadStickerPack { id } => self.load_sticker_pack(id),
             UiCommand::SearchPeople { query } => self.search_people(query),
             UiCommand::StartChat { person } => self.start_chat(person),
+            UiCommand::CreateGroup { people, name } => self.create_group(people, name),
             UiCommand::SetDraft { thread, text } => self.set_draft(thread, text),
             UiCommand::LoadOlder { thread } => {
                 if self.is_encrypted(thread) {
@@ -929,6 +935,22 @@ impl Backend {
                     }
                 });
             }
+            UiCommand::CreatePoll {
+                thread,
+                question,
+                options,
+            } => self.create_poll(thread, question, options),
+            UiCommand::VotePoll {
+                thread,
+                message_id,
+                options,
+            } => self.vote_poll(thread, message_id, options),
+            UiCommand::DeleteForMe { thread, .. } if self.is_encrypted(thread) => {
+                // The UI does not offer it: there is no such request for
+                // encrypted chats in what is ported.
+                tracing::warn!(thread, "delete for me asked in an encrypted chat");
+            }
+            UiCommand::DeleteForMe { thread, message_id } => self.delete_for_me(thread, message_id),
             UiCommand::Edit {
                 thread,
                 message_id,
@@ -1395,6 +1417,7 @@ impl Backend {
                 if let Some(page) = page {
                     let evs = self.mapper.apply(&page);
                     self.emit_all(evs);
+                    self.load_polls();
                 }
                 let account = history::Account {
                     fbid: me,
@@ -1498,6 +1521,7 @@ impl Backend {
                 }
                 let evs = self.mapper.apply(&table);
                 self.emit_all(evs);
+                self.load_polls();
                 self.ask_unknown_people();
                 if !table.ls_delete_then_insert_thread.is_empty()
                     || !table.ls_update_or_insert_thread.is_empty()

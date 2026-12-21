@@ -37,6 +37,15 @@ pub fn avatar(
     );
 }
 
+/// The green "active now" dot on the lower right of an avatar of `radius`,
+/// ringed with `ring` (the colour behind the avatar).
+pub fn active_dot(painter: &Painter, center: Pos2, radius: f32, ring: Color32, green: Color32) {
+    let dot = (radius * 0.28).max(4.0);
+    let at = center + vec2(1.0, 1.0) * (radius * std::f32::consts::FRAC_1_SQRT_2);
+    painter.circle_filled(at, dot + 2.0, ring);
+    painter.circle_filled(at, dot, green);
+}
+
 /// A small padlock, `size` points tall, centred on `center`.
 pub fn lock_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
     let body = Rect::from_center_size(
@@ -414,6 +423,29 @@ pub fn gear_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
         let a = std::f32::consts::TAU * i as f32 / 8.0;
         let dir = vec2(a.cos(), a.sin());
         painter.line_segment([center + dir * r * 0.6, center + dir * r * 0.98], tooth);
+    }
+}
+
+/// Two people side by side (a group), `size` points across.
+pub fn people_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    let r = size / 2.0;
+    let stroke = Stroke::new(size * 0.09, color);
+    // The one behind, at the right, then the one in front, at the left.
+    for (dx, scale) in [(r * 0.32, 0.8), (-r * 0.22, 1.0)] {
+        let head = center + vec2(dx, -r * 0.28 * scale);
+        painter.circle_stroke(head, r * 0.24 * scale, stroke);
+        let w = r * 0.42 * scale;
+        let top = head.y + r * 0.34 * scale;
+        let bottom = center.y + r * 0.48;
+        let shoulders = [
+            pos2(head.x - w, bottom),
+            pos2(head.x - w, top + w * 0.5),
+            pos2(head.x - w * 0.5, top),
+            pos2(head.x + w * 0.5, top),
+            pos2(head.x + w, top + w * 0.5),
+            pos2(head.x + w, bottom),
+        ];
+        painter.add(egui::Shape::line(shoulders.to_vec(), stroke));
     }
 }
 

@@ -508,6 +508,7 @@ mod tests {
             muted_until_ms,
             request: false,
             read_watermark_ms: 0,
+            blocked: false,
         }
     }
 

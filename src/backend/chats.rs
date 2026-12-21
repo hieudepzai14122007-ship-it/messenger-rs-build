@@ -9,7 +9,7 @@ use crate::proto::socket::now_ms;
 use crate::proto::table::LsInsertSearchResult;
 
 /// Shown when something needs the connection and there is none.
-const OFFLINE: &str = "Not connected to Messenger: try again once connected.";
+pub(super) const OFFLINE: &str = "Not connected to Messenger: try again once connected.";
 
 /// What came back from Messenger for a chat action.
 #[derive(Debug)]
@@ -24,6 +24,11 @@ pub(super) enum Done {
         thread: ThreadKey,
         result: Result<(), String>,
     },
+    Blocked {
+        thread: ThreadKey,
+        blocked: bool,
+        result: Result<(), String>,
+    },
     Accepted {
         thread: ThreadKey,
         result: Result<(), String>,
@@ -33,6 +38,15 @@ pub(super) enum Done {
         result: Result<Vec<Person>, String>,
     },
     ChatStartFailed(String),
+    /// Messenger refused a new poll.
+    PollRefused(String),
+    /// A poll's loading ended (well or not): it may be asked for again.
+    PollLoaded(i64),
+    GroupCreated {
+        people: Vec<Person>,
+        name: String,
+        result: Result<ThreadKey, String>,
+    },
     Group {
         thread: ThreadKey,
         change: GroupChange,
@@ -113,6 +127,35 @@ impl Backend {
         });
     }
 
+    /// Block or unblock the person in a one-to-one chat (MX
+    /// `HandleMatrixBlockUser`). It shows at once and is put back if
+    /// Messenger refuses.
+    pub(super) fn set_blocked(&mut self, thread: ThreadKey, blocked: bool) {
+        let Some(client) = self.client().cloned() else {
+            return self.emit(UiEvent::Notice(OFFLINE.into()));
+        };
+        let Some(user) = self.mapper.other_person(thread) else {
+            return self.emit(UiEvent::Notice(
+                "Only the person in a one-to-one chat can be blocked.".into(),
+            ));
+        };
+        if let Some(ev) = self.mapper.set_blocked(thread, blocked) {
+            self.emit(ev);
+        }
+        let tx = self.internal_tx.clone();
+        tokio::spawn(async move {
+            let result = client
+                .set_blocked(user, blocked)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Internal::Chats(Done::Blocked {
+                thread,
+                blocked,
+                result,
+            }));
+        });
+    }
+
     /// Show a chat as unread again, on this computer.
     pub(super) fn mark_unread(&mut self, thread: ThreadKey) {
         if let Some(ev) = self.mapper.mark_unread(thread) {
@@ -135,6 +178,30 @@ impl Backend {
                 .await
                 .map_err(|e| format!("{e:#}"));
             let _ = tx.send(Internal::Chats(Done::Deleted { thread, result }));
+        });
+    }
+
+    /// Remove a message for us only: gone at once, back if Messenger says no.
+    pub(super) fn delete_for_me(&mut self, thread: ThreadKey, message_id: String) {
+        let Some(client) = self.client().cloned() else {
+            return self.emit(UiEvent::Notice(OFFLINE.into()));
+        };
+        let Some(message) = self.mapper.remove_message(thread, &message_id) else {
+            return;
+        };
+        self.emit(UiEvent::MessageRemoved {
+            thread,
+            id: message_id.clone(),
+        });
+        let tx = self.internal_tx.clone();
+        tokio::spawn(async move {
+            if let Err(e) = client.delete_for_me(thread, &message_id).await {
+                tracing::warn!(thread, error = format!("{e:#}"), "delete for me failed");
+                let _ = tx.send(Internal::Undo {
+                    message: Box::new(message),
+                    error: format!("Could not remove the message: {e:#}"),
+                });
+            }
         });
     }
 
@@ -206,6 +273,32 @@ impl Backend {
         });
     }
 
+    /// Make a group (MX `CreateGroup`), then name it with a rename. Groups
+    /// made here are not encrypted, as MX makes them.
+    pub(super) fn create_group(&mut self, people: Vec<Person>, name: String) {
+        let Some(client) = self.client().cloned() else {
+            return self.emit(UiEvent::Notice(OFFLINE.into()));
+        };
+        if people.len() < 2 {
+            return self.emit(UiEvent::Notice(
+                "Pick at least two people for a group.".into(),
+            ));
+        }
+        let tx = self.internal_tx.clone();
+        tokio::spawn(async move {
+            let ids: Vec<i64> = people.iter().map(|p| p.id).collect();
+            let result = client
+                .create_group(&ids)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Internal::Chats(Done::GroupCreated {
+                people,
+                name,
+                result,
+            }));
+        });
+    }
+
     /// Open the chat with `person`: the one in the list, or a new one. A new
     /// chat is encrypted when this computer can send encrypted messages, as
     /// new one-to-one chats on Messenger are.
@@ -249,6 +342,19 @@ impl Backend {
                 self.emit(UiEvent::Notice("Could not change the chat's mute.".into()));
             }
             Done::Muted { .. } => {}
+            Done::Blocked {
+                thread,
+                blocked,
+                result: Err(e),
+            } => {
+                tracing::warn!(thread, blocked, error = %e, "block change failed");
+                if let Some(ev) = self.mapper.set_blocked(thread, !blocked) {
+                    self.emit(ev);
+                }
+                let what = if blocked { "block" } else { "unblock" };
+                self.emit(UiEvent::Notice(format!("Could not {what} them: {e}")));
+            }
+            Done::Blocked { .. } => {}
             Done::Group {
                 thread,
                 change: GroupChange::Leave,
@@ -330,6 +436,29 @@ impl Backend {
                     query,
                     people: result.map_err(|_| "The search failed.".to_string()),
                 });
+            }
+            Done::GroupCreated {
+                people,
+                name,
+                result: Ok(key),
+            } => {
+                let ev = self.mapper.start_group(key, &people, &name, now_ms());
+                self.emit(ev);
+                self.emit(UiEvent::ChatStarted(key));
+                if !name.trim().is_empty() {
+                    self.change_group(key, GroupChange::Rename(name.trim().to_string()));
+                }
+            }
+            Done::GroupCreated { result: Err(e), .. } => {
+                tracing::warn!(error = %e, "creating a group failed");
+                self.emit(UiEvent::Notice(format!("Could not create the group: {e}")));
+            }
+            Done::PollRefused(e) => {
+                tracing::warn!(error = %e, "creating a poll failed");
+                self.emit(UiEvent::Notice(format!("Could not create the poll: {e}")));
+            }
+            Done::PollLoaded(poll) => {
+                self.polls_loading.remove(&poll);
             }
             Done::ChatStartFailed(e) => {
                 tracing::warn!(error = %e, "starting the chat failed");

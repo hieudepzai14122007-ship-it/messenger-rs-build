@@ -433,6 +433,149 @@ impl Task for RemoveParticipantTask {
     }
 }
 
+/// Make a group. Go: `CreateGroupPayload` (socket/threads.go); MX
+/// `CreateGroup` sends source 0 and send type 8.
+#[derive(Debug, Clone, Serialize)]
+pub struct CreateGroupPayload {
+    /// A new epoch id: the group's key until Messenger gives the real one.
+    pub thread_id: i64,
+    pub otid: String,
+    pub source: i64,
+    pub send_type: i64,
+}
+
+/// Go: `CreateGroupTask` (socket/threads.go).
+#[derive(Debug, Clone, Serialize)]
+pub struct CreateGroupTask {
+    pub participants: Vec<i64>,
+    pub send_payload: CreateGroupPayload,
+}
+
+impl CreateGroupTask {
+    /// MX `CreateGroup`: new epoch ids for the thread and the otid.
+    pub fn new(participants: Vec<i64>) -> Self {
+        Self {
+            participants,
+            send_payload: CreateGroupPayload {
+                thread_id: epoch_id(),
+                otid: epoch_id().to_string(),
+                source: 0,
+                send_type: 8,
+            },
+        }
+    }
+}
+
+impl Task for CreateGroupTask {
+    fn label(&self) -> &str {
+        "130"
+    }
+    fn queue_name(&self) -> String {
+        self.send_payload.thread_id.to_string()
+    }
+}
+
+/// Delete a message for ourselves only. Go: `DeleteMessageMeOnlyTask`
+/// (socket/messages.go).
+#[derive(Debug, Clone, Serialize)]
+pub struct DeleteMessageMeOnlyTask {
+    #[serde(skip_serializing_if = "is_zero")]
+    pub thread_key: i64,
+    pub message_id: String,
+}
+
+fn is_zero(v: &i64) -> bool {
+    *v == 0
+}
+
+impl Task for DeleteMessageMeOnlyTask {
+    fn label(&self) -> &str {
+        "155"
+    }
+    fn queue_name(&self) -> String {
+        "155".into()
+    }
+}
+
+/// Block (action 1) or unblock (0) someone. Go: `SetUserBlockStatusTask`
+/// (socket/contacts.go), as MX `HandleMatrixBlockUser` sends it.
+#[derive(Debug, Clone, Serialize)]
+pub struct SetUserBlockStatusTask {
+    pub blockee_id: i64,
+    pub request_id: String,
+    pub is_messenger_note_block: bool,
+    pub user_block_action: i64,
+}
+
+impl Task for SetUserBlockStatusTask {
+    fn label(&self) -> &str {
+        "334"
+    }
+    fn queue_name(&self) -> String {
+        "native_sync_block".into()
+    }
+}
+
+/// Start a poll. Go: `CreatePollTask` (socket/threads.go).
+#[derive(Debug, Clone, Serialize)]
+pub struct CreatePollTask {
+    pub question_text: String,
+    pub thread_key: i64,
+    pub options: Vec<String>,
+    /// 1
+    pub sync_group: i64,
+}
+
+impl Task for CreatePollTask {
+    fn label(&self) -> &str {
+        "163"
+    }
+    fn queue_name(&self) -> String {
+        "poll_creation".into()
+    }
+}
+
+/// Vote in a poll: the options picked, sorted. Go: `UpdatePollTask`
+/// (socket/threads.go); its empty lists are sent as `[]`.
+#[derive(Debug, Clone, Serialize)]
+pub struct UpdatePollTask {
+    pub thread_key: i64,
+    pub poll_id: i64,
+    pub added_options: Vec<std::collections::BTreeMap<String, i64>>,
+    pub selected_options: Vec<i64>,
+    /// 1
+    pub sync_group: i64,
+}
+
+impl Task for UpdatePollTask {
+    fn label(&self) -> &str {
+        "164"
+    }
+    fn queue_name(&self) -> String {
+        "poll_update".into()
+    }
+}
+
+/// Ask for a poll's options and votes. Go: `PollPointQueryTask`
+/// (socket/threads.go).
+#[derive(Debug, Clone, Serialize)]
+pub struct PollPointQueryTask {
+    pub thread_key: i64,
+    pub poll_id: i64,
+    /// 1
+    pub sync_group: i64,
+    pub is_cm_poll: i64,
+}
+
+impl Task for PollPointQueryTask {
+    fn label(&self) -> &str {
+        "170"
+    }
+    fn queue_name(&self) -> String {
+        "poll_point_query".into()
+    }
+}
+
 /// Search people (and chats) by name. Go: `SearchUserTask` (socket/contacts.go).
 /// MX sends a secondary copy of each search too, and ignores its answer.
 #[derive(Debug, Clone, Serialize)]
@@ -1169,6 +1312,110 @@ mod tests {
         assert_eq!(
             (remove.label(), remove.queue_name().as_str()),
             ("140", "remove_participant_v2")
+        );
+    }
+
+    #[test]
+    fn new_tasks_match_messagix() {
+        let group = CreateGroupTask {
+            participants: vec![11, 12],
+            send_payload: CreateGroupPayload {
+                thread_id: 99,
+                otid: "77".into(),
+                source: 0,
+                send_type: 8,
+            },
+        };
+        assert_eq!(
+            serde_json::to_string(&group).unwrap(),
+            r#"{"participants":[11,12],"send_payload":{"thread_id":99,"otid":"77","source":0,"send_type":8}}"#
+        );
+        assert_eq!((group.label(), group.queue_name().as_str()), ("130", "99"));
+        let fresh = CreateGroupTask::new(vec![1]);
+        assert!(fresh.send_payload.thread_id > 0);
+        assert_eq!(fresh.send_payload.send_type, 8);
+
+        let me_only = DeleteMessageMeOnlyTask {
+            thread_key: 5,
+            message_id: "mid.1".into(),
+        };
+        assert_eq!(
+            serde_json::to_string(&me_only).unwrap(),
+            r#"{"thread_key":5,"message_id":"mid.1"}"#
+        );
+        assert_eq!(
+            (me_only.label(), me_only.queue_name().as_str()),
+            ("155", "155")
+        );
+        let no_thread = DeleteMessageMeOnlyTask {
+            thread_key: 0,
+            message_id: "mid.1".into(),
+        };
+        // `omitempty` in messagix.
+        assert_eq!(
+            serde_json::to_string(&no_thread).unwrap(),
+            r#"{"message_id":"mid.1"}"#
+        );
+
+        let block = SetUserBlockStatusTask {
+            blockee_id: 7,
+            request_id: "r".into(),
+            is_messenger_note_block: false,
+            user_block_action: 1,
+        };
+        assert_eq!(
+            serde_json::to_string(&block).unwrap(),
+            r#"{"blockee_id":7,"request_id":"r","is_messenger_note_block":false,"user_block_action":1}"#
+        );
+        assert_eq!(
+            (block.label(), block.queue_name().as_str()),
+            ("334", "native_sync_block")
+        );
+
+        let poll = CreatePollTask {
+            question_text: "Lunch?".into(),
+            thread_key: 5,
+            options: vec!["Pho".into(), "Bun cha".into()],
+            sync_group: 1,
+        };
+        assert_eq!(
+            serde_json::to_string(&poll).unwrap(),
+            r#"{"question_text":"Lunch?","thread_key":5,"options":["Pho","Bun cha"],"sync_group":1}"#
+        );
+        assert_eq!(
+            (poll.label(), poll.queue_name().as_str()),
+            ("163", "poll_creation")
+        );
+
+        let vote = UpdatePollTask {
+            thread_key: 5,
+            poll_id: 8,
+            added_options: Vec::new(),
+            selected_options: vec![2, 3],
+            sync_group: 1,
+        };
+        assert_eq!(
+            serde_json::to_string(&vote).unwrap(),
+            r#"{"thread_key":5,"poll_id":8,"added_options":[],"selected_options":[2,3],"sync_group":1}"#
+        );
+        assert_eq!(
+            (vote.label(), vote.queue_name().as_str()),
+            ("164", "poll_update")
+        );
+
+        let query = PollPointQueryTask {
+            thread_key: 5,
+            poll_id: 8,
+            sync_group: 1,
+            is_cm_poll: 0,
+        };
+        assert_eq!(
+            serde_json::to_string(&query).unwrap(),
+            r#"{"thread_key":5,"poll_id":8,"sync_group":1,"is_cm_poll":0}"#
+        );
+        assert_eq!(
+            (query.label(), query.queue_name().as_str()),
+            ("170", "poll_point_query")
         );
     }
 

@@ -30,14 +30,17 @@ use std::time::{Duration, Instant};
 
 use crate::model::{
     AttachmentKind, AttachmentSummary, ChatMessage, ConnState, DecodedAudio, DecodedImage,
-    EncryptionState, ImageKey, LIKE_STICKER_ID, MediaSource, Person, Reaction, ReadReceipt,
-    ReplyTo, Sticker, StickerPack, ThreadKey, ThreadSummary, UiCommand, UiEvent,
+    EncryptionState, ImageKey, LIKE_STICKER_ID, MediaSource, Person, Poll, PollOption, PollVote,
+    Presence, Reaction, ReadReceipt, ReplyTo, Sticker, StickerPack, ThreadKey, ThreadSummary,
+    UiCommand, UiEvent,
 };
 
 /// The chat whose latest message follows a voice message.
 const VOICE_CHAT: &str = "Nguyễn Thị Hằng";
 /// The chat that is a message request (someone who is not a friend).
 const REQUEST_CHAT: &str = "Kevin Tran";
+/// The group with a poll in it.
+const POLL_CHAT: &str = "Team Rust Hà Nội";
 
 /// Demo session that starts logged in (`--demo`).
 pub fn spawn(ctx: egui::Context) -> (Sender<UiCommand>, Receiver<UiEvent>) {
@@ -71,6 +74,14 @@ enum Lang {
     Vi,
     En,
 }
+
+/// Who shows as active in the demo: (chat, minutes since they were active;
+/// 0 for active now).
+const DEMO_ACTIVE: &[(&str, i64)] = &[
+    ("Nguyễn Thị Hằng", 0),
+    ("Sarah Johnson", 0),
+    ("Lê Hoàng Phúc", 12),
+];
 
 struct DemoThread {
     summary: ThreadSummary,
@@ -182,6 +193,27 @@ impl Demo {
         }
     }
 
+    /// The people in `DEMO_ACTIVE`, as Messenger's presence rows would say.
+    fn demo_presence(&self) -> UiEvent {
+        let now = now_ms();
+        let people = DEMO_ACTIVE
+            .iter()
+            .filter_map(|&(name, minutes)| {
+                let t = self.threads.iter().find(|t| t.summary.name == name)?;
+                let last_active_ms = now - minutes * 60_000;
+                Some(Presence {
+                    user_id: t.summary.key,
+                    last_active_ms,
+                    active_until_ms: if minutes == 0 { now + 3_600_000 } else { 0 },
+                })
+            })
+            .collect();
+        UiEvent::Presence {
+            clear: true,
+            people,
+        }
+    }
+
     fn emit(&self, event: UiEvent) {
         if self.tx.send(event).is_ok() {
             self.ctx.request_repaint();
@@ -261,6 +293,15 @@ impl Demo {
                 {
                     t.summary.unread = false;
                     t.summary.read_watermark_ms = t.summary.last_activity_ms;
+                    let summary = t.summary.clone();
+                    self.emit(UiEvent::ThreadsUpserted(vec![summary]));
+                }
+            }
+            UiCommand::SetBlocked { thread, blocked } => {
+                if let Some(t) = self.thread_mut(thread)
+                    && !t.summary.is_group
+                {
+                    t.summary.blocked = blocked;
                     let summary = t.summary.clone();
                     self.emit(UiEvent::ThreadsUpserted(vec![summary]));
                 }
@@ -435,6 +476,7 @@ impl Demo {
                 });
             }
             UiCommand::StartChat { person } => self.start_chat(person),
+            UiCommand::CreateGroup { people, name } => self.create_group(people, name),
             // Demo drafts live in the UI only.
             UiCommand::SetDraft { .. } => {}
             UiCommand::LoadOlder { thread } => {
@@ -582,6 +624,31 @@ impl Demo {
                     m.reactions.clear();
                     m.reply_to = None;
                     m.edited = false;
+                });
+            }
+            UiCommand::CreatePoll {
+                thread,
+                question,
+                options,
+            } => self.create_poll(thread, question, options),
+            UiCommand::VotePoll {
+                thread,
+                message_id,
+                options,
+            } => {
+                self.change_message(thread, &message_id, |m| {
+                    if let Some(p) = &mut m.poll {
+                        super::polls::set_choices(p, MY_ID, &options, now_ms());
+                    }
+                });
+            }
+            UiCommand::DeleteForMe { thread, message_id } => {
+                if let Some(t) = self.thread_mut(thread) {
+                    t.messages.retain(|m| m.id != message_id);
+                }
+                self.emit(UiEvent::MessageRemoved {
+                    thread,
+                    id: message_id,
                 });
             }
             UiCommand::Edit {
@@ -811,6 +878,7 @@ impl Demo {
                     self.emit(UiEvent::Notice(
                         "Demo mode: all chats and people here are made up.".into(),
                     ));
+                    self.emit(self.demo_presence());
                     let delay = self.incoming_delay();
                     self.after(delay, Action::Incoming);
                 }
@@ -1239,6 +1307,7 @@ impl Demo {
                 muted_until_ms: 0,
                 request: false,
                 read_watermark_ms: 0,
+                blocked: false,
             },
             lang: Lang::En,
             people: vec![(person.id, person.name)],
@@ -1249,6 +1318,53 @@ impl Demo {
         self.emit(UiEvent::ThreadsUpserted(vec![thread.summary.clone()]));
         self.threads.push(thread);
         self.emit(UiEvent::ChatStarted(person.id));
+    }
+
+    /// A new group with these people, empty.
+    fn create_group(&mut self, people: Vec<Person>, name: String) {
+        let key = 9_000_000 + self.threads.len() as i64;
+        let name = match name.trim() {
+            "" => people
+                .iter()
+                .map(|p| p.name.split_whitespace().next().unwrap_or(&p.name))
+                .collect::<Vec<_>>()
+                .join(", "),
+            n => n.to_string(),
+        };
+        let receipts = people
+            .iter()
+            .map(|p| ReadReceipt {
+                user_id: p.id,
+                name: p.name.clone(),
+                watermark_ms: 0,
+                picture_url: demo_face(&p.name),
+            })
+            .collect();
+        let thread = DemoThread {
+            summary: ThreadSummary {
+                key,
+                name,
+                snippet: String::new(),
+                last_activity_ms: now_ms(),
+                unread: false,
+                is_group: true,
+                encrypted: false,
+                picture_url: None,
+                muted_until_ms: 0,
+                request: false,
+                read_watermark_ms: 0,
+                blocked: false,
+            },
+            lang: Lang::En,
+            people: people.into_iter().map(|p| (p.id, p.name)).collect(),
+            messages: Vec::new(),
+            older: Vec::new(),
+            receipts,
+        };
+        self.emit(UiEvent::ThreadsUpserted(vec![thread.summary.clone()]));
+        self.threads.push(thread);
+        self.emit_receipts(key);
+        self.emit(UiEvent::ChatStarted(key));
     }
 
     fn thread_mut(&mut self, key: ThreadKey) -> Option<&mut DemoThread> {
@@ -1292,6 +1408,7 @@ impl Demo {
                     muted_until_ms: 0,
                     request: false,
                     read_watermark_ms: 0,
+                    blocked: false,
                 },
                 lang: spec.lang,
                 people,
@@ -1320,8 +1437,11 @@ impl Demo {
                 };
                 page.push(voice);
             }
-            page.push(last);
             self.decorate(&t, &mut page);
+            if spec.name == POLL_CHAT {
+                page.push(self.demo_poll(&t, last_ts - 90_000));
+            }
+            page.push(last);
             if spec.encrypted {
                 // Demo encrypted chats stay text only.
                 page.retain(|m| m.attachments.is_empty() && m.reply_to.is_none());
@@ -1389,6 +1509,96 @@ impl Demo {
             out.push(t);
         }
         out
+    }
+
+    /// A poll in a group, with some votes in already.
+    fn demo_poll(&mut self, t: &DemoThread, ts: i64) -> ChatMessage {
+        let (id, name) = t.people[1].clone();
+        let option = |id, text: &str| PollOption {
+            id,
+            text: text.into(),
+        };
+        let vote = |options: Vec<i64>| PollVote {
+            options,
+            timestamp_ms: ts + 1_000,
+        };
+        let votes = [
+            (t.people[0].0, vote(vec![1])),
+            (t.people[1].0, vote(vec![1, 3])),
+            (t.people[2].0, vote(vec![2])),
+        ]
+        .into_iter()
+        .collect();
+        ChatMessage {
+            id: self.mid(),
+            thread: t.summary.key,
+            sender_id: id,
+            sender_name: name,
+            text: "Rust meetup next week: which evening?".into(),
+            timestamp_ms: ts,
+            poll: Some(Poll {
+                id: 7_001,
+                question: "Rust meetup next week: which evening?".into(),
+                options: vec![
+                    option(1, "Tuesday"),
+                    option(2, "Wednesday"),
+                    option(3, "Thursday"),
+                ],
+                votes,
+                fetched: true,
+                updated_ms: ts,
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// Our new poll, as its message.
+    fn create_poll(&mut self, thread: ThreadKey, question: String, options: Vec<String>) {
+        if let Some(problem) = crate::model::poll_problem(&question, &options) {
+            return self.emit(UiEvent::Notice(problem.into()));
+        }
+        let now = now_ms();
+        let question = question.trim().to_string();
+        let options = options
+            .iter()
+            .map(|o| o.trim())
+            .filter(|o| !o.is_empty())
+            .enumerate()
+            .map(|(i, text)| PollOption {
+                id: i as i64 + 1,
+                text: text.to_string(),
+            })
+            .collect();
+        let msg = ChatMessage {
+            id: self.mid(),
+            thread,
+            sender_id: MY_ID,
+            sender_name: MY_NAME.into(),
+            text: question.clone(),
+            timestamp_ms: now,
+            outgoing: true,
+            poll: Some(Poll {
+                id: now,
+                question,
+                options,
+                fetched: true,
+                updated_ms: now,
+                ..Poll::default()
+            }),
+            ..Default::default()
+        };
+        let Some(t) = self.thread_mut(thread) else {
+            return;
+        };
+        t.messages.push(msg.clone());
+        t.summary.snippet = format!("You created a poll: {}", msg.text);
+        t.summary.last_activity_ms = now;
+        let summary = t.summary.clone();
+        self.emit(UiEvent::MessagesUpserted {
+            thread,
+            messages: vec![msg],
+        });
+        self.emit(UiEvent::ThreadsUpserted(vec![summary]));
     }
 
     fn scripted_last(&mut self, t: &DemoThread, spec: &Spec, ts: i64) -> ChatMessage {

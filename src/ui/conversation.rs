@@ -16,7 +16,7 @@ use super::voice::{self, Voice};
 use super::{App, emoji, fonts, link_card, reactions, text, theme, widgets};
 use crate::model::{
     AttachmentKind, AttachmentSummary, ChatMessage, EncryptionState, HistoryState, ImageKey,
-    PastedImage, ReadReceipt, ReplyTo, ThreadKey, ThreadSummary, UiCommand,
+    PastedImage, Presence, ReadReceipt, ReplyTo, ThreadKey, ThreadSummary, UiCommand,
 };
 
 /// Most files sent at once (picker or drop).
@@ -107,8 +107,8 @@ pub struct ThreadView {
     pub(super) typing_since: Option<Instant>,
     last_typing_sent: Option<Instant>,
     last_keystroke: Option<Instant>,
-    /// A message waiting for the "unsend for everyone?" confirmation.
-    confirm_unsend: Option<String>,
+    /// A message waiting for the "unsend?" or "remove for you?" confirmation.
+    confirm_remove: Option<Removal>,
     /// Height of each message row when it was last laid out, with the width and
     /// the [`MessageRow::fingerprint`] it was laid out for. Rows far outside the
     /// view take that much space without being laid out again every frame.
@@ -133,6 +133,21 @@ pub struct ThreadView {
     spell_target: Option<super::spell::Target>,
 }
 
+/// Taking a message away: for everyone (unsend) or only for us.
+#[derive(Debug, Clone, PartialEq)]
+enum Removal {
+    Everyone(String),
+    ForMe(String),
+}
+
+impl Removal {
+    fn id(&self) -> &str {
+        match self {
+            Removal::Everyone(id) | Removal::ForMe(id) => id,
+        }
+    }
+}
+
 /// At least this many messages under the "New messages" line: open the chat
 /// there rather than at the bottom.
 const DIVIDER_JUMP_MIN: usize = 5;
@@ -148,13 +163,13 @@ pub(super) fn first_new(msgs: &[ChatMessage], since: i64) -> Option<(usize, &str
 
 impl ThreadView {
     /// Is something open that Esc closes before the chat: the reply or edit
-    /// banner, the search bar, the "unsend?" question?
+    /// banner, the search bar, the "unsend?" or "remove?" question?
     pub(super) fn has_banner_or_bar(&self) -> bool {
         self.replying_to.is_some()
             || self.mention_open
             || self.editing.is_some()
             || self.search.is_some()
-            || self.confirm_unsend.is_some()
+            || self.confirm_remove.is_some()
     }
 }
 
@@ -322,6 +337,13 @@ enum Action {
     Reply(ReplyTo),
     Edit(String),
     AskUnsend(String),
+    /// Ask before removing a message for us only.
+    AskRemoveForMe(String),
+    /// Our new choices in the poll of this message.
+    VotePoll {
+        id: String,
+        options: Vec<i64>,
+    },
     Copy(String),
     /// Open the "Forward" dialog for this message.
     Forward(String),
@@ -392,6 +414,12 @@ fn insert_at_cursor(ctx: &egui::Context, id: Id, text: &mut String, insert: &str
 
 /// Can this message be sent again elsewhere? Not before it is sent, not once
 /// unsent, and not when it is only a sticker or something else we cannot send.
+/// "Remove for you": a message Messenger has (not one still sending), in a
+/// chat that is not encrypted.
+fn can_remove_for_me(m: &ChatMessage, encrypted: bool) -> bool {
+    !encrypted && !m.pending && !m.failed
+}
+
 fn can_forward(m: &ChatMessage) -> bool {
     use crate::model::AttachmentKind as K;
     !m.pending
@@ -485,7 +513,15 @@ impl App {
                     .fill(p.bg)
                     .inner_margin(Margin::symmetric(16, 10)),
             )
-            .show(ui, |ui| header_ui(ui, &thread, self.info_open))
+            .show(ui, |ui| {
+                let presence = self
+                    .desktop
+                    .prefs
+                    .show_active
+                    .then(|| self.store.presence_in(&thread))
+                    .flatten();
+                header_ui(ui, &thread, presence, self.info_open)
+            })
             .inner;
         match header {
             HeaderClick::Search => self.view(key).open_search(),
@@ -548,6 +584,9 @@ impl App {
         }
 
         let key = thread.key;
+        if thread.blocked && !thread.is_group {
+            return self.blocked_bar(ui, thread);
+        }
         if self.voice.recording_in(key) {
             let height = self
                 .views
@@ -577,6 +616,7 @@ impl App {
         let mut typed = false;
         let mut sticker = None;
         let mut need = None;
+        let mut new_poll = false;
         let mut spell_action = None;
         let composer_id = Id::unique(("composer", key));
         let mention_list = self.mention_keys(ui.ctx(), thread, composer_id);
@@ -613,6 +653,14 @@ impl App {
             voice::mic_icon(ui.painter(), mic.rect.center(), 17.0, p.accent);
             if mic.clicked() {
                 record = true;
+            }
+            // Polls: in groups that are not encrypted.
+            if thread.is_group && !thread.encrypted {
+                let button = voice::round_button(ui, p.field_bg, "Create a poll");
+                super::poll::poll_icon(ui.painter(), button.rect.center(), 16.0, p.accent);
+                if button.clicked() {
+                    new_poll = true;
+                }
             }
             let text_width =
                 (ui.available_width() - button_size.x - attach_size.x - 2.0 * gap).max(80.0);
@@ -837,6 +885,9 @@ impl App {
         }
         if pick {
             self.pick_files(key);
+        }
+        if new_poll {
+            self.poll_draft = Some(super::poll::PollDraft::new(key));
         }
         if record && let Err(e) = self.voice.start_recording(key) {
             tracing::warn!(error = %e, "could not start recording");
@@ -1261,10 +1312,22 @@ impl App {
         }
     }
 
-    /// "Unsend for everyone?" before taking a message back.
+    /// "Unsend for everyone?" or "Remove for you?" before taking a message away.
     fn unsend_dialog(&mut self, ctx: &egui::Context, key: ThreadKey) {
-        let Some(id) = self.view(key).confirm_unsend.clone() else {
+        let Some(removal) = self.view(key).confirm_remove.clone() else {
             return;
+        };
+        let (title, body, button) = match removal {
+            Removal::Everyone(_) => (
+                "Unsend this message?",
+                "It will be removed for everyone in the chat. They may have seen it already.",
+                "Unsend",
+            ),
+            Removal::ForMe(_) => (
+                "Remove for you?",
+                "It will be removed for you. Others in the chat can still see it.",
+                "Remove",
+            ),
         };
         let p = theme::palette(ctx);
         let mut answer = None;
@@ -1276,22 +1339,16 @@ impl App {
             .show(ctx, |ui| {
                 ui.set_width(340.0);
                 ui.label(
-                    RichText::new("Unsend this message?")
+                    RichText::new(title)
                         .font(FontId::new(17.0, fonts::bold()))
                         .color(p.text),
                 );
                 ui.add_space(6.0);
-                ui.label(
-                    RichText::new(
-                        "It will be removed for everyone in the chat. They may have seen it \
-                     already.",
-                    )
-                    .color(p.text_weak),
-                );
+                ui.label(RichText::new(body).color(p.text_weak));
                 ui.add_space(14.0);
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     let unsend = egui::Button::new(
-                        RichText::new("Unsend")
+                        RichText::new(button)
                             .font(FontId::new(14.0, fonts::bold()))
                             .color(Color32::WHITE),
                     )
@@ -1314,14 +1371,24 @@ impl App {
         }
         if let Some(yes) = answer {
             let view = self.view(key);
-            view.confirm_unsend = None;
-            if view.editing.as_ref().is_some_and(|(e, _)| *e == id) {
+            view.confirm_remove = None;
+            if view
+                .editing
+                .as_ref()
+                .is_some_and(|(e, _)| e == removal.id())
+            {
                 view.stop_editing();
             }
             if yes {
-                self.send(UiCommand::Unsend {
-                    thread: key,
-                    message_id: id,
+                self.send(match removal {
+                    Removal::Everyone(message_id) => UiCommand::Unsend {
+                        thread: key,
+                        message_id,
+                    },
+                    Removal::ForMe(message_id) => UiCommand::DeleteForMe {
+                        thread: key,
+                        message_id,
+                    },
                 });
             }
         }
@@ -1723,6 +1790,7 @@ impl App {
                 let row = MessageRow {
                     msg: m,
                     is_group: thread.is_group,
+                    encrypted: thread.encrypted,
                     first_in_group,
                     last_in_group,
                     now,
@@ -1738,6 +1806,7 @@ impl App {
                     editing: view.editing.as_ref().is_some_and(|(id, _)| *id == m.id),
                     my_reaction: my_reaction(m),
                     sender_picture: store.picture_of(thread.key, m.sender_id),
+                    people: store.receipts(thread.key),
                 };
                 let top = ui.cursor().top();
                 // Far outside the view and unchanged since it was last laid out: only
@@ -1912,7 +1981,17 @@ impl App {
                         self.view(key).start_editing(&m);
                     }
                 }
-                Action::AskUnsend(id) => self.view(key).confirm_unsend = Some(id),
+                Action::AskUnsend(id) => {
+                    self.view(key).confirm_remove = Some(Removal::Everyone(id));
+                }
+                Action::AskRemoveForMe(id) => {
+                    self.view(key).confirm_remove = Some(Removal::ForMe(id));
+                }
+                Action::VotePoll { id, options } => self.send(UiCommand::VotePoll {
+                    thread: key,
+                    message_id: id,
+                    options,
+                }),
                 Action::Forward(id) => {
                     if let Some(m) = self.store.message(key, &id) {
                         let preview = quote_of(m).text;
@@ -1964,9 +2043,15 @@ enum HeaderClick {
     Info,
 }
 
-/// The chat's name and kind, the search and info buttons. `info_open`: the
-/// details panel is shown (its button is highlighted).
-fn header_ui(ui: &mut egui::Ui, thread: &ThreadSummary, info_open: bool) -> HeaderClick {
+/// The chat's name and kind (or when the other person was last active), the
+/// search and info buttons. `info_open`: the details panel is shown (its
+/// button is highlighted).
+fn header_ui(
+    ui: &mut egui::Ui,
+    thread: &ThreadSummary,
+    presence: Option<Presence>,
+    info_open: bool,
+) -> HeaderClick {
     let p = theme::palette(ui.ctx());
     let mut click = HeaderClick::None;
     ui.horizontal(|ui| {
@@ -1979,6 +2064,15 @@ fn header_ui(ui: &mut egui::Ui, thread: &ThreadSummary, info_open: bool) -> Head
             thread.key,
             thread.picture_url.as_deref(),
         );
+        let now = text::now_ms();
+        if presence.is_some_and(|a| a.active_now(now)) {
+            widgets::active_dot(ui.painter(), rect.center(), 20.0, p.bg, p.ok);
+        }
+        // "Active 5m ago" changes by itself: look again in a minute.
+        if presence.is_some() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs(60));
+        }
         let mut info = avatar
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .clicked();
@@ -1998,10 +2092,13 @@ fn header_ui(ui: &mut egui::Ui, thread: &ThreadSummary, info_open: bool) -> Head
             info |= name
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .clicked();
+            let active = presence.and_then(|a| a.line(now));
             let subtitle = if thread.encrypted {
                 "End-to-end encrypted"
             } else if thread.is_group {
                 "Group chat"
+            } else if let Some(line) = &active {
+                line
             } else {
                 "Messenger"
             };
@@ -2063,6 +2160,8 @@ type Icon = fn(&egui::Painter, egui::Pos2, f32, Color32);
 struct MessageRow<'a> {
     msg: &'a ChatMessage,
     is_group: bool,
+    /// An encrypted chat: no "remove for you" there.
+    encrypted: bool,
     first_in_group: bool,
     last_in_group: bool,
     now: i64,
@@ -2081,6 +2180,8 @@ struct MessageRow<'a> {
     my_reaction: Option<String>,
     /// The sender's profile picture (incoming messages).
     sender_picture: Option<&'a str>,
+    /// The people of the chat, for the names of who voted in a poll.
+    people: &'a [crate::model::ReadReceipt],
 }
 
 impl MessageRow<'_> {
@@ -2118,6 +2219,13 @@ impl MessageRow<'_> {
         }
         for r in &m.reactions {
             (r.actor_id, &r.emoji).hash(&mut h);
+        }
+        // A poll card's height depends on its texts.
+        if let Some(poll) = &m.poll {
+            poll.question.hash(&mut h);
+            for o in &poll.options {
+                o.text.hash(&mut h);
+            }
         }
         m.reply_to
             .as_ref()
@@ -2310,16 +2418,20 @@ impl MessageRow<'_> {
             action = Some(Action::Forward(m.id.clone()));
             ui.close();
         }
-        if m.outgoing {
-            if !m.text.is_empty() {
-                let edit = ui
-                    .add_enabled(can_edit(m, self.now), egui::Button::new("Edit"))
-                    .on_disabled_hover_text("Messages can be edited for 15 minutes after sending.");
-                if edit.clicked() {
-                    action = Some(Action::Edit(m.id.clone()));
-                    ui.close();
-                }
+        if m.outgoing && !m.text.is_empty() {
+            let edit = ui
+                .add_enabled(can_edit(m, self.now), egui::Button::new("Edit"))
+                .on_disabled_hover_text("Messages can be edited for 15 minutes after sending.");
+            if edit.clicked() {
+                action = Some(Action::Edit(m.id.clone()));
+                ui.close();
             }
+        }
+        if can_remove_for_me(m, self.encrypted) && ui.button("Remove for you").clicked() {
+            action = Some(Action::AskRemoveForMe(m.id.clone()));
+            ui.close();
+        }
+        if m.outgoing {
             let unsend =
                 egui::Button::new(RichText::new("Unsend").color(theme::palette(ui.ctx()).error));
             if ui.add(unsend).clicked() {
@@ -2516,33 +2628,35 @@ impl MessageRow<'_> {
             .iter()
             .filter_map(|x| crate::mentions::byte_range(&m.text, x))
             .collect();
-        let text_galley: Option<Arc<Galley>> = (!m.text.is_empty()).then(|| {
-            if hits.is_empty() && mentions.is_empty() {
-                widgets::wrapped(
-                    ui,
-                    &m.text,
-                    FontId::proportional(14.5),
-                    text_color,
-                    inner_max,
-                )
-            } else {
-                let style = widgets::TextStyle {
-                    font: FontId::proportional(14.5),
-                    color: text_color,
-                    // Our own bubbles are blue: mentions stay white there.
-                    mention_color: if m.outgoing { text_color } else { p.accent },
-                };
-                widgets::wrapped_styled(
-                    ui,
-                    &m.text,
-                    &style,
-                    inner_max,
-                    &hits,
-                    self.current_match,
-                    &mentions,
-                )
-            }
-        });
+        // A poll's message text only names the poll: the card shows it.
+        let text_galley: Option<Arc<Galley>> =
+            (!m.text.is_empty() && m.poll.is_none()).then(|| {
+                if hits.is_empty() && mentions.is_empty() {
+                    widgets::wrapped(
+                        ui,
+                        &m.text,
+                        FontId::proportional(14.5),
+                        text_color,
+                        inner_max,
+                    )
+                } else {
+                    let style = widgets::TextStyle {
+                        font: FontId::proportional(14.5),
+                        color: text_color,
+                        // Our own bubbles are blue: mentions stay white there.
+                        mention_color: if m.outgoing { text_color } else { p.accent },
+                    };
+                    widgets::wrapped_styled(
+                        ui,
+                        &m.text,
+                        &style,
+                        inner_max,
+                        &hits,
+                        self.current_match,
+                        &mentions,
+                    )
+                }
+            });
         // Links with a preview: cards under the message (see `link_card`).
         let cards: Vec<&AttachmentSummary> = m
             .attachments
@@ -2551,7 +2665,8 @@ impl MessageRow<'_> {
             .collect();
         let text_urls = text::find_urls(&m.text);
         // A link typed in the text and shown as a card is not listed again.
-        let text_urls = if !cards.is_empty() && text_urls.len() <= cards.len() {
+        let text_urls = if m.poll.is_some() || (!cards.is_empty() && text_urls.len() <= cards.len())
+        {
             Vec::new()
         } else {
             text_urls
@@ -2623,6 +2738,11 @@ impl MessageRow<'_> {
             .iter()
             .map(|a| link_card::layout(ui, a, max_bubble_w, p))
             .collect();
+        // A poll: a card after everything else.
+        let poll_card = m
+            .poll
+            .as_ref()
+            .map(|poll| super::poll::layout(ui, poll, max_bubble_w, p));
         // Tiles: the visuals, then the link cards.
         let tile_sizes: Vec<egui::Vec2> = visuals
             .iter()
@@ -2635,6 +2755,7 @@ impl MessageRow<'_> {
                 media::tile_size(a, loaded, max_bubble_w)
             })
             .chain(card_layouts.iter().map(|c| c.size))
+            .chain(poll_card.iter().map(|c| c.size))
             .collect();
         let mut total_h = bubble_size.y;
         for (i, t) in tile_sizes.iter().enumerate() {
@@ -2733,6 +2854,26 @@ impl MessageRow<'_> {
                         if let Some(a) = self.menu_items(ui, true) {
                             action = Some(a);
                         }
+                    });
+                }
+            }
+            if let (Some(poll), Some(card), Some(r)) = (&m.poll, &poll_card, tile_rects.last()) {
+                let name_of = |id: i64| {
+                    self.people
+                        .iter()
+                        .find(|p| p.user_id == id)
+                        .map_or_else(|| "Someone".to_string(), |p| p.name.clone())
+                };
+                let look = super::poll::Look {
+                    me: self.me,
+                    name_of: &name_of,
+                    faded: m.pending || m.failed,
+                };
+                let id = Id::unique(("poll", &m.id));
+                if let Some(options) = super::poll::paint(ui, *r, card, poll, &look, id, p) {
+                    action = Some(Action::VotePoll {
+                        id: m.id.clone(),
+                        options,
                     });
                 }
             }
@@ -3145,6 +3286,28 @@ fn typing_bubble(ui: &mut egui::Ui, p: &theme::Palette, typists: &[Typist], is_g
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remove_for_you_is_for_sent_messages_in_chats_that_are_not_encrypted() {
+        let sent = ChatMessage {
+            id: "mid.1".into(),
+            ..Default::default()
+        };
+        assert!(can_remove_for_me(&sent, false));
+        assert!(!can_remove_for_me(&sent, true));
+        let pending = ChatMessage {
+            pending: true,
+            ..sent.clone()
+        };
+        assert!(!can_remove_for_me(&pending, false));
+        let failed = ChatMessage {
+            failed: true,
+            ..sent.clone()
+        };
+        assert!(!can_remove_for_me(&failed, false));
+        assert_eq!(Removal::ForMe("a".into()).id(), "a");
+        assert_eq!(Removal::Everyone("b".into()).id(), "b");
+    }
 
     #[test]
     fn new_messages_line_and_where_the_chat_opens() {

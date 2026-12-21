@@ -17,12 +17,13 @@ use tokio::sync::{mpsc, oneshot};
 use super::dgw::{PersistentStream, Socket, StreamInit};
 use super::lightspeed::parse_publish_payload;
 use super::socket::{
-    AcceptMessageRequestTask, AddParticipantsTask, Counters, CreateThreadTask,
-    CreateWhatsAppThreadTask, DeleteMessageTask, DeleteThreadTask, EditMessageTask,
-    FetchMessagesTask, FetchThreadsTask, GetContactsFullTask, IssuedTask, LS_TYPE_STATELESS,
-    LS_TYPE_TASKS, MentionData, MuteCallsFromThreadTask, MuteThreadTask, PublishResponse,
-    RemoveParticipantTask, RenameThreadTask, SearchUserTask, SendMessageTask, SendReactionTask,
-    TOP_OF_INBOX_TS, Task, TaskBatch, ThreadMarkReadTask, UpdatePresenceTask, encode_ls_request,
+    AcceptMessageRequestTask, AddParticipantsTask, Counters, CreateGroupTask, CreatePollTask,
+    CreateThreadTask, CreateWhatsAppThreadTask, DeleteMessageMeOnlyTask, DeleteMessageTask,
+    DeleteThreadTask, EditMessageTask, FetchMessagesTask, FetchThreadsTask, GetContactsFullTask,
+    IssuedTask, LS_TYPE_STATELESS, LS_TYPE_TASKS, MentionData, MuteCallsFromThreadTask,
+    MuteThreadTask, PollPointQueryTask, PublishResponse, RemoveParticipantTask, RenameThreadTask,
+    SearchUserTask, SendMessageTask, SendReactionTask, SetUserBlockStatusTask, TOP_OF_INBOX_TS,
+    Task, TaskBatch, ThreadMarkReadTask, UpdatePollTask, UpdatePresenceTask, encode_ls_request,
     epoch_id, now_ms, stateless_task,
 };
 use super::sync::{
@@ -131,6 +132,41 @@ fn task_outcome(resp: &LsTable) -> Result<()> {
             &e.error_message
         };
         bail!("refused by Messenger: {why}");
+    }
+    Ok(())
+}
+
+/// The key of a group just made (MX `CreateGroup`): Messenger swaps the
+/// key we asked with (`thread_id`) for the real one.
+pub fn create_group_outcome(resp: &LsTable, asked: ThreadKey) -> Result<ThreadKey> {
+    if let Some(e) = resp.ls_issue_new_error.first() {
+        let why = [&e.error_message, &e.error_title]
+            .into_iter()
+            .find(|m| !m.is_empty())
+            .map_or("unknown error creating group", |m| m.as_str());
+        bail!("{why}");
+    }
+    let Some(r) = resp.ls_replace_optimistic_thread.first() else {
+        bail!("no optimistic replace thread in response");
+    };
+    if r.thread_key1 != asked {
+        bail!(
+            "unexpected thread key in response: {} != {asked}",
+            r.thread_key1
+        );
+    }
+    Ok(r.thread_key2)
+}
+
+/// Whether a block or unblock went through (MX `HandleMatrixBlockUser`: a
+/// `LSResetUserBlockStatus` for the person that is not a success is a refusal).
+pub fn block_outcome(resp: &LsTable, user: i64) -> Result<()> {
+    if resp
+        .ls_reset_user_block_status
+        .iter()
+        .any(|r| r.contact_id == user && !r.success)
+    {
+        bail!("block status update was rejected by server");
     }
     Ok(())
 }
@@ -742,6 +778,87 @@ impl Client {
         task_outcome(&resp)
     }
 
+    /// Make a group with these people (MX `CreateGroup`): its key.
+    pub async fn create_group(&self, people: &[i64]) -> Result<ThreadKey> {
+        let task = CreateGroupTask::new(people.to_vec());
+        let asked = task.send_payload.thread_id;
+        let resp = self.execute(&[&task]).await?;
+        create_group_outcome(&resp, asked)
+    }
+
+    /// Delete a message for ourselves only (messagix `DeleteMessageMeOnlyTask`).
+    pub async fn delete_for_me(&self, thread: ThreadKey, message_id: &str) -> Result<()> {
+        let resp = self
+            .execute(&[&DeleteMessageMeOnlyTask {
+                thread_key: thread,
+                message_id: message_id.to_string(),
+            }])
+            .await?;
+        task_outcome(&resp)
+    }
+
+    /// Block or unblock someone (MX `HandleMatrixBlockUser`).
+    pub async fn set_blocked(&self, user: i64, blocked: bool) -> Result<()> {
+        let resp = self
+            .execute(&[&SetUserBlockStatusTask {
+                blockee_id: user,
+                request_id: uuid::Uuid::new_v4().to_string(),
+                is_messenger_note_block: false,
+                user_block_action: i64::from(blocked),
+            }])
+            .await?;
+        block_outcome(&resp, user)
+    }
+
+    /// Start a poll (MX `PollStartToMeta`).
+    pub async fn create_poll(
+        &self,
+        thread: ThreadKey,
+        question: &str,
+        options: &[String],
+    ) -> Result<()> {
+        let resp = self
+            .execute(&[&CreatePollTask {
+                question_text: question.to_string(),
+                thread_key: thread,
+                options: options.to_vec(),
+                sync_group: 1,
+            }])
+            .await?;
+        task_outcome(&resp)
+    }
+
+    /// Vote: the options picked (MX `PollVoteToMeta`: sorted, no repeats).
+    pub async fn vote_poll(&self, thread: ThreadKey, poll: i64, picked: &[i64]) -> Result<()> {
+        let mut picked = picked.to_vec();
+        picked.sort_unstable();
+        picked.dedup();
+        let resp = self
+            .execute(&[&UpdatePollTask {
+                thread_key: thread,
+                poll_id: poll,
+                added_options: Vec::new(),
+                selected_options: picked,
+                sync_group: 1,
+            }])
+            .await?;
+        task_outcome(&resp)
+    }
+
+    /// Ask for a poll's options and votes (MX `requestPoll`); they come back
+    /// through the sync.
+    pub async fn fetch_poll(&self, thread: ThreadKey, poll: i64) -> Result<()> {
+        let resp = self
+            .execute(&[&PollPointQueryTask {
+                thread_key: thread,
+                poll_id: poll,
+                sync_group: 1,
+                is_cm_poll: 0,
+            }])
+            .await?;
+        task_outcome(&resp)
+    }
+
     /// Delete a chat (MX `HandleMatrixDeleteChat`).
     pub async fn delete_thread(&self, thread: ThreadKey, sync_group: i64) -> Result<()> {
         let resp = self
@@ -1340,5 +1457,49 @@ mod network_tests {
             !msg.to_lowercase().contains("certificate") && !msg.to_lowercase().contains("tls"),
             "TLS failed: {msg}"
         );
+    }
+}
+
+#[cfg(test)]
+mod outcome_tests {
+    use super::*;
+    use crate::proto::table::{LsIssueNewError, LsReplaceOptimisticThread, LsResetUserBlockStatus};
+
+    #[test]
+    fn a_new_group_gets_the_real_key_or_the_refusal() {
+        let mut t = LsTable::default();
+        t.ls_replace_optimistic_thread
+            .push(LsReplaceOptimisticThread {
+                thread_key1: 10,
+                thread_key2: 77,
+                ..Default::default()
+            });
+        assert_eq!(create_group_outcome(&t, 10).unwrap(), 77);
+        assert!(create_group_outcome(&t, 11).is_err(), "someone else's");
+        assert!(create_group_outcome(&LsTable::default(), 10).is_err());
+        t.ls_issue_new_error.push(LsIssueNewError {
+            error_title: "Can't create".into(),
+            ..Default::default()
+        });
+        let e = create_group_outcome(&t, 10).unwrap_err().to_string();
+        assert_eq!(e, "Can't create");
+    }
+
+    #[test]
+    fn a_block_is_refused_only_by_a_failed_reset_for_that_person() {
+        let mut t = LsTable::default();
+        assert!(block_outcome(&t, 7).is_ok());
+        t.ls_reset_user_block_status.push(LsResetUserBlockStatus {
+            contact_id: 8,
+            success: false,
+            ..Default::default()
+        });
+        assert!(block_outcome(&t, 7).is_ok());
+        t.ls_reset_user_block_status.push(LsResetUserBlockStatus {
+            contact_id: 7,
+            success: false,
+            ..Default::default()
+        });
+        assert!(block_outcome(&t, 7).is_err());
     }
 }

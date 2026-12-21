@@ -329,6 +329,23 @@ impl App {
                                 click = Some(Click::AskLeave);
                             }
                         }
+                        if !thread.is_group {
+                            ui.add_space(14.0);
+                            let (label, action, color) = if thread.blocked {
+                                ("Unblock", RowAction::Unblock, p.accent)
+                            } else {
+                                ("Block", RowAction::AskBlock, p.error)
+                            };
+                            let block =
+                                egui::Button::new(RichText::new(label).color(color)).frame(false);
+                            if ui
+                                .add(block)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                click = Some(Click::Row(action));
+                            }
+                        }
                     });
             });
 
