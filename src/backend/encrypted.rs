@@ -1002,6 +1002,27 @@ impl Backend {
                     self.emit(ev);
                 }
             }
+            Event::ChatState(state) => {
+                let user: i64 = state.sender.user.parse().unwrap_or(0);
+                let Some(thread) = thread_of(&state.chat) else {
+                    return;
+                };
+                // Our own other devices typing are not shown.
+                if user == 0 || user == self.mapper.me() {
+                    return;
+                }
+                let name = self
+                    .mapper
+                    .contact_name(user)
+                    .unwrap_or_default()
+                    .to_string();
+                self.emit(UiEvent::Typing {
+                    thread,
+                    user_id: user,
+                    name,
+                    typing: state.composing,
+                });
+            }
             // Handled by the task.
             Event::Connected | Event::Disconnected(_) | Event::StoreChanged => {}
         }
@@ -1160,6 +1181,20 @@ impl Backend {
     }
 
     /// An encrypted chat was opened: tell the others what we read.
+    /// Tell an encrypted chat we are typing, or stopped (mautrix-meta
+    /// `HandleMatrixTyping`: a chat state to the chat's JID).
+    pub(super) fn send_encrypted_typing(&mut self, thread: ThreadKey, typing: bool) {
+        let Some(client) = self.e2ee_client() else {
+            return;
+        };
+        let chat = chat_jid(thread, self.is_group(thread));
+        tokio::spawn(async move {
+            if let Err(e) = client.send_chat_state(&chat, typing).await {
+                tracing::debug!(thread, error = %e, "typing indicator not sent");
+            }
+        });
+    }
+
     pub(super) fn open_encrypted(&mut self, thread: ThreadKey) {
         let unread = self.mapper.unread_from_others(thread);
         // Shown read even with no receipt to send (a chat marked unread here).

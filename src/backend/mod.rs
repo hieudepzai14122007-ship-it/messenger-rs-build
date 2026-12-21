@@ -966,14 +966,14 @@ impl Backend {
                 });
             }
             UiCommand::Typing { thread, typing } => {
+                if self.is_encrypted(thread) {
+                    return self.send_encrypted_typing(thread, typing);
+                }
                 let (Some(client), Some((thread_type, is_group))) =
                     (self.client().cloned(), self.mapper.thread_kind(thread))
                 else {
                     return;
                 };
-                if self.mapper.thread(thread).is_some_and(|t| t.encrypted) {
-                    return;
-                }
                 tokio::spawn(async move {
                     if let Err(e) = client
                         .set_typing(thread, thread_type, is_group, typing)
