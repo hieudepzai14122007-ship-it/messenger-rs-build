@@ -27,6 +27,8 @@ pub(super) enum Done {
     Blocked {
         thread: ThreadKey,
         blocked: bool,
+        /// What the chat showed before: put back if Messenger refuses.
+        before: bool,
         result: Result<(), String>,
     },
     Accepted {
@@ -42,6 +44,21 @@ pub(super) enum Done {
     PollRefused(String),
     /// A poll's loading ended (well or not): it may be asked for again.
     PollLoaded(i64),
+    /// Messenger refused our vote made at `made_ms`: put back the one before.
+    VoteRefused {
+        thread: ThreadKey,
+        message_id: String,
+        before: Option<crate::model::PollVote>,
+        made_ms: i64,
+        error: String,
+    },
+    /// Messenger refused to remove a message for us: it comes back, with the
+    /// chat's preview from before when that changed.
+    RemoveRefused {
+        message: Box<crate::model::ChatMessage>,
+        snippet: Option<super::mapper::Preview>,
+        error: String,
+    },
     GroupCreated {
         people: Vec<Person>,
         name: String,
@@ -139,9 +156,12 @@ impl Backend {
                 "Only the person in a one-to-one chat can be blocked.".into(),
             ));
         };
-        if let Some(ev) = self.mapper.set_blocked(thread, blocked) {
-            self.emit(ev);
-        }
+        // Already so (a second click): nothing to ask, nothing to undo.
+        let Some(ev) = self.mapper.set_blocked(thread, blocked) else {
+            return;
+        };
+        self.emit(ev);
+        let before = !blocked;
         let tx = self.internal_tx.clone();
         tokio::spawn(async move {
             let result = client
@@ -151,6 +171,7 @@ impl Backend {
             let _ = tx.send(Internal::Chats(Done::Blocked {
                 thread,
                 blocked,
+                before,
                 result,
             }));
         });
@@ -186,21 +207,27 @@ impl Backend {
         let Some(client) = self.client().cloned() else {
             return self.emit(UiEvent::Notice(OFFLINE.into()));
         };
-        let Some(message) = self.mapper.remove_message(thread, &message_id) else {
+        let Some((message, snippet, events)) = self.mapper.remove_for_me(thread, &message_id)
+        else {
             return;
         };
         self.emit(UiEvent::MessageRemoved {
             thread,
             id: message_id.clone(),
         });
+        for ev in events {
+            self.emit(ev);
+        }
+        self.keep(thread);
         let tx = self.internal_tx.clone();
         tokio::spawn(async move {
             if let Err(e) = client.delete_for_me(thread, &message_id).await {
                 tracing::warn!(thread, error = format!("{e:#}"), "delete for me failed");
-                let _ = tx.send(Internal::Undo {
+                let _ = tx.send(Internal::Chats(Done::RemoveRefused {
                     message: Box::new(message),
+                    snippet,
                     error: format!("Could not remove the message: {e:#}"),
-                });
+                }));
             }
         });
     }
@@ -345,10 +372,11 @@ impl Backend {
             Done::Blocked {
                 thread,
                 blocked,
+                before,
                 result: Err(e),
             } => {
                 tracing::warn!(thread, blocked, error = %e, "block change failed");
-                if let Some(ev) = self.mapper.set_blocked(thread, !blocked) {
+                if let Some(ev) = self.mapper.set_blocked(thread, before) {
                     self.emit(ev);
                 }
                 let what = if blocked { "block" } else { "unblock" };
@@ -459,6 +487,44 @@ impl Backend {
             }
             Done::PollLoaded(poll) => {
                 self.polls_loading.remove(&poll);
+            }
+            Done::VoteRefused {
+                thread,
+                message_id,
+                before,
+                made_ms,
+                error,
+            } => {
+                if let Some(m) = self
+                    .mapper
+                    .undo_poll_choices(thread, &message_id, before, made_ms)
+                {
+                    self.emit(UiEvent::MessagesUpserted {
+                        thread,
+                        messages: vec![m],
+                    });
+                    self.keep(thread);
+                }
+                self.emit(UiEvent::Notice(error));
+            }
+            Done::RemoveRefused {
+                message,
+                snippet,
+                error,
+            } => {
+                let restored = self.mapper.restore(*message);
+                let thread = restored.thread;
+                self.emit(UiEvent::MessagesUpserted {
+                    thread,
+                    messages: vec![restored],
+                });
+                if let Some((text, guessed)) = snippet
+                    && let Some(ev) = self.mapper.put_back_snippet(thread, text, guessed)
+                {
+                    self.emit(ev);
+                }
+                self.keep(thread);
+                self.emit(UiEvent::Notice(error));
             }
             Done::ChatStartFailed(e) => {
                 tracing::warn!(error = %e, "starting the chat failed");
