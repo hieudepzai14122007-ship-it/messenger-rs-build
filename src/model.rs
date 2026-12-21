@@ -391,6 +391,25 @@ pub enum UiCommand {
     DeleteThread {
         thread: ThreadKey,
     },
+    /// Rename a group chat.
+    RenameGroup {
+        thread: ThreadKey,
+        name: String,
+    },
+    /// Add people (user ids) to a group chat.
+    AddMembers {
+        thread: ThreadKey,
+        people: Vec<i64>,
+    },
+    /// Remove someone from a group chat.
+    RemoveMember {
+        thread: ThreadKey,
+        user_id: i64,
+    },
+    /// Leave a group chat; it leaves the list once Messenger says so.
+    LeaveGroup {
+        thread: ThreadKey,
+    },
     /// Find people to start a chat with; answered with `PeopleFound`.
     SearchPeople {
         query: String,

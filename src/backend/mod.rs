@@ -31,6 +31,7 @@ use crate::proto::http::{Cookies, HttpClient, load_messages_page};
 use crate::proto::sync::{CHANNEL_CONTACT, CHANNEL_MAILBOX, SyncParams, SyncState};
 use crate::proto::table::LsTable;
 use crate::update;
+use chats::GroupChange;
 use mapper::Mapper;
 
 /// Contact rows asked for in one request.
@@ -805,6 +806,16 @@ impl Backend {
             UiCommand::MarkUnread { thread } => self.mark_unread(thread),
             UiCommand::Mute { thread, until_ms } => self.mute(thread, until_ms),
             UiCommand::DeleteThread { thread } => self.delete_thread(thread),
+            UiCommand::RenameGroup { thread, name } => {
+                self.change_group(thread, GroupChange::Rename(name));
+            }
+            UiCommand::AddMembers { thread, people } => {
+                self.change_group(thread, GroupChange::Add(people));
+            }
+            UiCommand::RemoveMember { thread, user_id } => {
+                self.change_group(thread, GroupChange::Remove(user_id));
+            }
+            UiCommand::LeaveGroup { thread } => self.change_group(thread, GroupChange::Leave),
             UiCommand::SearchPeople { query } => self.search_people(query),
             UiCommand::StartChat { person } => self.start_chat(person),
             UiCommand::SetDraft { thread, text } => self.set_draft(thread, text),

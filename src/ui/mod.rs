@@ -7,6 +7,7 @@ pub mod desktop;
 mod emoji;
 mod fonts;
 mod forward;
+mod group;
 mod info;
 mod keys;
 mod link_card;
@@ -85,6 +86,10 @@ pub struct App {
     new_chat: Option<new_chat::NewChat>,
     /// A chat waiting for the "delete this chat?" answer.
     confirm_delete: Option<ThreadKey>,
+    /// A group change waiting for a yes.
+    group_confirm: Option<group::Confirm>,
+    /// The group name being typed in the details panel.
+    group_rename: Option<(ThreadKey, String)>,
 }
 
 impl App {
@@ -122,6 +127,8 @@ impl App {
             update: UpdateState::None,
             new_chat: None,
             confirm_delete: None,
+            group_confirm: None,
+            group_rename: None,
             scroll_list_to: None,
             forward: None,
             info_open: false,
@@ -176,6 +183,8 @@ impl App {
         self.confirm_logout = false;
         self.new_chat = None;
         self.confirm_delete = None;
+        self.group_confirm = None;
+        self.group_rename = None;
         self.viewer = None;
         self.voice.reset();
     }
@@ -383,6 +392,7 @@ impl eframe::App for App {
                     self.viewer_ui(&ctx);
                     self.settings_dialog(&ctx);
                     self.delete_dialog(&ctx);
+                    self.group_dialog(&ctx);
                     self.new_chat_dialog(&ctx);
                     self.forward_dialog(&ctx);
                     self.sync_drafts();

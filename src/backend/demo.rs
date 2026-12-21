@@ -287,6 +287,49 @@ impl Demo {
                 }
                 self.emit(UiEvent::ThreadRemoved(thread));
             }
+            UiCommand::RenameGroup { thread, name } => {
+                if let Some(t) = self.thread_mut(thread) {
+                    t.summary.name = name;
+                    let summary = t.summary.clone();
+                    self.emit(UiEvent::ThreadsUpserted(vec![summary]));
+                }
+            }
+            UiCommand::AddMembers { thread, people } => {
+                let named: Vec<(i64, String)> = people
+                    .into_iter()
+                    .filter_map(|id| self.name_of(id).map(|name| (id, name)))
+                    .collect();
+                if let Some(t) = self.thread_mut(thread) {
+                    for (id, name) in named {
+                        if t.people.iter().any(|(p, _)| *p == id) {
+                            continue;
+                        }
+                        t.receipts.push(ReadReceipt {
+                            user_id: id,
+                            name: name.clone(),
+                            watermark_ms: 0,
+                            picture_url: demo_face(&name),
+                        });
+                        t.people.push((id, name));
+                    }
+                    self.emit_receipts(thread);
+                }
+            }
+            UiCommand::RemoveMember { thread, user_id } => {
+                if let Some(t) = self.thread_mut(thread) {
+                    t.people.retain(|(id, _)| *id != user_id);
+                    t.receipts.retain(|r| r.user_id != user_id);
+                    self.emit_receipts(thread);
+                }
+            }
+            UiCommand::LeaveGroup { thread } => {
+                self.threads.retain(|t| t.summary.key != thread);
+                self.answering.retain(|&k| k != thread);
+                if self.open == Some(thread) {
+                    self.open = None;
+                }
+                self.emit(UiEvent::ThreadRemoved(thread));
+            }
             UiCommand::SearchPeople { query } => {
                 let people = self.find_people(&query);
                 self.emit(UiEvent::PeopleFound {
@@ -1028,6 +1071,27 @@ impl Demo {
 
     /// Everyone in the one-to-one demo chats, and a few people with no chat
     /// yet, whose name has `query` in it.
+    /// The name of someone the demo knows: in a chat, or one of the people
+    /// a search can find.
+    fn name_of(&self, id: i64) -> Option<String> {
+        self.threads
+            .iter()
+            .flat_map(|t| &t.people)
+            .find(|(p, _)| *p == id)
+            .map(|(_, name)| name.clone())
+            .or_else(|| {
+                let i = usize::try_from(id - 300_000).ok()?;
+                NEW_PEOPLE.get(i).map(|(name, _)| (*name).to_string())
+            })
+    }
+
+    fn emit_receipts(&mut self, thread: ThreadKey) {
+        if let Some(t) = self.threads.iter().find(|t| t.summary.key == thread) {
+            let receipts = t.receipts.clone();
+            self.emit(UiEvent::ReadReceipts { thread, receipts });
+        }
+    }
+
     fn find_people(&self, query: &str) -> Vec<Person> {
         let query = query.trim().to_lowercase();
         let in_chats = self

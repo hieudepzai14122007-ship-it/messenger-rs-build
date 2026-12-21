@@ -375,6 +375,19 @@ pub fn pin_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
     );
 }
 
+/// One check mark, `size` points across.
+pub fn check_mark(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    let r = size / 2.0;
+    painter.add(egui::Shape::line(
+        vec![
+            center + vec2(-0.5 * r, 0.0),
+            center + vec2(-0.15 * r, 0.38 * r),
+            center + vec2(0.55 * r, -0.42 * r),
+        ],
+        Stroke::new(size * 0.14, color),
+    ));
+}
+
 /// Two check marks (mark everything read), `size` points across.
 pub fn double_check_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
     let r = size / 2.0;

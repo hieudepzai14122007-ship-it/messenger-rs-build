@@ -2,9 +2,9 @@
 //! read or unread, mute, delete), the "delete this chat?" question, and
 //! keeping drafts.
 
-use egui::{Align, Color32, CornerRadius, FontId, Frame, Id, Margin, RichText, vec2};
+use egui::{Id, RichText};
 
-use super::{App, fonts, theme};
+use super::{App, theme};
 use crate::model::{ThreadKey, ThreadSummary, UiCommand};
 
 const MINUTE_MS: i64 = 60_000;
@@ -145,52 +145,13 @@ impl App {
             self.confirm_delete = None;
             return;
         };
-        let p = theme::palette(ctx);
-        let mut answer = None;
-        let frame = Frame::popup(&ctx.global_style())
-            .inner_margin(Margin::same(20))
-            .corner_radius(CornerRadius::same(12));
-        let modal = egui::Modal::new(Id::unique(("delete_chat", key)))
-            .frame(frame)
-            .show(ctx, |ui| {
-                ui.set_width(360.0);
-                ui.label(
-                    RichText::new(title)
-                        .font(FontId::new(17.0, fonts::bold()))
-                        .color(p.text),
-                );
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(
-                        "It is deleted from your Messenger account, on every device. \
-                         The others in it keep their copy. This can't be undone.",
-                    )
-                    .color(p.text_weak),
-                );
-                ui.add_space(14.0);
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    let delete = egui::Button::new(
-                        RichText::new("Delete")
-                            .font(FontId::new(14.0, fonts::bold()))
-                            .color(Color32::WHITE),
-                    )
-                    .fill(p.error)
-                    .corner_radius(CornerRadius::same(8))
-                    .min_size(vec2(84.0, 32.0));
-                    if ui.add(delete).clicked() {
-                        answer = Some(true);
-                    }
-                    let cancel = egui::Button::new("Cancel")
-                        .corner_radius(CornerRadius::same(8))
-                        .min_size(vec2(84.0, 32.0));
-                    if ui.add(cancel).clicked() {
-                        answer = Some(false);
-                    }
-                });
-            });
-        if modal.should_close() && answer.is_none() {
-            answer = Some(false);
-        }
+        let q = super::group::Question {
+            title: &title,
+            body: "It is deleted from your Messenger account, on every device. \
+                   The others in it keep their copy. This can't be undone.",
+            action: "Delete",
+        };
+        let answer = super::group::ask(ctx, Id::unique(("delete_chat", key)), &q);
         if let Some(yes) = answer {
             self.confirm_delete = None;
             if yes {

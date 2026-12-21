@@ -1,5 +1,6 @@
 //! "New message": the pencil button next to the chat list's title, and the
-//! dialog that finds a chat or a person to write to.
+//! dialog that finds a chat or a person to write to. The same dialog adds
+//! people to a group, from its details panel.
 
 use std::time::{Duration, Instant};
 
@@ -29,9 +30,31 @@ pub(super) struct NewChat {
     /// The answer to `asked`; `None` while waiting.
     found: Option<Result<Vec<Person>, String>>,
     focused: bool,
+    /// Adding people to this group, rather than starting a chat.
+    add_to: Option<ThreadKey>,
+    /// The people picked to add, in the order picked.
+    chosen: Vec<Person>,
 }
 
 impl NewChat {
+    /// The dialog that adds people to the group `thread`.
+    pub(super) fn add_people(thread: ThreadKey) -> Self {
+        Self {
+            add_to: Some(thread),
+            ..Self::default()
+        }
+    }
+
+    /// Picks someone to add, or unpicks them.
+    fn toggle(&mut self, person: &Person) {
+        match self.chosen.iter().position(|c| c.id == person.id) {
+            Some(i) => {
+                self.chosen.remove(i);
+            }
+            None => self.chosen.push(person.clone()),
+        }
+    }
+
     /// Messenger answered: keep it if it is for the latest query.
     pub(super) fn answer(&mut self, query: &str, people: Result<Vec<Person>, String>) {
         if query == self.asked {
@@ -61,6 +84,8 @@ impl NewChat {
 enum Pick {
     Chat(ThreadKey),
     Person(Person),
+    /// Add the chosen people to the group.
+    Add,
 }
 
 impl App {
@@ -98,8 +123,13 @@ impl App {
 
         let p = theme::palette(ctx);
         let query = text::fold(dialog.query.trim());
+        let adding = dialog.add_to.is_some();
+        // People already in the group are not offered again.
+        let members: Vec<i64> = dialog.add_to.map_or_else(Vec::new, |k| {
+            self.store.receipts(k).iter().map(|r| r.user_id).collect()
+        });
         // Chats already in the list whose name matches.
-        let chats: Vec<ThreadKey> = if query.is_empty() {
+        let chats: Vec<ThreadKey> = if query.is_empty() || adding {
             Vec::new()
         } else {
             let keys = self.store.sorted_keys().to_vec();
@@ -123,15 +153,30 @@ impl App {
             .frame(frame)
             .show(ctx, |ui| {
                 ui.set_width(380.0);
+                let title = if adding { "Add people" } else { "New message" };
                 ui.label(
-                    RichText::new("New message")
+                    RichText::new(title)
                         .font(FontId::new(17.0, fonts::bold()))
                         .color(p.text),
                 );
+                if adding && !dialog.chosen.is_empty() {
+                    ui.add_space(4.0);
+                    let names: Vec<&str> = dialog.chosen.iter().map(|c| c.name.as_str()).collect();
+                    ui.label(
+                        RichText::new(format!("Adding: {}", names.join(", ")))
+                            .color(p.text_weak)
+                            .small(),
+                    );
+                }
                 ui.add_space(10.0);
+                let placeholder = if adding {
+                    "Type a name"
+                } else {
+                    "To: type a name"
+                };
                 let field = ui.add(
                     TextEdit::singleline(&mut dialog.query)
-                        .hint_text("To: type a name")
+                        .hint_text(placeholder)
                         .frame(
                             Frame::new()
                                 .fill(p.field_bg)
@@ -156,7 +201,12 @@ impl App {
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         if query.is_empty() {
-                            hint(ui, &p, "Type a name to find a chat or someone to write to.");
+                            let text = if adding {
+                                "Type a name to find someone to add."
+                            } else {
+                                "Type a name to find a chat or someone to write to."
+                            };
+                            hint(ui, &p, text);
                             return;
                         }
                         if !chats.is_empty() {
@@ -173,6 +223,7 @@ impl App {
                                     detail,
                                     t.key,
                                     t.picture_url.as_deref(),
+                                    false,
                                 ) {
                                     pick = Some(Pick::Chat(key));
                                 }
@@ -191,12 +242,15 @@ impl App {
                             Some(Err(e)) => hint(ui, &p, e),
                             Some(Ok(people)) => {
                                 // People whose chat is listed above are not listed twice.
-                                let new: Vec<&Person> =
-                                    people.iter().filter(|x| !chats.contains(&x.id)).collect();
+                                let new: Vec<&Person> = people
+                                    .iter()
+                                    .filter(|x| !chats.contains(&x.id) && !members.contains(&x.id))
+                                    .collect();
                                 if new.is_empty() {
                                     hint(ui, &p, "No one else found.");
                                 }
                                 for person in new {
+                                    let chosen = dialog.chosen.iter().any(|c| c.id == person.id);
                                     if person_row(
                                         ui,
                                         &p,
@@ -204,6 +258,7 @@ impl App {
                                         &person.detail,
                                         person.id,
                                         person.picture_url.as_deref(),
+                                        chosen,
                                     ) {
                                         pick = Some(Pick::Person(person.clone()));
                                     }
@@ -212,8 +267,12 @@ impl App {
                             None => {}
                         }
                     });
+                // Adding: Enter adds the people picked.
+                if enter && adding && pick.is_none() && !dialog.chosen.is_empty() {
+                    pick = Some(Pick::Add);
+                }
                 // Enter opens the first chat, or else the first person found.
-                if enter && pick.is_none() {
+                if enter && !adding && pick.is_none() {
                     pick = chats
                         .first()
                         .map(|&k| Pick::Chat(k))
@@ -227,6 +286,23 @@ impl App {
                 // height left, so the dialog would never shrink as results go.
                 let row = vec2(ui.available_width(), 32.0);
                 ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(Align::Center), |ui| {
+                    if adding {
+                        let label = match dialog.chosen.len() {
+                            0 | 1 => "Add".to_string(),
+                            n => format!("Add {n}"),
+                        };
+                        let add = egui::Button::new(
+                            RichText::new(label)
+                                .font(FontId::new(14.0, fonts::bold()))
+                                .color(egui::Color32::WHITE),
+                        )
+                        .fill(p.accent)
+                        .corner_radius(CornerRadius::same(8))
+                        .min_size(vec2(84.0, 32.0));
+                        if ui.add_enabled(!dialog.chosen.is_empty(), add).clicked() {
+                            pick = Some(Pick::Add);
+                        }
+                    }
                     let cancel = egui::Button::new("Cancel")
                         .corner_radius(CornerRadius::same(8))
                         .min_size(vec2(84.0, 32.0));
@@ -239,6 +315,16 @@ impl App {
             close = true;
         }
         match pick {
+            Some(Pick::Person(person)) if adding => {
+                dialog.toggle(&person);
+                self.new_chat = Some(dialog);
+            }
+            Some(Pick::Add) => {
+                if let Some(thread) = dialog.add_to {
+                    let people = dialog.chosen.iter().map(|c| c.id).collect();
+                    self.send(UiCommand::AddMembers { thread, people });
+                }
+            }
             Some(Pick::Chat(key)) => {
                 self.search.clear();
                 self.select_thread(key);
@@ -279,6 +365,7 @@ fn person_row(
     detail: &str,
     seed: i64,
     picture: Option<&str>,
+    chosen: bool,
 ) -> bool {
     let width = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(vec2(width, ROW_HEIGHT), Sense::click());
@@ -287,13 +374,24 @@ fn person_row(
     }
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let painter = ui.painter_at(rect);
-    if resp.hovered() {
+    if chosen {
+        painter.rect_filled(rect, CornerRadius::same(10), p.row_selected);
+    } else if resp.hovered() {
         painter.rect_filled(rect, CornerRadius::same(10), p.row_hover);
     }
+    // A picked person (adding to a group): a check at the right.
+    let right = if chosen {
+        let c = pos2(rect.right() - 20.0, rect.center().y);
+        painter.circle_filled(c, 10.0, p.accent);
+        widgets::check_mark(&painter, c, 10.0, egui::Color32::WHITE);
+        rect.right() - 36.0
+    } else {
+        rect.right() - 8.0
+    };
     let avatar = pos2(rect.left() + 8.0 + AVATAR_RADIUS, rect.center().y);
     widgets::avatar(&painter, avatar, AVATAR_RADIUS, name, seed, picture);
     let left = avatar.x + AVATAR_RADIUS + 12.0;
-    let max = (rect.right() - 8.0 - left).max(10.0);
+    let max = (right - left).max(10.0);
     let name_galley = widgets::one_line(ui, name, FontId::proportional(15.0), p.text, max);
     if detail.is_empty() {
         let y = rect.center().y - name_galley.size().y / 2.0;

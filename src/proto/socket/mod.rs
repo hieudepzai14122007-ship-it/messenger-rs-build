@@ -336,6 +336,61 @@ impl Task for DeleteThreadTask {
     }
 }
 
+/// Rename a group. Go: `RenameThreadTask` (socket/threads.go).
+#[derive(Debug, Clone, Serialize)]
+pub struct RenameThreadTask {
+    pub thread_key: i64,
+    pub thread_name: String,
+    /// 1
+    pub sync_group: i64,
+}
+
+impl Task for RenameThreadTask {
+    fn label(&self) -> &str {
+        "32"
+    }
+    fn queue_name(&self) -> String {
+        self.thread_key.to_string()
+    }
+}
+
+/// Add people to a group. Go: `AddParticipantsTask` (socket/threads.go).
+#[derive(Debug, Clone, Serialize)]
+pub struct AddParticipantsTask {
+    pub thread_key: i64,
+    pub contact_ids: Vec<i64>,
+    /// 1
+    pub sync_group: i64,
+}
+
+impl Task for AddParticipantsTask {
+    fn label(&self) -> &str {
+        "23"
+    }
+    fn queue_name(&self) -> String {
+        self.thread_key.to_string()
+    }
+}
+
+/// Remove someone from a group; ourselves to leave it. Go:
+/// `RemoveParticipantTask` (socket/threads.go).
+#[derive(Debug, Clone, Serialize)]
+pub struct RemoveParticipantTask {
+    pub thread_id: i64,
+    pub contact_id: i64,
+    /// 1
+    pub sync_group: i64,
+}
+
+impl Task for RemoveParticipantTask {
+    fn label(&self) -> &str {
+        "140"
+    }
+    fn queue_name(&self) -> String {
+        "remove_participant_v2".into()
+    }
+}
+
 /// Search people (and chats) by name. Go: `SearchUserTask` (socket/contacts.go).
 /// MX sends a secondary copy of each search too, and ignores its answer.
 #[derive(Debug, Clone, Serialize)]
@@ -997,6 +1052,45 @@ mod tests {
             r#"{"wa_jid":5,"offline_thread_key":9,"thread_type":15,"folder_type":0,"bump_timestamp_ms":7,"tam_thread_subtype":0}"#
         );
         assert_eq!((create.label(), create.queue_name().as_str()), ("388", "9"));
+    }
+
+    #[test]
+    fn group_tasks_match_messagix() {
+        let rename = RenameThreadTask {
+            thread_key: 5,
+            thread_name: "Book \"club\"".into(),
+            sync_group: 1,
+        };
+        assert_eq!(
+            serde_json::to_string(&rename).unwrap(),
+            r#"{"thread_key":5,"thread_name":"Book \"club\"","sync_group":1}"#
+        );
+        assert_eq!((rename.label(), rename.queue_name().as_str()), ("32", "5"));
+
+        let add = AddParticipantsTask {
+            thread_key: 5,
+            contact_ids: vec![11, 12],
+            sync_group: 1,
+        };
+        assert_eq!(
+            serde_json::to_string(&add).unwrap(),
+            r#"{"thread_key":5,"contact_ids":[11,12],"sync_group":1}"#
+        );
+        assert_eq!((add.label(), add.queue_name().as_str()), ("23", "5"));
+
+        let remove = RemoveParticipantTask {
+            thread_id: 5,
+            contact_id: 11,
+            sync_group: 1,
+        };
+        assert_eq!(
+            serde_json::to_string(&remove).unwrap(),
+            r#"{"thread_id":5,"contact_id":11,"sync_group":1}"#
+        );
+        assert_eq!(
+            (remove.label(), remove.queue_name().as_str()),
+            ("140", "remove_participant_v2")
+        );
     }
 
     #[test]

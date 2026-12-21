@@ -17,12 +17,12 @@ use tokio::sync::{mpsc, oneshot};
 use super::dgw::{PersistentStream, Socket, StreamInit};
 use super::lightspeed::parse_publish_payload;
 use super::socket::{
-    Counters, CreateThreadTask, CreateWhatsAppThreadTask, DeleteMessageTask, DeleteThreadTask,
-    EditMessageTask, FetchMessagesTask, FetchThreadsTask, GetContactsFullTask, IssuedTask,
-    LS_TYPE_STATELESS, LS_TYPE_TASKS, MentionData, MuteCallsFromThreadTask, MuteThreadTask,
-    PublishResponse, SearchUserTask, SendMessageTask, SendReactionTask, TOP_OF_INBOX_TS, Task,
-    TaskBatch, ThreadMarkReadTask, UpdatePresenceTask, encode_ls_request, epoch_id, now_ms,
-    stateless_task,
+    AddParticipantsTask, Counters, CreateThreadTask, CreateWhatsAppThreadTask, DeleteMessageTask,
+    DeleteThreadTask, EditMessageTask, FetchMessagesTask, FetchThreadsTask, GetContactsFullTask,
+    IssuedTask, LS_TYPE_STATELESS, LS_TYPE_TASKS, MentionData, MuteCallsFromThreadTask,
+    MuteThreadTask, PublishResponse, RemoveParticipantTask, RenameThreadTask, SearchUserTask,
+    SendMessageTask, SendReactionTask, TOP_OF_INBOX_TS, Task, TaskBatch, ThreadMarkReadTask,
+    UpdatePresenceTask, encode_ls_request, epoch_id, now_ms, stateless_task,
 };
 use super::sync::{
     KeyStore, MINIMAL_FB_SYNC, SYNC_STATUS_RESYNC, SyncBlock, SyncState, ThreadRange,
@@ -667,6 +667,43 @@ impl Client {
             sync_group,
         };
         let resp = self.execute(&[&mute, &calls]).await?;
+        task_outcome(&resp)
+    }
+
+    /// Rename a group (MX `HandleMatrixRoomName`).
+    pub async fn rename_thread(&self, thread: ThreadKey, name: &str) -> Result<()> {
+        let resp = self
+            .execute(&[&RenameThreadTask {
+                thread_key: thread,
+                thread_name: name.to_string(),
+                sync_group: 1,
+            }])
+            .await?;
+        task_outcome(&resp)
+    }
+
+    /// Add people to a group (MX `HandleMatrixMembership`, invite).
+    pub async fn add_participants(&self, thread: ThreadKey, people: &[i64]) -> Result<()> {
+        let resp = self
+            .execute(&[&AddParticipantsTask {
+                thread_key: thread,
+                contact_ids: people.to_vec(),
+                sync_group: 1,
+            }])
+            .await?;
+        task_outcome(&resp)
+    }
+
+    /// Remove someone from a group, or ourselves to leave it (MX
+    /// `HandleMatrixMembership`, kick and leave).
+    pub async fn remove_participant(&self, thread: ThreadKey, user: i64) -> Result<()> {
+        let resp = self
+            .execute(&[&RemoveParticipantTask {
+                thread_id: thread,
+                contact_id: user,
+                sync_group: 1,
+            }])
+            .await?;
         task_outcome(&resp)
     }
 

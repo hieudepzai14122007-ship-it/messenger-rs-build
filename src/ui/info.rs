@@ -125,6 +125,12 @@ enum Click {
     },
     Link(String),
     MoreMedia,
+    StartRename,
+    Rename(String),
+    CancelRename,
+    AddPeople,
+    AskRemove(Member),
+    AskLeave,
 }
 
 impl App {
@@ -140,10 +146,16 @@ impl App {
         let p = theme::palette(ui.ctx());
         let now = text::now_ms();
         let shared = shared(self.store.messages(key));
+        let manage = super::group::can_manage(&thread);
         let members = thread
             .is_group
             .then(|| members(self.store.receipts(key)))
-            .filter(|m| m.len() > 1);
+            .filter(|m| m.len() > 1 || manage);
+        let mut renaming = self
+            .group_rename
+            .take()
+            .filter(|(k, _)| *k == key && manage)
+            .map(|(_, typed)| typed);
         let mut click = None;
         let media_shown = self.info_media_shown.max(MEDIA_STEP);
 
@@ -187,11 +199,32 @@ impl App {
                                 thread.picture_url.as_deref(),
                             );
                             ui.add_space(6.0);
-                            ui.label(
-                                RichText::new(&thread.name)
-                                    .font(FontId::new(17.0, fonts::bold()))
-                                    .color(p.text),
-                            );
+                            if let Some(typed) = &mut renaming {
+                                if let Some(c) = rename_field(ui, &p, key, typed) {
+                                    click = Some(c);
+                                }
+                            } else {
+                                let name = ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&thread.name)
+                                            .font(FontId::new(17.0, fonts::bold()))
+                                            .color(p.text),
+                                    )
+                                    .sense(if manage {
+                                        Sense::click()
+                                    } else {
+                                        Sense::hover()
+                                    }),
+                                );
+                                if manage
+                                    && name
+                                        .on_hover_cursor(egui::CursorIcon::Text)
+                                        .on_hover_text("Rename the group")
+                                        .clicked()
+                                {
+                                    click = Some(Click::StartRename);
+                                }
+                            }
                             let kind = if thread.encrypted {
                                 "End-to-end encrypted"
                             } else if thread.is_group {
@@ -215,8 +248,15 @@ impl App {
 
                         if let Some(members) = &members {
                             section(ui, &p, &format!("Members · {}", members.len()));
+                            if manage && add_row(ui, &p).clicked() {
+                                click = Some(Click::AddPeople);
+                            }
                             for m in members {
-                                member_row(ui, &p, m);
+                                // We are not removed from here: "Leave group" is.
+                                let removable = manage && m.id != 0;
+                                if member_row(ui, &p, m, removable) {
+                                    click = Some(Click::AskRemove(m.clone()));
+                                }
                             }
                         }
 
@@ -276,11 +316,44 @@ impl App {
                             .color(p.text_weak)
                             .small(),
                         );
+                        if manage {
+                            ui.add_space(14.0);
+                            let leave =
+                                egui::Button::new(RichText::new("Leave group").color(p.error))
+                                    .frame(false);
+                            if ui
+                                .add(leave)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                click = Some(Click::AskLeave);
+                            }
+                        }
                     });
             });
 
+        // Still typing a name: kept for the next frame.
+        if !matches!(click, Some(Click::Rename(_) | Click::CancelRename))
+            && let Some(typed) = renaming
+        {
+            self.group_rename = Some((key, typed));
+        }
         match click {
             None => {}
+            Some(Click::StartRename) => self.group_rename = Some((key, thread.name.clone())),
+            Some(Click::Rename(typed)) => self.rename_group(key, &typed),
+            Some(Click::CancelRename) => {}
+            Some(Click::AddPeople) => {
+                self.new_chat = Some(super::new_chat::NewChat::add_people(key));
+            }
+            Some(Click::AskRemove(m)) => {
+                self.group_confirm = Some(super::group::Confirm::Remove {
+                    thread: key,
+                    user_id: m.id,
+                    name: m.name,
+                });
+            }
+            Some(Click::AskLeave) => self.group_confirm = Some(super::group::Confirm::Leave(key)),
             Some(Click::Close) => self.info_open = false,
             Some(Click::Search) => self.view(key).open_search(),
             Some(Click::Row(action)) => self.row_action(key, action),
@@ -462,25 +535,121 @@ fn empty(ui: &mut egui::Ui, p: &theme::Palette, text: &str) {
     ui.label(RichText::new(text).color(p.text_weak).small());
 }
 
-fn member_row(ui: &mut egui::Ui, p: &theme::Palette, member: &Member) {
+/// The name being typed for a group: Enter keeps it, Esc (or a click
+/// elsewhere) cancels it.
+fn rename_field(
+    ui: &mut egui::Ui,
+    p: &theme::Palette,
+    key: ThreadKey,
+    typed: &mut String,
+) -> Option<Click> {
+    let id = egui::Id::unique(("group_name", key));
+    let field = ui.add(
+        egui::TextEdit::singleline(typed)
+            .id(id)
+            .char_limit(super::group::MAX_NAME_CHARS)
+            .align(egui::Align2::CENTER_CENTER)
+            .font(FontId::new(16.0, fonts::bold()))
+            .frame(
+                Frame::new()
+                    .fill(p.field_bg)
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(8, 4)),
+            )
+            .desired_width(ui.available_width() - 8.0),
+    );
+    if !field.has_focus() && !field.lost_focus() && !ui.memory(|m| m.had_focus_last_frame(id)) {
+        field.request_focus();
+    }
+    ui.label(
+        RichText::new("Enter to save, Esc to cancel")
+            .color(p.text_weak)
+            .small(),
+    );
+    if field.lost_focus() {
+        let (enter, escape) = ui.input(|i| {
+            (
+                i.key_pressed(egui::Key::Enter),
+                i.key_pressed(egui::Key::Escape),
+            )
+        });
+        return Some(if enter && !escape {
+            Click::Rename(typed.clone())
+        } else {
+            Click::CancelRename
+        });
+    }
+    None
+}
+
+/// "Add people", in line with the members: a round "+" and the words.
+fn add_row(ui: &mut egui::Ui, p: &theme::Palette) -> egui::Response {
+    let width = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 36.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        if resp.hovered() {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(8), p.row_hover);
+        }
+        let c = pos2(rect.left() + 14.0, rect.center().y);
+        ui.painter().circle_filled(c, 14.0, p.field_bg);
+        let stroke = Stroke::new(1.8, p.text);
+        ui.painter()
+            .line_segment([c - vec2(6.0, 0.0), c + vec2(6.0, 0.0)], stroke);
+        ui.painter()
+            .line_segment([c - vec2(0.0, 6.0), c + vec2(0.0, 6.0)], stroke);
+        let left = c.x + 22.0;
+        let galley = widgets::one_line(
+            ui,
+            "Add people",
+            FontId::proportional(14.0),
+            p.text,
+            rect.right() - left,
+        );
+        let y = rect.center().y - galley.size().y / 2.0;
+        ui.painter().galley(pos2(left, y), galley, p.text);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// A member of the group, with a remove button on hover when `removable`.
+/// True when that button was clicked.
+fn member_row(ui: &mut egui::Ui, p: &theme::Palette, member: &Member, removable: bool) -> bool {
     let (name, seed) = (member.name.as_str(), member.id);
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(vec2(width, 36.0), Sense::hover());
     if !ui.is_rect_visible(rect) {
-        return;
+        return false;
+    }
+    let mut remove = false;
+    let mut right = rect.right();
+    if removable && ui.rect_contains_pointer(rect) {
+        let b = egui::Rect::from_center_size(
+            pos2(rect.right() - 24.0, rect.center().y),
+            vec2(24.0, 24.0),
+        );
+        let button = ui
+            .interact(
+                b,
+                egui::Id::unique(("remove_member", member.id)),
+                Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(format!("Remove {name} from the group"));
+        if button.hovered() {
+            ui.painter().circle_filled(b.center(), 12.0, p.row_hover);
+        }
+        widgets::close_icon(ui.painter(), b.center(), 10.0, p.text_weak);
+        remove = button.clicked();
+        right = b.left() - 4.0;
     }
     let c = pos2(rect.left() + 14.0, rect.center().y);
     widgets::avatar(ui.painter(), c, 14.0, name, seed, member.picture.as_deref());
     let left = c.x + 22.0;
-    let galley = widgets::one_line(
-        ui,
-        name,
-        FontId::proportional(14.0),
-        p.text,
-        rect.right() - left,
-    );
+    let galley = widgets::one_line(ui, name, FontId::proportional(14.0), p.text, right - left);
     let y = rect.center().y - galley.size().y / 2.0;
     ui.painter().galley(pos2(left, y), galley, p.text);
+    remove
 }
 
 /// A file or link: its name on one line and a weaker line under it.
