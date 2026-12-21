@@ -22,6 +22,8 @@ pub(super) enum Action {
     Replace(String),
     Add,
     Ignore,
+    /// Turn spell check on or off.
+    Toggle,
 }
 
 /// The draft's "@Name" mentions (the names picked from the "@" list), which are
@@ -119,23 +121,36 @@ fn wave(x0: f32, x1: f32, y: f32) -> Vec<Pos2> {
     points
 }
 
-/// The right-click menu for a misspelled word.
-pub(super) fn menu(ui: &mut egui::Ui, target: &Target, weak: Color32) -> Option<Action> {
+/// The message box's right-click menu: for a misspelled word its suggestions,
+/// "Add to dictionary" and "Ignore"; always "Check spelling" to turn it on or off.
+pub(super) fn menu(
+    ui: &mut egui::Ui,
+    target: Option<&Target>,
+    on: bool,
+    weak: Color32,
+) -> Option<Action> {
     let mut action = None;
-    if target.suggestions.is_empty() {
-        ui.label(egui::RichText::new("No suggestions").color(weak));
-    }
-    for s in &target.suggestions {
-        if ui.button(egui::RichText::new(s).strong()).clicked() {
-            action = Some(Action::Replace(s.clone()));
+    if let Some(target) = target {
+        if target.suggestions.is_empty() {
+            ui.label(egui::RichText::new("No suggestions").color(weak));
         }
+        for s in &target.suggestions {
+            if ui.button(egui::RichText::new(s).strong()).clicked() {
+                action = Some(Action::Replace(s.clone()));
+            }
+        }
+        ui.separator();
+        if ui.button("Add to dictionary").clicked() {
+            action = Some(Action::Add);
+        }
+        if ui.button("Ignore").clicked() {
+            action = Some(Action::Ignore);
+        }
+        ui.separator();
     }
-    ui.separator();
-    if ui.button("Add to dictionary").clicked() {
-        action = Some(Action::Add);
-    }
-    if ui.button("Ignore").clicked() {
-        action = Some(Action::Ignore);
+    let mut checked = on;
+    if ui.checkbox(&mut checked, "Check spelling").clicked() {
+        action = Some(Action::Toggle);
     }
     if action.is_some() {
         ui.close();

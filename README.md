@@ -334,7 +334,9 @@ Hover over a message to see three buttons next to it: **react**, **reply** and
 - **Spell check:** misspelled words get a red wavy line in the message box (the
   word you are still typing is left alone, and so are links, @mentions and
   numbers). Right-click one for up to five suggestions, *Add to dictionary* or
-  *Ignore*. *Settings → Spelling* turns it off or picks English, Vietnamese or both.
+  *Ignore*. To turn it off or on, right-click anywhere in the message box and
+  click *Check spelling*, or use *Settings → Spelling*, which also picks English,
+  Vietnamese or both.
   The dictionaries come with the app and nothing is sent anywhere; your added
   words are kept in `prefs.json`.
 - **Forward:** *More → Forward* lists your chats, with a search field; *Send* next

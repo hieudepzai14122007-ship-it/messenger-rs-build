@@ -566,7 +566,7 @@ impl App {
         let mut spell_action = None;
         let composer_id = Id::unique(("composer", key));
         let mention_list = self.mention_keys(ui.ctx(), thread, composer_id);
-        let spell_on = self.desktop.prefs.spell_check && self.desktop.prefs.spell_langs().any();
+        let spell_on = self.desktop.prefs.spell_check_on();
         if spell_on && !self.spell.ready() {
             let ctx = ui.ctx().clone();
             self.spell.load(move || ctx.request_repaint());
@@ -669,14 +669,17 @@ impl App {
                                         }
                                     });
                             }
-                            if let Some(target) = &view.spell_target {
-                                response.context_menu(|ui| {
-                                    if let Some(a) = super::spell::menu(ui, target, p.text_weak) {
-                                        spell_action = Some((a, target.clone()));
-                                    }
-                                });
-                            }
+                        } else if response.secondary_clicked() {
+                            view.spell_target = None;
                         }
+                        // Right-click anywhere in the box: the word's suggestions, if
+                        // any, and "Check spelling" to turn it on or off.
+                        let target = view.spell_target.as_ref().filter(|_| spell_on);
+                        response.context_menu(|ui| {
+                            if let Some(a) = super::spell::menu(ui, target, spell_on, p.text_weak) {
+                                spell_action = Some((a, target.cloned()));
+                            }
+                        });
                         if std::mem::take(&mut view.focus_composer) {
                             response.request_focus();
                         }
@@ -775,8 +778,9 @@ impl App {
             }
         });
         if let Some((action, target)) = spell_action {
+            // Only a replaced word changes the text (and says we are typing).
+            typed |= matches!(action, super::spell::Action::Replace(_));
             self.spell_picked(ui.ctx(), key, action, target);
-            typed = true;
         }
         if let Some(n) = need {
             self.stickers.asked(&n);
@@ -832,12 +836,17 @@ impl App {
         ctx: &egui::Context,
         key: ThreadKey,
         action: super::spell::Action,
-        target: super::spell::Target,
+        target: Option<super::spell::Target>,
     ) {
         let view = self.views.entry(key).or_default();
         view.spell_target = None;
-        match action {
-            super::spell::Action::Replace(with) => {
+        let prefs = &mut self.desktop.prefs;
+        match (action, target) {
+            (super::spell::Action::Toggle, _) => {
+                prefs.toggle_spell_check();
+                self.desktop.save_prefs();
+            }
+            (super::spell::Action::Replace(with), Some(target)) => {
                 // Only if the word is still where it was when the menu opened.
                 if view.draft.get(target.range.clone()) == Some(target.word.as_str()) {
                     let start = view.draft[..target.range.start].chars().count();
@@ -852,12 +861,13 @@ impl App {
                     state.store(ctx, id);
                 }
             }
-            super::spell::Action::Add => {
-                if crate::spell::add_word(&mut self.desktop.prefs.dictionary, &target.word) {
+            (super::spell::Action::Add, Some(target)) => {
+                if crate::spell::add_word(&mut prefs.dictionary, &target.word) {
                     self.desktop.save_prefs();
                 }
             }
-            super::spell::Action::Ignore => self.spell.ignore(&target.word),
+            (super::spell::Action::Ignore, Some(target)) => self.spell.ignore(&target.word),
+            (_, None) => {}
         }
     }
 

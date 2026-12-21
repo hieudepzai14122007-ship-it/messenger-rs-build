@@ -85,6 +85,22 @@ fn path() -> Result<PathBuf> {
 }
 
 impl Prefs {
+    /// Spell check is on: switched on, with a language to check.
+    pub fn spell_check_on(&self) -> bool {
+        self.spell_check && self.spell_langs().any()
+    }
+
+    /// Turns spell check off, or on. Turning it on with no language picked
+    /// picks both again.
+    pub fn toggle_spell_check(&mut self) {
+        let on = !self.spell_check_on();
+        self.spell_check = on;
+        if on && !self.spell_langs().any() {
+            self.spell_english = true;
+            self.spell_vietnamese = true;
+        }
+    }
+
     /// The dictionaries spell check uses.
     pub fn spell_langs(&self) -> crate::spell::Langs {
         crate::spell::Langs {
@@ -150,6 +166,22 @@ mod tests {
         let p = Prefs::from_json(br#"{"spell_vietnamese": false}"#);
         assert!(p.spell_check && p.spell_english && !p.spell_vietnamese);
         assert!(p.dictionary.is_empty());
+    }
+
+    #[test]
+    fn spell_check_toggles_and_comes_back_with_a_language() {
+        let mut p = Prefs::default();
+        assert!(p.spell_check_on());
+        p.toggle_spell_check();
+        assert!(!p.spell_check_on() && !p.spell_check);
+        p.toggle_spell_check();
+        assert!(p.spell_check_on());
+        // On, but with no language: off. Turning it on again picks both.
+        p.spell_english = false;
+        p.spell_vietnamese = false;
+        assert!(!p.spell_check_on());
+        p.toggle_spell_check();
+        assert!(p.spell_check_on() && p.spell_english && p.spell_vietnamese);
     }
 
     #[test]
