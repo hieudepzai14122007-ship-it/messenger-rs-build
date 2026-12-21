@@ -25,6 +25,7 @@ facebook.com's own login page only while you log in.)
 | 3b | Older messages of encrypted chats, restored from the Messenger PIN backup | built, not yet tried with a real account |
 | 4 | New chats, mute, mark as unread, delete chats, drafts | built, not yet tried with a real account |
 | 5 | Light and dark theme, emoji picker, keyboard shortcuts, forward, chat details, search all chats, link previews | built, not yet tried with a real account |
+| 6 | New groups, polls, active status, remove for you, block and unblock | built, not yet tried with a real account |
 
 Most 1:1 chats on Messenger have been end-to-end encrypted since late 2023. See
 [Encrypted chats](#encrypted-chats) for what works in them and what does not yet.
@@ -235,6 +236,18 @@ allowed for the app.
   open the chat. With someone you have no chat with yet, a new chat starts: an
   end-to-end encrypted one, as new one-to-one chats on Messenger are, once this
   computer is set up for encrypted chats.
+- **New group:** in *New message*, click *Create a group*, pick two people or more
+  (each one you click is added; click again to take them off), give it a name if
+  you like, and click *Create*. The new group opens.
+- **Active now:** a green dot on someone's picture, in the list and in the chat's
+  header, means they are on Messenger now; the header also says *Active now* or
+  *Active 5m ago* (for up to a day). Turn it off in *Settings → Active status*.
+  Who can see that *you* are active is set in Messenger's own settings, not here.
+  This shows only what Messenger sends to this app: if it sends no presence, no
+  dots show. Encrypted chats show none, since their WhatsApp presence isn't asked
+  for.
+
+  ![Active now (demo data)](docs/screenshots/active-now.png)
 - **Profile pictures:** people and groups show their Messenger picture, downloaded
   like other images and kept in the encrypted cache; initials show until it is in.
 - **Filters:** *All*, *Unread*, *Groups* and *Requests* above the list. The ✓✓
@@ -256,6 +269,10 @@ allowed for the app.
     dot, and never notify.
   - **Delete chat:** after you confirm, it is deleted from your Messenger account
     on every device. The others in the chat keep their copy.
+  - **Block… / Unblock** (one-to-one chats): after you confirm, you can't message
+    or call each other on Messenger. The chat stays, with *You blocked …* and an
+    *Unblock* button in place of the message box. The chat's details panel has
+    *Block* and *Unblock* too.
 - **Drafts:** text you type and don't send stays in its chat when you switch to
   another one, and the chat list shows it as *Draft: …*. Drafts are kept with the
   encrypted cache, so they are still there after a restart.
@@ -318,6 +335,16 @@ Hover over a message to see three buttons next to it: **react**, **reply** and
   minutes after sending. Edited messages say *Edited*.
 - **Unsend:** *More → Unsend* removes your message for everyone after you confirm.
   The chat shows *You unsent a message* in its place.
+- **Remove for you:** *More → Remove for you*, on anyone's message, removes it
+  from your chat after you confirm; the others still see it. Not offered in encrypted chats yet.
+- **Polls:** in a group, the chart button next to the microphone opens *Create a
+  poll*: a question and two options or more (Enter moves to the next field). A
+  poll shows as a card with each option's votes; click an option to vote for it,
+  click again to take your vote back, and hover over an option to see who voted
+  for it.
+  You can vote for more than one option. Not offered in encrypted groups yet.
+
+  ![A poll in a group chat (demo data)](docs/screenshots/poll.png)
 - **Emoji:** the smiley next to *Send* opens a picker with categories, the emoji
   you used lately and a search field (*heart*, *thumbs*, *joy*…; Enter picks the
   first). Click as many as you like: each goes where the text cursor is. Only
