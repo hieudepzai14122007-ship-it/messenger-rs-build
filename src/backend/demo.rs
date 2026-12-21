@@ -361,6 +361,7 @@ impl Demo {
                         url: format!("demo:sticker/{id}-{n}?240x240"),
                         width: 240,
                         height: 240,
+                        pack: String::new(),
                     })
                     .collect();
                 self.emit(UiEvent::StickerPackLoaded {
@@ -589,6 +590,7 @@ impl Demo {
                 text,
             } => {
                 self.change_message(thread, &message_id, |m| {
+                    m.mentions = crate::mentions::carry_over(&m.text, &text, &m.mentions);
                     m.text = text;
                     m.edited = true;
                 });

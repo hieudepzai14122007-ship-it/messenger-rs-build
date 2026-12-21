@@ -216,6 +216,35 @@ pub fn name(text: &mut String, mentions: &mut [Mention], name_of: impl Fn(i64) -
     }
 }
 
+/// The mentions of `old` that `new` (an edit of it) still has: each one's
+/// text ("@Lan") found again in `new`, in order. Messenger's edits carry no
+/// mention data, so a mention whose name was edited away is dropped.
+pub fn carry_over(old: &str, new: &str, mentions: &[Mention]) -> Vec<Mention> {
+    let mut sorted: Vec<&Mention> = mentions.iter().collect();
+    sorted.sort_by_key(|m| m.start);
+    let mut out = Vec::new();
+    let mut from = 0; // byte offset in `new`
+    for m in sorted {
+        let Some(range) = byte_range(old, m) else {
+            continue;
+        };
+        let tag = &old[range];
+        if tag.is_empty() {
+            continue;
+        }
+        let Some(at) = new[from..].find(tag).map(|p| p + from) else {
+            continue;
+        };
+        out.push(Mention {
+            start: chars_before(new, at),
+            len: m.len,
+            user_id: m.user_id,
+        });
+        from = at + tag.len();
+    }
+    out
+}
+
 /// The byte range of a mention in `text`, if it fits.
 pub fn byte_range(text: &str, m: &Mention) -> Option<std::ops::Range<usize>> {
     let mut idx = text.char_indices().map(|(b, _)| b).chain([text.len()]);
@@ -237,6 +266,29 @@ pub fn mentions_me(mentions: &[Mention], me: i64, thread: i64) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn edits_keep_the_mentions_still_in_the_text() {
+        let m = |start, len, user_id| Mention {
+            start,
+            len,
+            user_id,
+        };
+        let old = "@Lan see you at 5, @Bảo too";
+        let mentions = [m(0, 4, 7), m(19, 4, 8)];
+        // Both names stay, moved.
+        assert_eq!(
+            carry_over(old, "Hi @Lan, see you at 6, @Bảo too", &mentions),
+            [m(3, 4, 7), m(23, 4, 8)]
+        );
+        // One edited away.
+        assert_eq!(
+            carry_over(old, "see you at 6, @Bảo", &mentions),
+            [m(14, 4, 8)]
+        );
+        // None left: the bubble shows no stale bold range.
+        assert!(carry_over(old, "Meeting moved to 6pm", &mentions).is_empty());
+    }
+
     use super::*;
 
     fn m(start: usize, len: usize, user_id: i64) -> Mention {

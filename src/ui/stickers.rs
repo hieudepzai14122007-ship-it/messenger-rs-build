@@ -34,8 +34,48 @@ impl Shelf {
         self.packs = Some(packs);
     }
 
+    /// A pack's stickers came; each remembers its pack.
     pub(super) fn pack_loaded(&mut self, id: String, stickers: Result<Vec<Sticker>, String>) {
+        let stickers = stickers.map(|list| {
+            list.into_iter()
+                .map(|s| Sticker {
+                    pack: id.clone(),
+                    ..s
+                })
+                .collect()
+        });
         self.stickers.insert(id, stickers);
+    }
+
+    /// `s` as its loaded pack has it now (a fresh `url`), if that pack is in.
+    fn fresh(&self, s: &Sticker) -> Option<&Sticker> {
+        match self.stickers.get(&s.pack) {
+            Some(Ok(list)) => list.iter().find(|x| x.id == s.id),
+            _ => None,
+        }
+    }
+
+    /// The recent stickers with the fresh links of the packs loaded so far.
+    fn recent_now(&self, recent: &[Sticker]) -> Vec<Sticker> {
+        recent
+            .iter()
+            .map(|s| self.fresh(s).unwrap_or(s).clone())
+            .collect()
+    }
+
+    /// Puts the fresh links of a loaded pack into the recent stickers (saved
+    /// links expire). True if any changed.
+    pub(super) fn refresh_recent(&self, recent: &mut [Sticker]) -> bool {
+        let mut changed = false;
+        for s in recent.iter_mut() {
+            if let Some(f) = self.fresh(s)
+                && f.url != s.url
+            {
+                s.url = f.url.clone();
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// The picker was opened again: what failed to load is tried again.
@@ -71,14 +111,22 @@ impl Shelf {
         *self = Self::default();
     }
 
-    /// What the tab needs to show pack `open` (`None`: the recent ones).
-    fn need(&self, open: Option<&str>) -> Option<Need> {
+    /// What the tab needs to show pack `open` (`None`: the recent ones, whose
+    /// packs are loaded again for fresh links).
+    fn need(&self, open: Option<&str>, recent: &[Sticker]) -> Option<Need> {
         if self.packs.is_none() && !self.asked_packs {
             return Some(Need::Packs);
         }
-        let id = open?;
-        (!self.stickers.contains_key(id) && !self.asked.contains(id))
-            .then(|| Need::Pack(id.to_string()))
+        let wanted = |id: &str| {
+            !id.is_empty() && !self.stickers.contains_key(id) && !self.asked.contains(id)
+        };
+        match open {
+            Some(id) => wanted(id).then(|| Need::Pack(id.to_string())),
+            None => recent
+                .iter()
+                .find(|s| wanted(&s.pack))
+                .map(|s| Need::Pack(s.pack.clone())),
+        }
     }
 }
 
@@ -90,6 +138,7 @@ pub(super) fn like() -> Sticker {
         url: String::new(),
         width: 0,
         height: 0,
+        pack: String::new(),
     }
 }
 
@@ -123,7 +172,7 @@ pub(super) fn tab(
 ) -> TabResult {
     let p = theme::palette(ui.ctx());
     let mut result = TabResult {
-        need: shelf.need(open.as_deref()),
+        need: shelf.need(open.as_deref(), recent),
         ..Default::default()
     };
     // The packs, as chips that scroll sideways.
@@ -145,8 +194,9 @@ pub(super) fn tab(
                 }
             });
         });
+    let recent = shelf.recent_now(recent);
     let shown: Result<&[Sticker], &str> = match open.as_deref() {
-        None => Ok(recent),
+        None => Ok(recent.as_slice()),
         Some(id) => match shelf.stickers.get(id) {
             Some(Ok(s)) => Ok(s.as_slice()),
             Some(Err(e)) => Err(e.as_str()),
@@ -250,6 +300,7 @@ mod tests {
             url: format!("https://x/{id}.png"),
             width: 0,
             height: 0,
+            pack: "p".into(),
         }
     }
 
@@ -271,19 +322,43 @@ mod tests {
     #[test]
     fn the_tray_then_each_pack_is_asked_for_once() {
         let mut shelf = Shelf::default();
-        assert_eq!(shelf.need(None), Some(Need::Packs));
+        assert_eq!(shelf.need(None, &[]), Some(Need::Packs));
         shelf.asked(&Need::Packs);
-        assert_eq!(shelf.need(Some("9")), Some(Need::Pack("9".into())));
+        assert_eq!(shelf.need(Some("9"), &[]), Some(Need::Pack("9".into())));
         shelf.asked(&Need::Pack("9".into()));
-        assert_eq!(shelf.need(Some("9")), None);
+        assert_eq!(shelf.need(Some("9"), &[]), None);
         // A failure shows until the picker is opened again, then is retried.
         shelf.pack_loaded("9".into(), Err("x".into()));
         shelf.packs_loaded(Err("y".into()));
-        assert_eq!(shelf.need(Some("9")), None);
+        assert_eq!(shelf.need(Some("9"), &[]), None);
         shelf.retry_failed();
-        assert_eq!(shelf.need(Some("9")), Some(Need::Packs));
+        assert_eq!(shelf.need(Some("9"), &[]), Some(Need::Packs));
         shelf.asked(&Need::Packs);
         shelf.packs_loaded(Ok(Vec::new()));
-        assert_eq!(shelf.need(Some("9")), Some(Need::Pack("9".into())));
+        assert_eq!(shelf.need(Some("9"), &[]), Some(Need::Pack("9".into())));
+    }
+
+    #[test]
+    fn recent_stickers_get_fresh_links_from_their_pack() {
+        let mut shelf = Shelf::default();
+        shelf.asked(&Need::Packs);
+        let mut recent = vec![s("1"), s("2")];
+        recent[1].pack = String::new(); // saved before packs were remembered
+        // The Recent tab loads the first sticker's pack again.
+        assert_eq!(shelf.need(None, &recent), Some(Need::Pack("p".into())));
+        let mut fresh = s("1");
+        fresh.url = "https://x/1.png?new".into();
+        fresh.pack = String::new();
+        shelf.pack_loaded("p".into(), Ok(vec![fresh]));
+        assert_eq!(shelf.need(None, &recent), None);
+        assert_eq!(shelf.recent_now(&recent)[0].url, "https://x/1.png?new");
+        assert_eq!(shelf.recent_now(&recent)[0].pack, "p");
+        assert!(shelf.refresh_recent(&mut recent));
+        assert_eq!(recent[0].url, "https://x/1.png?new");
+        assert_eq!(recent[1].url, "https://x/2.png");
+        assert!(
+            !shelf.refresh_recent(&mut recent),
+            "no change the second time"
+        );
     }
 }

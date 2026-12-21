@@ -226,6 +226,20 @@ impl ThreadView {
             *id = m.id.clone();
         }
         self.draft = m.text.clone();
+        // Its mentions, as if picked from the "@" list (not spell checked).
+        // The put-aside draft's picks stay: only those in the text count.
+        for x in &m.mentions {
+            let Some(r) = crate::mentions::byte_range(&m.text, x) else {
+                continue;
+            };
+            let Some(name) = m.text[r].strip_prefix('@') else {
+                continue;
+            };
+            let pick = (name.to_string(), x.user_id);
+            if !self.mention_picks.contains(&pick) {
+                self.mention_picks.push(pick);
+            }
+        }
         self.focus_composer = true;
         self.cursor_to_end = true;
     }
@@ -624,16 +638,16 @@ impl App {
                         let response = &output.response;
                         field_rect = Some(response.rect);
                         if spell_on {
-                            let cursor =
-                                output
-                                    .cursor_range
-                                    .filter(|_| response.has_focus())
-                                    .map(|r| {
-                                        super::spell::byte_of(
-                                            &view.draft,
-                                            usize::from(r.primary.index),
-                                        )
-                                    });
+                            // A right-click moves the text cursor to where it lands: the
+                            // word there is not being typed, so it stays checked.
+                            let menu =
+                                response.secondary_clicked() || response.context_menu_opened();
+                            let cursor = output
+                                .cursor_range
+                                .filter(|_| response.has_focus() && !menu)
+                                .map(|r| {
+                                    super::spell::byte_of(&view.draft, usize::from(r.primary.index))
+                                });
                             let skip =
                                 super::spell::mention_ranges(&view.draft, &view.mention_picks);
                             let bad = super::spell::misspelled(

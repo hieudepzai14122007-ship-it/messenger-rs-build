@@ -70,6 +70,13 @@ pub fn toggle_pin(pinned: &mut Vec<ThreadKey>, key: ThreadKey) -> bool {
     }
 }
 
+/// Unpins `key` (its chat left the list). True if it was pinned.
+pub fn unpin(pinned: &mut Vec<ThreadKey>, key: ThreadKey) -> bool {
+    let before = pinned.len();
+    pinned.retain(|&k| k != key);
+    pinned.len() != before
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -168,5 +175,9 @@ mod tests {
         assert!(!pinned.contains(&3));
         assert!(toggle_pin(&mut pinned, 100));
         assert_eq!(pinned[0], 100);
+        // A chat that leaves the list frees its place.
+        assert!(unpin(&mut pinned, 100));
+        assert!(!unpin(&mut pinned, 100));
+        assert!(toggle_pin(&mut pinned, 101));
     }
 }

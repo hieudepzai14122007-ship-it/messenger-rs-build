@@ -131,6 +131,12 @@ fn mentioned_of(c: &consumer::ConsumerApplication) -> Vec<String> {
             .as_ref()
             .map(|t| t.mentioned_jid.clone())
             .unwrap_or_default(),
+        // An edit's new text has its own mentions.
+        Some(ContentKind::EditMessage(e)) => e
+            .message
+            .as_ref()
+            .map(|t| t.mentioned_jid.clone())
+            .unwrap_or_default(),
         _ => Vec::new(),
     }
 }
@@ -231,6 +237,7 @@ pub fn decode(plaintext: &[u8]) -> Result<Incoming, ConvertError> {
     let application: app::MessageApplication = sub.decode()?;
     let inner = application_content(application)?;
     out.reply_to = inner.reply_to;
+    out.mentioned = inner.mentioned;
     out.content = inner.content;
     Ok(out)
 }
@@ -315,6 +322,8 @@ pub enum Draft<'a> {
     Edit {
         target: &'a MessageRef,
         text: &'a str,
+        /// JIDs @mentioned in `text` (written there as `@<jid>`).
+        mentioned: &'a [String],
     },
     Revoke {
         target: &'a MessageRef,
@@ -392,13 +401,17 @@ pub fn encode(draft: &Draft<'_>, chat: &str, franking_key: [u8; 32], now_ms: i64
             None,
             true,
         ),
-        Draft::Edit { target, text } => (
+        Draft::Edit {
+            target,
+            text,
+            mentioned,
+        } => (
             PayloadKind::Content(consumer::Content {
                 content: Some(ContentKind::EditMessage(consumer::EditMessage {
                     key: Some(message_key(target, chat, true)),
                     message: Some(common::MessageText {
                         text: Some((*text).to_owned()),
-                        ..Default::default()
+                        mentioned_jid: mentioned.to_vec(),
                     }),
                     timestamp_ms: Some(now_ms),
                 })),
@@ -697,6 +710,15 @@ mod tests {
         assert_eq!(inc.content, Some(Content::Text("hello (^_^)".into())));
         assert_eq!(inc.reply_to, Some(target));
         assert_eq!(inc.sender_key, None);
+
+        // Mentions arrive with a live message, not only with restored history.
+        let jids = ["7@msgr".to_string()];
+        let (_, inc) = round_trip(Draft::Text {
+            text: "hi @7@msgr",
+            reply_to: None,
+            mentioned: &jids,
+        });
+        assert_eq!(inc.mentioned, jids);
     }
 
     #[test]
@@ -744,11 +766,14 @@ mod tests {
             })
         );
 
+        let jids = ["7@msgr".to_string()];
         let (out, inc) = round_trip(Draft::Edit {
             target: &target,
             text: "fixed",
+            mentioned: &jids,
         });
         assert_eq!(out.edit, Some("1"));
+        assert_eq!(inc.mentioned, jids, "an edit carries its mentions");
         assert_eq!(
             inc.content,
             Some(Content::Edit {

@@ -201,6 +201,7 @@ mod tests {
                 url: "https://x/5.png".into(),
                 width: 240,
                 height: 240,
+                pack: "7".into(),
             }],
             spell_check: false,
             spell_english: true,

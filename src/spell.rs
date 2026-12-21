@@ -106,7 +106,7 @@ impl Speller {
         if let Some(&right) = self.cache.get(word) {
             return right;
         }
-        let right = self.ignored.contains(word)
+        let right = self.ignored.contains(&normalize(word))
             || in_personal(word, personal)
             || dicts.chosen(langs).any(|d| known(d, word));
         self.cache.insert(word.to_string(), right);
@@ -143,14 +143,20 @@ impl Speller {
 
     /// Stops flagging `word` until the app quits.
     pub fn ignore(&mut self, word: &str) {
-        self.ignored.insert(word.to_string());
+        self.ignored.insert(normalize(word));
         self.cache.insert(word.to_string(), true);
     }
 }
 
 /// Typographic apostrophes as the dictionaries spell them.
+/// Words as the dictionaries spell them: composed letters ("à", not "a" and a
+/// combining grave accent, as some keyboards and macOS file names give it) and
+/// plain apostrophes.
 fn normalize(word: &str) -> String {
-    word.replace('\u{2019}', "'")
+    use unicode_normalization::UnicodeNormalization;
+    word.nfc()
+        .map(|c| if c == '\u{2019}' { '\'' } else { c })
+        .collect()
 }
 
 fn known(d: &Dictionary, word: &str) -> bool {
@@ -159,8 +165,10 @@ fn known(d: &Dictionary, word: &str) -> bool {
 
 /// The personal dictionary ignores case: "Hằng" also allows "hằng".
 fn in_personal(word: &str, personal: &[String]) -> bool {
-    let lower = word.to_lowercase();
-    personal.iter().any(|p| p.to_lowercase() == lower)
+    let lower = normalize(word).to_lowercase();
+    personal
+        .iter()
+        .any(|p| normalize(p).to_lowercase() == lower)
 }
 
 /// Adds `word` to the personal dictionary, unless it is there already.
@@ -168,7 +176,7 @@ pub fn add_word(personal: &mut Vec<String>, word: &str) -> bool {
     if in_personal(word, personal) {
         return false;
     }
-    personal.push(word.to_string());
+    personal.push(normalize(word));
     true
 }
 
@@ -277,6 +285,11 @@ mod tests {
         );
         assert_eq!(texts("it’s 'quoted'", &[]), ["it’s", "quoted"]);
         assert_eq!(texts("well-known", &[]), ["well", "known"]);
+        // A decomposed word stays whole, its accents with it.
+        assert_eq!(
+            texts("cha\u{300}o ba\u{323}n", &[]),
+            ["cha\u{300}o", "ba\u{323}n"]
+        );
     }
 
     #[test]
@@ -335,6 +348,12 @@ mod tests {
         };
         assert!(!s.is_right("không", en, &[]));
         assert!(s.is_right("helllo", en, &["Helllo".to_string()]));
+        // Decomposed letters (a combining accent after the letter) count too.
+        let decomposed = "cha\u{300}o";
+        assert_ne!(decomposed, "chào");
+        assert!(s.is_right(decomposed, both, &[]));
+        assert!(s.is_right("kho\u{302}ng", both, &[]));
+        assert!(s.is_right("xi\u{301}n", en, &["xín".to_string()]));
         s.ignore("zzyzx");
         assert!(s.is_right("zzyzx", en, &[]));
     }

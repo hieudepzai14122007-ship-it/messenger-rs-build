@@ -35,6 +35,7 @@ image = { version = "0.25.10", default-features = false, features = ["jpeg", "pn
 open = "5.4.5"
 # spell check in the message box (Hunspell dictionaries, pure Rust)
 spellbook = "0.4.2"
+unicode-normalization = "0.1"
 rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
 # voice messages: Opus encoding/decoding, other audio decoding, microphone and speakers
 opus-pure = "0.2.6"

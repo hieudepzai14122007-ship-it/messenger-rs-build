@@ -297,6 +297,10 @@ impl Backend {
                 if let Some(ev) = self.mapper.set_request(thread, false) {
                     self.emit(ev);
                 }
+                // It was open to be accepted: read here, and told below.
+                if let Some(ev) = self.mapper.read_here(thread) {
+                    self.emit(ev);
+                }
                 // What was seen of it may be shown as seen now.
                 let read_to = self.mapper.thread(thread).map(|t| t.last_activity_ms);
                 if let (Some(client), Some(ts), false) =

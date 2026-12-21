@@ -250,6 +250,10 @@ impl App {
             UiEvent::Update(update) => self.update = update,
             UiEvent::ThreadsUpserted(threads) => self.store.upsert_threads(threads),
             UiEvent::ThreadRemoved(key) => {
+                // Left, deleted (here or elsewhere) or moved to spam: its pin goes too.
+                if list_filter::unpin(&mut self.desktop.prefs.pinned, key) {
+                    self.desktop.save_prefs();
+                }
                 self.store.remove_thread(key);
                 self.views.remove(&key);
                 if self.selected == Some(key) {
@@ -294,6 +298,13 @@ impl App {
             UiEvent::StickerPacks(packs) => self.stickers.packs_loaded(packs),
             UiEvent::StickerPackLoaded { id, stickers } => {
                 self.stickers.pack_loaded(id, stickers);
+                // Saved links expire: keep the recent ones fresh.
+                if self
+                    .stickers
+                    .refresh_recent(&mut self.desktop.prefs.recent_stickers)
+                {
+                    self.desktop.save_prefs();
+                }
             }
             UiEvent::ReadReceipts { thread, receipts } => {
                 self.store.set_receipts(thread, receipts);

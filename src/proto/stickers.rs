@@ -46,14 +46,18 @@ pub struct StickerPack {
     pub name: String,
 }
 
-/// A sticker in a pack. MX `Sticker`.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+/// A sticker in a pack. MX `Sticker`, plus the pack it was loaded from.
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, Deserialize)]
 pub struct Sticker {
     pub id: String,
     pub label: String,
     pub url: String,
     pub width: i64,
     pub height: i64,
+    /// The pack it came from (set by the app, not by Messenger): its `url`
+    /// expires, and loading the pack again gives a fresh one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pack: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -225,6 +229,7 @@ fn add_stickers(stickers: &mut Vec<Sticker>, page: &StickerEdges) {
             url,
             width,
             height,
+            pack: String::new(),
         });
     }
 }
@@ -396,6 +401,7 @@ mod tests {
                     url: "https://x/anim.webp".into(),
                     width: 240,
                     height: 200,
+                    pack: String::new(),
                 },
                 Sticker {
                     id: "2".into(),
@@ -403,6 +409,7 @@ mod tests {
                     url: "https://x/hi.png".into(),
                     width: 120,
                     height: 120,
+                    pack: String::new(),
                 },
             ]
         );

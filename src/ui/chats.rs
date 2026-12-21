@@ -156,9 +156,7 @@ impl App {
             self.confirm_delete = None;
             if yes {
                 self.send(UiCommand::DeleteThread { thread: key });
-                let pinned = &mut self.desktop.prefs.pinned;
-                if let Some(i) = pinned.iter().position(|&k| k == key) {
-                    pinned.remove(i);
+                if super::list_filter::unpin(&mut self.desktop.prefs.pinned, key) {
                     self.desktop.save_prefs();
                 }
             }
