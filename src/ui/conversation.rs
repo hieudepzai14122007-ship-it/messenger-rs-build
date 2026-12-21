@@ -550,6 +550,9 @@ impl App {
             }
             return;
         }
+        if thread.request {
+            self.request_bar(ui, thread);
+        }
         self.composer_banner(ui, key);
         let mut send_now = false;
         let mut pick = false;
@@ -1026,6 +1029,10 @@ impl App {
     /// The draft changed: tell the chat we are typing (again every few seconds), or
     /// that we stopped when it was emptied.
     fn typing_changed(&mut self, key: ThreadKey) {
+        // A message request is not told we are there until it is accepted.
+        if self.store.thread(key).is_some_and(|t| t.request) {
+            return;
+        }
         let now = Instant::now();
         let view = self.view(key);
         let empty = view.draft.trim().is_empty();

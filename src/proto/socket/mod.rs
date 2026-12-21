@@ -16,6 +16,9 @@ pub const TOP_OF_INBOX_TS: i64 = 9_999_999_999_999;
 
 /// `source` of a send task: sent from an open chat in the inbox.
 pub const SOURCE_MESSENGER_INBOX_IN_THREAD: i64 = 65537;
+/// MX `table.MESSENGER_INBOX_PENDING_REQUESTS`: sent from a message request,
+/// which accepts it.
+pub const SOURCE_MESSENGER_INBOX_PENDING_REQUESTS: i64 = 65546;
 /// `send_type` values.
 pub const SEND_TYPE_TEXT: i64 = 1;
 pub const SEND_TYPE_MEDIA: i64 = 3;
@@ -124,6 +127,14 @@ impl SendMessageTask {
             url: String::new(),
             attribution_app_id: 0,
         }
+    }
+
+    /// Sent from a message request: replying accepts it (MX `ToMeta`).
+    pub fn sent_from_requests(mut self, request: bool) -> Self {
+        if request {
+            self.source = SOURCE_MESSENGER_INBOX_PENDING_REQUESTS;
+        }
+        self
     }
 
     /// A sticker from the user's tray, as MX `ToMeta` sends it (`SendType`
@@ -345,6 +356,25 @@ impl Task for DeleteThreadTask {
     }
     fn queue_name(&self) -> String {
         self.thread_key.to_string()
+    }
+}
+
+/// Accept a message request. Go: `AcceptMessageRequestTask` (socket/threads.go).
+#[derive(Debug, Clone, Serialize)]
+pub struct AcceptMessageRequestTask {
+    pub thread_key: i64,
+    /// 1, or 95 for an encrypted chat (named by its Facebook key).
+    pub sync_group: i64,
+    /// Instagram's folder; always null on Messenger.
+    pub ig_folder: Option<i64>,
+}
+
+impl Task for AcceptMessageRequestTask {
+    fn label(&self) -> &str {
+        "66"
+    }
+    fn queue_name(&self) -> String {
+        "message_request".into()
     }
 }
 
@@ -1075,6 +1105,32 @@ mod tests {
         assert_eq!(v["otid"], "7");
         assert!(v.get("text").is_none());
         assert_eq!(task.queue_name(), "5");
+    }
+
+    #[test]
+    fn message_request_tasks_match_messagix() {
+        let accept = AcceptMessageRequestTask {
+            thread_key: 5,
+            sync_group: 95,
+            ig_folder: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&accept).unwrap(),
+            r#"{"thread_key":5,"sync_group":95,"ig_folder":null}"#
+        );
+        assert_eq!(
+            (accept.label(), accept.queue_name().as_str()),
+            ("66", "message_request")
+        );
+        // A reply from a request goes from the requests folder.
+        let reply = SendMessageTask::text(5, 7, "hi").sent_from_requests(true);
+        assert_eq!(reply.source, 65546);
+        assert_eq!(
+            SendMessageTask::text(5, 7, "hi")
+                .sent_from_requests(false)
+                .source,
+            65537
+        );
     }
 
     #[test]

@@ -588,7 +588,20 @@ impl Backend {
     /// The user read a chat: show it as read here at once, and tell Messenger.
     /// Messenger does not always echo our own read back, so waiting for it
     /// left the chat unread in the list after switching to another one.
+    /// The chat is a message request: no read receipts go out until it is
+    /// accepted, and what is sent from it accepts it.
+    fn is_request(&self, thread: ThreadKey) -> bool {
+        self.mapper.thread(thread).is_some_and(|t| t.request)
+    }
+
     fn mark_read(&mut self, thread: ThreadKey) {
+        if self.is_request(thread) {
+            // Shown read here; the sender is not told until it is accepted.
+            if let Some(ev) = self.mapper.mark_read(thread, 0) {
+                self.emit(ev);
+            }
+            return;
+        }
         if self.is_encrypted(thread) {
             return self.open_encrypted(thread);
         }
@@ -807,6 +820,7 @@ impl Backend {
             UiCommand::MarkUnread { thread } => self.mark_unread(thread),
             UiCommand::Mute { thread, until_ms } => self.mute(thread, until_ms),
             UiCommand::DeleteThread { thread } => self.delete_thread(thread),
+            UiCommand::AcceptRequest { thread } => self.accept_request(thread),
             UiCommand::RenameGroup { thread, name } => {
                 self.change_group(thread, GroupChange::Rename(name));
             }
@@ -997,6 +1011,7 @@ impl Backend {
                     return self.send_encrypted_text(thread, otid, text, reply_to, mentions);
                 }
                 let mention_data = crate::mentions::to_data(&text, &mentions);
+                let from_requests = self.is_request(thread);
                 let Some(client) = self.client().cloned() else {
                     let result = Err("Not connected.".to_string());
                     self.on_internal(Internal::SendDone {
@@ -1009,7 +1024,14 @@ impl Backend {
                 let tx = self.internal_tx.clone();
                 tokio::spawn(async move {
                     let result = client
-                        .send_text(thread, &otid, &text, reply_to.as_deref(), mention_data)
+                        .send_text(
+                            thread,
+                            &otid,
+                            &text,
+                            reply_to.as_deref(),
+                            mention_data,
+                            from_requests,
+                        )
                         .await
                         .map_err(|e| format!("{e:#}"));
                     if let Err(e) = &result {
@@ -1219,6 +1241,7 @@ impl Backend {
         };
 
         let tx = self.internal_tx.clone();
+        let from_requests = self.is_request(thread);
         let progress = upload_progress(self.ui.clone(), self.ctx.clone(), thread, otid.clone());
         tokio::spawn(async move {
             let result: Result<String> = async {
@@ -1239,7 +1262,13 @@ impl Backend {
                     .await?;
                 tracing::info!(thread, kind = ?ftype.kind, size = data.len(), "file uploaded");
                 client
-                    .send_media(thread, &otid, vec![uploaded.fbid()], reply_to.as_deref())
+                    .send_media(
+                        thread,
+                        &otid,
+                        vec![uploaded.fbid()],
+                        reply_to.as_deref(),
+                        from_requests,
+                    )
                     .await
             }
             .await;

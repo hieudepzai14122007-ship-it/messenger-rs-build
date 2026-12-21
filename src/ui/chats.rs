@@ -165,6 +165,58 @@ impl App {
         }
     }
 
+    /// Above the message box of a message request: who it is from, and
+    /// Accept or Delete. Replying accepts it too.
+    pub(super) fn request_bar(&mut self, ui: &mut egui::Ui, thread: &ThreadSummary) {
+        let p = theme::palette(ui.ctx());
+        let mut accept = false;
+        let mut delete = false;
+        egui::Frame::new()
+            .fill(p.field_bg)
+            .corner_radius(egui::CornerRadius::same(12))
+            .inner_margin(egui::Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new(format!("{} wants to message you", thread.name))
+                                .strong()
+                                .color(p.text),
+                        );
+                        ui.label(
+                            RichText::new(
+                                "They won't know you've seen it until you accept. \
+                                 Replying accepts it too.",
+                            )
+                            .small()
+                            .color(p.text_weak),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let size = egui::vec2(84.0, 32.0);
+                        let ok =
+                            egui::Button::new(RichText::new("Accept").strong().color(p.on_accent))
+                                .fill(p.accent)
+                                .corner_radius(egui::CornerRadius::same(8))
+                                .min_size(size);
+                        accept = ui.add(ok).clicked();
+                        let no = egui::Button::new(RichText::new("Delete").color(p.error))
+                            .corner_radius(egui::CornerRadius::same(8))
+                            .min_size(size);
+                        delete = ui.add(no).clicked();
+                    });
+                });
+            });
+        ui.add_space(6.0);
+        if accept {
+            self.send(UiCommand::AcceptRequest { thread: thread.key });
+        }
+        if delete {
+            self.confirm_delete = Some(thread.key);
+        }
+    }
+
     /// Tell the backend about drafts that changed, so they are kept with the
     /// cache.
     pub(super) fn sync_drafts(&mut self) {

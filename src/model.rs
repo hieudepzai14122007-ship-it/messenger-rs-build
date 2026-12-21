@@ -397,6 +397,11 @@ pub enum UiCommand {
     DeleteThread {
         thread: ThreadKey,
     },
+    /// Accept a message request: the chat joins the main list, and its
+    /// sender may see that it was read.
+    AcceptRequest {
+        thread: ThreadKey,
+    },
     /// Rename a group chat.
     RenameGroup {
         thread: ThreadKey,

@@ -24,6 +24,10 @@ pub(super) enum Done {
         thread: ThreadKey,
         result: Result<(), String>,
     },
+    Accepted {
+        thread: ThreadKey,
+        result: Result<(), String>,
+    },
     PeopleFound {
         query: String,
         result: Result<Vec<Person>, String>,
@@ -131,6 +135,23 @@ impl Backend {
                 .await
                 .map_err(|e| format!("{e:#}"));
             let _ = tx.send(Internal::Chats(Done::Deleted { thread, result }));
+        });
+    }
+
+    /// Accept a message request (MX `HandleMatrixAcceptMessageRequest`: an
+    /// encrypted chat goes by its Facebook key, in sync group 95).
+    pub(super) fn accept_request(&mut self, thread: ThreadKey) {
+        let Some(client) = self.client().cloned() else {
+            return self.emit(UiEvent::Notice(OFFLINE.into()));
+        };
+        let (key, sync_group) = self.mapper.request_key(thread).unwrap_or((thread, 1));
+        let tx = self.internal_tx.clone();
+        tokio::spawn(async move {
+            let result = client
+                .accept_request(key, sync_group)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Internal::Chats(Done::Accepted { thread, result }));
         });
     }
 
@@ -267,6 +288,35 @@ impl Backend {
             } => {
                 tracing::warn!(thread, error = %e, "delete failed");
                 self.emit(UiEvent::Notice("Could not delete the chat.".into()));
+            }
+            Done::Accepted {
+                thread,
+                result: Ok(()),
+            } => {
+                // The sync moves it out of the requests too; shown at once.
+                if let Some(ev) = self.mapper.set_request(thread, false) {
+                    self.emit(ev);
+                }
+                // What was seen of it may be shown as seen now.
+                let read_to = self.mapper.thread(thread).map(|t| t.last_activity_ms);
+                if let (Some(client), Some(ts), false) =
+                    (self.client().cloned(), read_to, self.is_encrypted(thread))
+                {
+                    tokio::spawn(async move {
+                        if let Err(e) = client.mark_read(thread, ts).await {
+                            tracing::debug!(thread, error = %e, "mark read failed");
+                        }
+                    });
+                }
+            }
+            Done::Accepted {
+                thread,
+                result: Err(e),
+            } => {
+                tracing::warn!(thread, error = %e, "accepting a message request failed");
+                self.emit(UiEvent::Notice(
+                    "Could not accept the message request.".into(),
+                ));
             }
             Done::PeopleFound { query, result } => {
                 if let Err(e) = &result {

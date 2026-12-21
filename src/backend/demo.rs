@@ -36,6 +36,8 @@ use crate::model::{
 
 /// The chat whose latest message follows a voice message.
 const VOICE_CHAT: &str = "Nguyễn Thị Hằng";
+/// The chat that is a message request (someone who is not a friend).
+const REQUEST_CHAT: &str = "Kevin Tran";
 
 /// Demo session that starts logged in (`--demo`).
 pub fn spawn(ctx: egui::Context) -> (Sender<UiCommand>, Receiver<UiEvent>) {
@@ -286,6 +288,13 @@ impl Demo {
                     self.open = None;
                 }
                 self.emit(UiEvent::ThreadRemoved(thread));
+            }
+            UiCommand::AcceptRequest { thread } => {
+                if let Some(t) = self.thread_mut(thread) {
+                    t.summary.request = false;
+                    let summary = t.summary.clone();
+                    self.emit(UiEvent::ThreadsUpserted(vec![summary]));
+                }
             }
             UiCommand::RenameGroup { thread, name } => {
                 if let Some(t) = self.thread_mut(thread) {
@@ -1362,6 +1371,19 @@ impl Demo {
                     picture_url: demo_face(name),
                 })
                 .collect();
+            if spec.name == REQUEST_CHAT {
+                // A stranger's first message, nothing before it.
+                t.summary.request = true;
+                t.messages.drain(..t.messages.len().saturating_sub(1));
+                t.older.clear();
+                for m in &mut t.messages {
+                    m.reply_to = None;
+                }
+                for r in &mut t.receipts {
+                    r.watermark_ms = 0;
+                }
+                t.summary.read_watermark_ms = 0;
+            }
             out.push(t);
         }
         out
@@ -1853,6 +1875,17 @@ const SPECS: &[Spec] = &[
         last_from: None,
         last_text: "",
         last_attachment: Some(AttachmentKind::File),
+    },
+    Spec {
+        name: REQUEST_CHAT,
+        lang: Lang::En,
+        people: &[REQUEST_CHAT],
+        minutes_ago: 50,
+        unread: true,
+        encrypted: false,
+        last_from: Some(0),
+        last_text: "Hi! I found you through the Rust Vietnam group. Are you still running the meetup?",
+        last_attachment: None,
     },
 ];
 

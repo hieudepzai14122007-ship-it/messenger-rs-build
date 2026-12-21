@@ -46,9 +46,10 @@ impl Backend {
             });
         };
         let tx = self.internal_tx.clone();
+        let from_requests = self.is_request(thread);
         tokio::spawn(async move {
             let result = client
-                .send_sticker(thread, &otid, id, reply_to.as_deref())
+                .send_sticker(thread, &otid, id, reply_to.as_deref(), from_requests)
                 .await
                 .map_err(|e| format!("{e:#}"));
             if let Err(e) = &result {

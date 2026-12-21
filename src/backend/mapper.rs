@@ -1660,6 +1660,17 @@ impl Mapper {
         Some(UiEvent::ThreadsUpserted(vec![row.summary.clone()]))
     }
 
+    /// The chat is a message request, or no longer one (accepted here; the
+    /// sync's thread row says so too).
+    pub fn set_request(&mut self, thread: ThreadKey, request: bool) -> Option<UiEvent> {
+        let row = self.threads.get_mut(&thread)?;
+        if row.summary.request == request {
+            return None;
+        }
+        row.summary.request = request;
+        Some(UiEvent::ThreadsUpserted(vec![row.summary.clone()]))
+    }
+
     /// The Facebook key that names this chat in Messenger's requests, and the
     /// sync group of those requests: an encrypted chat goes by the Facebook key
     /// of its hybrid row in group 95 (MX `HandleMute`), when one is known.
@@ -2851,6 +2862,12 @@ mod tests {
         assert!(m.set_muted(GROUP, -1).is_some());
         assert!(m.thread(GROUP).unwrap().is_muted(0));
         assert!(m.set_muted(GROUP, -1).is_none(), "no change");
+
+        // Accepting a message request shows at once.
+        assert!(m.set_request(GROUP, true).is_some());
+        assert!(m.thread(GROUP).unwrap().request);
+        assert!(m.set_request(GROUP, false).is_some());
+        assert!(m.set_request(GROUP, false).is_none(), "no change");
 
         m.set_draft(BOB, "half a thought".into());
         assert!(matches!(

@@ -17,12 +17,13 @@ use tokio::sync::{mpsc, oneshot};
 use super::dgw::{PersistentStream, Socket, StreamInit};
 use super::lightspeed::parse_publish_payload;
 use super::socket::{
-    AddParticipantsTask, Counters, CreateThreadTask, CreateWhatsAppThreadTask, DeleteMessageTask,
-    DeleteThreadTask, EditMessageTask, FetchMessagesTask, FetchThreadsTask, GetContactsFullTask,
-    IssuedTask, LS_TYPE_STATELESS, LS_TYPE_TASKS, MentionData, MuteCallsFromThreadTask,
-    MuteThreadTask, PublishResponse, RemoveParticipantTask, RenameThreadTask, SearchUserTask,
-    SendMessageTask, SendReactionTask, TOP_OF_INBOX_TS, Task, TaskBatch, ThreadMarkReadTask,
-    UpdatePresenceTask, encode_ls_request, epoch_id, now_ms, stateless_task,
+    AcceptMessageRequestTask, AddParticipantsTask, Counters, CreateThreadTask,
+    CreateWhatsAppThreadTask, DeleteMessageTask, DeleteThreadTask, EditMessageTask,
+    FetchMessagesTask, FetchThreadsTask, GetContactsFullTask, IssuedTask, LS_TYPE_STATELESS,
+    LS_TYPE_TASKS, MentionData, MuteCallsFromThreadTask, MuteThreadTask, PublishResponse,
+    RemoveParticipantTask, RenameThreadTask, SearchUserTask, SendMessageTask, SendReactionTask,
+    TOP_OF_INBOX_TS, Task, TaskBatch, ThreadMarkReadTask, UpdatePresenceTask, encode_ls_request,
+    epoch_id, now_ms, stateless_task,
 };
 use super::sync::{
     KeyStore, MINIMAL_FB_SYNC, SYNC_STATUS_RESYNC, SyncBlock, SyncState, ThreadRange,
@@ -499,9 +500,12 @@ impl Client {
         text: &str,
         reply_to: Option<&str>,
         mentions: Option<MentionData>,
+        from_requests: bool,
     ) -> Result<String> {
         let otid_num: i64 = otid.parse().context("bad otid")?;
-        let mut task = SendMessageTask::text(thread, otid_num, text).replying_to(reply_to);
+        let mut task = SendMessageTask::text(thread, otid_num, text)
+            .replying_to(reply_to)
+            .sent_from_requests(from_requests);
         task.mention_data = mentions;
         self.send_message(task, otid).await
     }
@@ -513,9 +517,12 @@ impl Client {
         otid: &str,
         sticker_id: i64,
         reply_to: Option<&str>,
+        from_requests: bool,
     ) -> Result<String> {
         let otid_num: i64 = otid.parse().context("bad otid")?;
-        let task = SendMessageTask::sticker(thread, otid_num, sticker_id).replying_to(reply_to);
+        let task = SendMessageTask::sticker(thread, otid_num, sticker_id)
+            .replying_to(reply_to)
+            .sent_from_requests(from_requests);
         self.send_message(task, otid).await
     }
 
@@ -527,9 +534,12 @@ impl Client {
         otid: &str,
         fbids: Vec<i64>,
         reply_to: Option<&str>,
+        from_requests: bool,
     ) -> Result<String> {
         let otid_num: i64 = otid.parse().context("bad otid")?;
-        let task = SendMessageTask::media(thread, otid_num, fbids).replying_to(reply_to);
+        let task = SendMessageTask::media(thread, otid_num, fbids)
+            .replying_to(reply_to)
+            .sent_from_requests(from_requests);
         self.send_message(task, otid).await
     }
 
@@ -680,6 +690,18 @@ impl Client {
             sync_group,
         };
         let resp = self.execute(&[&mute, &calls]).await?;
+        task_outcome(&resp)
+    }
+
+    /// Accept a message request (MX `HandleMatrixAcceptMessageRequest`).
+    pub async fn accept_request(&self, thread: ThreadKey, sync_group: i64) -> Result<()> {
+        let resp = self
+            .execute(&[&AcceptMessageRequestTask {
+                thread_key: thread,
+                sync_group,
+                ig_folder: None,
+            }])
+            .await?;
         task_outcome(&resp)
     }
 
@@ -1231,7 +1253,7 @@ mod tests {
         // Send: the server confirms with the message id.
         let mid = timeout(
             WAIT,
-            client.send_text(THREAD, "7000000000000000001", "hi", None, None),
+            client.send_text(THREAD, "7000000000000000001", "hi", None, None, false),
         )
         .await
         .expect("send timed out")
@@ -1245,7 +1267,13 @@ mod tests {
         // Media: the uploaded ids go in attachment_fbids with send_type 3.
         let mid = timeout(
             WAIT,
-            client.send_media(THREAD, "7000000000000000002", vec![9007199254740993], None),
+            client.send_media(
+                THREAD,
+                "7000000000000000002",
+                vec![9007199254740993],
+                None,
+                false,
+            ),
         )
         .await
         .expect("media send timed out")
