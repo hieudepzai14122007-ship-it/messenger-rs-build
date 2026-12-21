@@ -597,7 +597,7 @@ impl Backend {
     fn mark_read(&mut self, thread: ThreadKey) {
         if self.is_request(thread) {
             // Shown read here; the sender is not told until it is accepted.
-            if let Some(ev) = self.mapper.mark_read(thread, 0) {
+            if let Some(ev) = self.mapper.read_here(thread) {
                 self.emit(ev);
             }
             return;
@@ -945,6 +945,7 @@ impl Backend {
                     return;
                 };
                 let Some((before, after)) = self.mapper.update_message(thread, &message_id, |m| {
+                    m.mentions = crate::mentions::carry_over(&m.text, &text, &m.mentions);
                     m.text = text.clone();
                     m.edited = true;
                 }) else {

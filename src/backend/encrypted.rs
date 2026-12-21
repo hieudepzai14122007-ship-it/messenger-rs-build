@@ -709,6 +709,8 @@ pub(super) enum Action {
         target: String,
         actor: i64,
         text: String,
+        /// Mentions in `text`, written `@<id>` until named.
+        mentions: Vec<crate::model::Mention>,
     },
     Unsend {
         thread: ThreadKey,
@@ -836,11 +838,13 @@ pub(super) fn message_action(origin: Origin, incoming: Incoming) -> Option<Actio
             });
         }
         Content::Edit { target, text } => {
+            let (text, mentions) = crate::mentions::from_encrypted(&text, &mentioned);
             return Some(Action::Edit {
                 thread,
                 target: target.id,
                 actor,
                 text,
+                mentions,
             });
         }
         Content::Revoke { target } => {
@@ -1059,15 +1063,18 @@ impl Backend {
                 thread,
                 target,
                 actor,
-                text,
+                mut text,
+                mut mentions,
             } => {
                 let allowed = self
                     .mapper
                     .message(thread, &target)
                     .is_some_and(|m| m.sender_id == actor && !m.unsent);
+                self.mapper.name_mentions(&mut text, &mut mentions);
                 if allowed
                     && let Some((_, after)) = self.mapper.update_message(thread, &target, |m| {
                         m.text = text;
+                        m.mentions = mentions;
                         m.edited = true;
                     })
                 {
@@ -1404,16 +1411,20 @@ impl Backend {
             }
             Change::Edit { text, .. } => {
                 let Some((before, after)) = self.mapper.update_message(thread, &target.id, |m| {
+                    m.mentions = crate::mentions::carry_over(&m.text, &text, &m.mentions);
                     m.text = text.clone();
                     m.edited = true;
                 }) else {
                     return;
                 };
+                // The mentions still in the text go with the edit.
+                let (text, mentioned) = crate::mentions::to_encrypted(&after.text, &after.mentions);
                 self.emit_updated(after);
                 tokio::spawn(async move {
                     let draft = Draft::Edit {
                         target: &target_ref,
                         text: &text,
+                        mentioned: &mentioned,
                     };
                     if let Err(e) = client.send(&chat, &draft).await {
                         tracing::warn!(thread, error = %e, "encrypted edit failed");
@@ -1681,7 +1692,28 @@ mod tests {
                 thread: BOB,
                 target: "3EB0T".into(),
                 actor: BOB,
-                text: "fixed".into()
+                text: "fixed".into(),
+                mentions: Vec::new(),
+            })
+        );
+        // An edit's mentions come as "@<id>", named when it is applied.
+        let mut edit = incoming(Content::Edit {
+            target: target.clone(),
+            text: "hi @7@msgr".into(),
+        });
+        edit.mentioned = vec!["7@msgr".into()];
+        assert_eq!(
+            action_of(&info("200@msgr", "200@msgr", false), edit, ME),
+            Some(Action::Edit {
+                thread: BOB,
+                target: "3EB0T".into(),
+                actor: BOB,
+                text: "hi @7".into(),
+                mentions: vec![crate::model::Mention {
+                    start: 3,
+                    len: 2,
+                    user_id: 7,
+                }],
             })
         );
         let revoke = incoming(Content::Revoke { target });

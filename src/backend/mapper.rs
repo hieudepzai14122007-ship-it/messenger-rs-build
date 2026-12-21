@@ -4,8 +4,8 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::model::{
-    AttachmentKind, AttachmentSummary, ChatMessage, Person, ReadReceipt, ReplyTo, ThreadKey,
-    ThreadSummary, UiEvent,
+    AttachmentKind, AttachmentSummary, ChatMessage, Mention, Person, ReadReceipt, ReplyTo,
+    ThreadKey, ThreadSummary, UiEvent,
 };
 use crate::proto::table::LsTable;
 
@@ -190,6 +190,9 @@ pub struct Mapper {
     refreshing: HashSet<ThreadKey>,
     /// Text typed in a chat and not sent yet.
     drafts: HashMap<ThreadKey, String>,
+    /// Chats in Messenger's spam folder: not shown, and nothing of them
+    /// (messages, receipts, typing) goes to the UI, so they never notify.
+    spam: HashSet<ThreadKey>,
 }
 
 /// Chats kept in the cache, newest first.
@@ -868,11 +871,11 @@ impl Mapper {
         for th in &t.ls_delete_then_insert_thread {
             // Spam is not shown (as mautrix-meta does not bridge it).
             if th.folder_name == FOLDER_SPAM {
-                if self.threads.remove(&th.thread_key).is_some() {
-                    events.push(UiEvent::ThreadRemoved(th.thread_key));
-                }
+                self.spam.insert(th.thread_key);
+                events.extend(self.remove_thread(th.thread_key));
                 continue;
             }
+            self.spam.remove(&th.thread_key);
             self.upsert_thread(ThreadInput {
                 key: th.thread_key,
                 thread_type: i64::from(th.thread_type),
@@ -889,11 +892,11 @@ impl Mapper {
         for th in &t.ls_update_or_insert_thread {
             // Spam is not shown (as mautrix-meta does not bridge it).
             if th.folder_name == FOLDER_SPAM {
-                if self.threads.remove(&th.thread_key).is_some() {
-                    events.push(UiEvent::ThreadRemoved(th.thread_key));
-                }
+                self.spam.insert(th.thread_key);
+                events.extend(self.remove_thread(th.thread_key));
                 continue;
             }
+            self.spam.remove(&th.thread_key);
             self.upsert_thread(ThreadInput {
                 key: th.thread_key,
                 thread_type: i64::from(th.thread_type),
@@ -1219,6 +1222,8 @@ impl Mapper {
             if let Some((thread, msg)) = found
                 && !msg.unsent
             {
+                // The edit row has no mentions: keep those still in the text.
+                msg.mentions = crate::mentions::carry_over(&msg.text, &e.text, &msg.mentions);
                 msg.text = e.text.clone();
                 msg.edited = e.edit_count > 0;
                 touched
@@ -1329,8 +1334,35 @@ impl Mapper {
                 receipts: self.receipts_of(thread),
             });
         }
+        self.drop_spam(&mut events);
         self.trim();
         events
+    }
+
+    /// Forgets what came for chats in the spam folder and leaves it out of
+    /// `events` (their rows may come in the same sync as their messages).
+    fn drop_spam(&mut self, events: &mut Vec<UiEvent>) {
+        if self.spam.is_empty() {
+            return;
+        }
+        for key in &self.spam {
+            self.threads.remove(key);
+            self.messages.remove(key);
+            self.receipts.remove(key);
+        }
+        let spam = &self.spam;
+        events.retain_mut(|e| match e {
+            UiEvent::MessagesUpserted { thread, .. }
+            | UiEvent::MessageRemoved { thread, .. }
+            | UiEvent::OlderLoaded { thread, .. }
+            | UiEvent::Typing { thread, .. }
+            | UiEvent::ReadReceipts { thread, .. } => !spam.contains(thread),
+            UiEvent::ThreadsUpserted(list) => {
+                list.retain(|t| !spam.contains(&t.key));
+                !list.is_empty()
+            }
+            _ => true,
+        });
     }
 
     /// The other people of a chat, with their names and read positions (0 for
@@ -1492,6 +1524,13 @@ impl Mapper {
         added
     }
 
+    /// Writes the names of people mentioned as `@<id>` (encrypted messages).
+    pub fn name_mentions(&self, text: &mut String, mentions: &mut [Mention]) {
+        crate::mentions::name(text, mentions, |id| {
+            self.contact_name(id).map(str::to_string)
+        });
+    }
+
     /// A message of an encrypted chat (they do not come in Lightspeed tables):
     /// store it, replacing the pending copy with the same otid, and bring its
     /// chat up to date (creating it if the chat list does not have it yet).
@@ -1636,6 +1675,13 @@ impl Mapper {
         row.refresh_unread();
         (was_unread != row.summary.unread)
             .then(|| UiEvent::ThreadsUpserted(vec![row.summary.clone()]))
+    }
+
+    /// Shows the chat read up to its last message, here only (a message request
+    /// is read without telling the sender).
+    pub fn read_here(&mut self, thread: ThreadKey) -> Option<UiEvent> {
+        let ts = self.threads.get(&thread)?.summary.last_activity_ms;
+        self.mark_read(thread, ts)
     }
 
     /// The others' messages we have not read yet: (sender, id), oldest first.
@@ -2646,6 +2692,43 @@ mod tests {
     }
 
     #[test]
+    fn spam_chats_send_nothing_to_the_ui() {
+        let mut m = Mapper::new(ME);
+        // Shown, then moved to spam with a new message in the same sync.
+        m.apply(&thread(BOB, ThreadType::ONE_TO_ONE, "", 10, 10));
+        let mut t = thread(BOB, ThreadType::ONE_TO_ONE, "", 20, 10);
+        t.ls_delete_then_insert_thread[0].folder_name = FOLDER_SPAM.into();
+        t.ls_insert_message
+            .push(message(BOB, "s1", BOB, "buy now", 20));
+        let events = m.apply(&t);
+        assert!(
+            matches!(events[..], [UiEvent::ThreadRemoved(BOB)]),
+            "{events:?}"
+        );
+        assert!(m.thread(BOB).is_none() && m.messages_of(BOB).is_empty());
+
+        // Later messages and typing of the spam chat go nowhere.
+        let mut t = LsTable::default();
+        t.ls_insert_message
+            .push(message(BOB, "s2", BOB, "again", 30));
+        t.ls_update_typing_indicator.push(LsUpdateTypingIndicator {
+            thread_key: BOB,
+            sender_id: BOB,
+            is_typing: true,
+            ..Default::default()
+        });
+        assert!(m.apply(&t).is_empty());
+
+        // Moved back to the inbox: shown again.
+        let mut t = thread(BOB, ThreadType::ONE_TO_ONE, "", 40, 10);
+        t.ls_insert_message
+            .push(message(BOB, "s3", BOB, "hello", 40));
+        let events = m.apply(&t);
+        assert_eq!(threads_of(&events).len(), 1);
+        assert_eq!(messages_of(&events).len(), 1);
+    }
+
+    #[test]
     fn encrypted_receipts_and_reading() {
         let mut m = Mapper::new(ME);
         let msg = |id: &str, ts: i64| ChatMessage {
@@ -2667,6 +2750,13 @@ mod tests {
         assert!(!list[0].unread);
         assert!(m.unread_from_others(BOB).is_empty());
         assert!(m.mark_read(BOB, 20).is_none());
+
+        // Read here only (a message request): up to the last message.
+        m.put_encrypted(msg("c", 25), false);
+        assert!(m.thread(BOB).unwrap().unread);
+        assert!(m.read_here(BOB).is_some());
+        assert!(!m.thread(BOB).unwrap().unread);
+        assert!(m.read_here(BOB).is_none());
 
         // Bob read our messages; an older receipt changes nothing.
         let Some(UiEvent::ReadReceipts { receipts, .. }) = m.read_by(BOB, BOB, 30) else {
