@@ -60,7 +60,13 @@ struct ThreadInput<'a> {
     mute_expire_time_ms: i64,
     /// Messenger's folder: "inbox", "pending" (a message request), "spam", ...
     folder: &'a str,
+    /// Why we can't reply, if we can't: "blocked" when we blocked them.
+    cannot_reply_reason: &'a str,
 }
+
+/// The reason Messenger gives for "can't reply" when we blocked the other
+/// person (mautrix-meta reads `LSChangeViewerStatus` this way).
+const BLOCKED: &str = "blocked";
 
 /// Messenger's folder of message requests (mautrix-meta `folderPending`).
 const FOLDER_PENDING: &str = "pending";
@@ -202,7 +208,7 @@ const CACHED_CHATS_WITH_MESSAGES: usize = 60;
 /// Newest messages kept per chat in the cache.
 const CACHED_MESSAGES: usize = 40;
 /// Bumped when the cache's layout changes: an older cache is ignored.
-const CACHE_VERSION: u32 = 5;
+const CACHE_VERSION: u32 = 6;
 
 /// What the app keeps between runs so it opens with the chat list (names,
 /// pictures, previews) and the newest messages of recent chats, before
@@ -745,6 +751,7 @@ impl Mapper {
             muted_until_ms: t.mute_expire_time_ms,
             request: t.folder == FOLDER_PENDING,
             read_watermark_ms: t.read_watermark_ms,
+            blocked: one_to_one && t.cannot_reply_reason == BLOCKED,
         };
         self.threads.insert(
             key,
@@ -891,6 +898,7 @@ impl Mapper {
                 picture: &th.thread_picture_url,
                 mute_expire_time_ms: th.mute_expire_time_ms,
                 folder: &th.folder_name,
+                cannot_reply_reason: &th.cannot_reply_reason,
             });
             changed_threads.insert(th.thread_key);
         }
@@ -912,6 +920,7 @@ impl Mapper {
                 picture: &th.thread_picture_url,
                 mute_expire_time_ms: th.mute_expire_time_ms,
                 folder: &th.folder_name,
+                cannot_reply_reason: &th.cannot_reply_reason,
             });
             changed_threads.insert(th.thread_key);
         }
@@ -920,6 +929,21 @@ impl Mapper {
                 row.summary.snippet = s.snippet.clone();
                 row.guessed_snippet = false;
                 changed_threads.insert(s.thread_key);
+            }
+        }
+        // Blocked or unblocked (mautrix-meta: "blocked" or "", other reasons
+        // say nothing about blocking).
+        for v in &t.ls_change_viewer_status {
+            let blocked = match v.cannot_reply_reason.as_str() {
+                BLOCKED => true,
+                "" => false,
+                _ => continue,
+            };
+            if let Some(row) = self.threads.get_mut(&v.thread_key)
+                && !row.summary.is_group
+            {
+                row.summary.blocked = blocked;
+                changed_threads.insert(v.thread_key);
             }
         }
         for m in &t.ls_update_thread_mute_setting {
@@ -1579,6 +1603,7 @@ impl Mapper {
                 muted_until_ms: 0,
                 request: false,
                 read_watermark_ms: 0,
+                blocked: false,
             },
             own_name: String::new(),
             read_watermark_ms: 0,
@@ -1701,6 +1726,33 @@ impl Mapper {
         Some(UiEvent::ThreadsUpserted(vec![row.summary.clone()]))
     }
 
+    /// The person at the other end of a one-to-one chat: the chat's own key,
+    /// or for an encrypted chat (which may go by another key) the one other
+    /// person in it.
+    pub fn other_person(&self, thread: ThreadKey) -> Option<i64> {
+        let row = self.threads.get(&thread)?;
+        if row.summary.is_group {
+            return None;
+        }
+        if !row.summary.encrypted {
+            return Some(thread);
+        }
+        match self.members(thread).as_slice() {
+            [one] => Some(*one),
+            _ => None,
+        }
+    }
+
+    /// We blocked or unblocked the person in a one-to-one chat.
+    pub fn set_blocked(&mut self, thread: ThreadKey, blocked: bool) -> Option<UiEvent> {
+        let row = self.threads.get_mut(&thread)?;
+        if row.summary.is_group || row.summary.blocked == blocked {
+            return None;
+        }
+        row.summary.blocked = blocked;
+        Some(UiEvent::ThreadsUpserted(vec![row.summary.clone()]))
+    }
+
     /// The chat's mute changed (see `ThreadSummary::muted_until_ms`).
     pub fn set_muted(&mut self, thread: ThreadKey, until_ms: i64) -> Option<UiEvent> {
         let row = self.threads.get_mut(&thread)?;
@@ -1764,6 +1816,7 @@ impl Mapper {
                 muted_until_ms: 0,
                 request: false,
                 read_watermark_ms: 0,
+                blocked: false,
             },
             own_name: String::new(),
             read_watermark_ms: now_ms,
@@ -1811,6 +1864,7 @@ impl Mapper {
                 muted_until_ms: 0,
                 request: false,
                 read_watermark_ms: 0,
+                blocked: false,
             },
             own_name: name,
             read_watermark_ms: now_ms,
@@ -3049,6 +3103,56 @@ mod tests {
             !t.encrypted && t.unread,
             "an existing chat is left as it is"
         );
+    }
+
+    #[test]
+    fn blocking_shows_from_the_thread_row_and_from_viewer_status() {
+        let mut m = Mapper::new(ME);
+        let mut t = thread(BOB, ThreadType::ONE_TO_ONE, "", 10, 10);
+        t.ls_delete_then_insert_thread[0].cannot_reply_reason = "blocked".into();
+        let ev = m.apply(&t);
+        assert!(
+            threads_of(&ev)[0].blocked,
+            "a chat that loads already blocked"
+        );
+        let status = |reason: &str| {
+            let mut t = LsTable::default();
+            t.ls_change_viewer_status.push(LsChangeViewerStatus {
+                thread_key: BOB,
+                cannot_reply_reason: reason.into(),
+                ..Default::default()
+            });
+            t
+        };
+        assert!(!threads_of(&m.apply(&status("")))[0].blocked);
+        assert!(threads_of(&m.apply(&status("blocked")))[0].blocked);
+        // Other reasons say nothing about blocking.
+        assert!(threads_of(&m.apply(&status("viewer_not_subscribed"))).is_empty());
+        assert!(m.thread(BOB).unwrap().blocked);
+        // Groups are never "blocked".
+        m.apply(&thread(GROUP, ThreadType::GROUP_THREAD, "Team", 10, 10));
+        let mut t = status("blocked");
+        t.ls_change_viewer_status[0].thread_key = GROUP;
+        m.apply(&t);
+        assert!(!m.thread(GROUP).unwrap().blocked);
+    }
+
+    #[test]
+    fn we_block_the_other_person_and_can_take_it_back() {
+        let mut m = Mapper::new(ME);
+        m.apply(&thread(BOB, ThreadType::ONE_TO_ONE, "", 10, 10));
+        m.apply(&thread(GROUP, ThreadType::GROUP_THREAD, "Team", 10, 10));
+        assert_eq!(m.other_person(BOB), Some(BOB));
+        assert_eq!(m.other_person(GROUP), None);
+        assert_eq!(m.other_person(12345), None);
+        assert!(matches!(
+            m.set_blocked(BOB, true),
+            Some(UiEvent::ThreadsUpserted(t)) if t[0].blocked
+        ));
+        assert!(m.set_blocked(BOB, true).is_none(), "no change");
+        assert!(m.set_blocked(GROUP, true).is_none());
+        assert!(m.set_blocked(BOB, false).is_some());
+        assert!(!m.thread(BOB).unwrap().blocked);
     }
 
     #[test]

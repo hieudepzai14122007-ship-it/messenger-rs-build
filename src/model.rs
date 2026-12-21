@@ -32,6 +32,10 @@ pub struct ThreadSummary {
     /// Messages up to this time (ms since the epoch) are read by us.
     #[serde(default)]
     pub read_watermark_ms: i64,
+    /// One-to-one chats: we blocked this person, so neither can message the
+    /// other.
+    #[serde(default)]
+    pub blocked: bool,
 }
 
 impl ThreadSummary {
@@ -393,6 +397,11 @@ pub enum UiCommand {
     Mute {
         thread: ThreadKey,
         until_ms: i64,
+    },
+    /// Block (or unblock) the person in a one-to-one chat.
+    SetBlocked {
+        thread: ThreadKey,
+        blocked: bool,
     },
     /// Show a chat as unread again. Messenger has no way to say this, so it
     /// stays on this computer, until the chat is opened.

@@ -819,6 +819,7 @@ impl Backend {
             UiCommand::MarkRead { thread } => self.mark_read(thread),
             UiCommand::MarkUnread { thread } => self.mark_unread(thread),
             UiCommand::Mute { thread, until_ms } => self.mute(thread, until_ms),
+            UiCommand::SetBlocked { thread, blocked } => self.set_blocked(thread, blocked),
             UiCommand::DeleteThread { thread } => self.delete_thread(thread),
             UiCommand::AcceptRequest { thread } => self.accept_request(thread),
             UiCommand::RenameGroup { thread, name } => {

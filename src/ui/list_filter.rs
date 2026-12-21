@@ -94,6 +94,7 @@ mod tests {
             muted_until_ms: 0,
             request,
             read_watermark_ms: 0,
+            blocked: false,
         }
     }
 

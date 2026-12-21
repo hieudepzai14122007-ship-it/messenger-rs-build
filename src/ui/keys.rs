@@ -89,6 +89,7 @@ impl App {
             || self.new_chat.is_some()
             || self.forward.is_some()
             || self.confirm_delete.is_some()
+            || self.confirm_block.is_some()
             || self.group_confirm.is_some()
             || self.group_rename.is_some()
             || self.confirm_logout

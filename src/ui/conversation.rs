@@ -571,6 +571,9 @@ impl App {
         }
 
         let key = thread.key;
+        if thread.blocked && !thread.is_group {
+            return self.blocked_bar(ui, thread);
+        }
         if self.voice.recording_in(key) {
             let height = self
                 .views

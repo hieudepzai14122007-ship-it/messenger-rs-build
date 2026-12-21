@@ -1,6 +1,6 @@
 //! What can be done to a whole chat from the list: the right-click menu (mark
-//! read or unread, mute, delete), the "delete this chat?" question, and
-//! keeping drafts.
+//! read or unread, mute, block, delete), the "delete this chat?" and "block
+//! them?" questions, and keeping drafts.
 
 use egui::{Id, RichText};
 
@@ -29,6 +29,9 @@ pub(super) enum RowAction {
     AskDelete,
     /// Pin it to the top of the list, or unpin it.
     TogglePin,
+    /// Block the person in a one-to-one chat, after asking.
+    AskBlock,
+    Unblock,
 }
 
 /// The mute that `length` from now means (`None`: until unmuted).
@@ -91,6 +94,17 @@ pub(super) fn chat_menu(
         });
     }
     ui.separator();
+    if !t.is_group {
+        if t.blocked {
+            if ui.button("Unblock").clicked() {
+                action = Some(RowAction::Unblock);
+                ui.close();
+            }
+        } else if ui.button("Block…").clicked() {
+            action = Some(RowAction::AskBlock);
+            ui.close();
+        }
+    }
     let delete =
         egui::Button::new(RichText::new("Delete chat…").color(theme::palette(ui.ctx()).error));
     if ui.add(delete).clicked() {
@@ -119,6 +133,11 @@ impl App {
                 until_ms,
             }),
             RowAction::AskDelete => self.confirm_delete = Some(key),
+            RowAction::AskBlock => self.confirm_block = Some(key),
+            RowAction::Unblock => self.send(UiCommand::SetBlocked {
+                thread: key,
+                blocked: false,
+            }),
             RowAction::TogglePin => {
                 if super::list_filter::toggle_pin(&mut self.desktop.prefs.pinned, key) {
                     self.desktop.save_prefs();
@@ -160,6 +179,83 @@ impl App {
                     self.desktop.save_prefs();
                 }
             }
+        }
+    }
+
+    /// "Block …?" before blocking the person in a one-to-one chat.
+    pub(super) fn block_dialog(&mut self, ctx: &egui::Context) {
+        let Some(key) = self.confirm_block else {
+            return;
+        };
+        let Some(name) = self
+            .store
+            .thread(key)
+            .filter(|t| !t.is_group)
+            .map(|t| t.name.clone())
+        else {
+            self.confirm_block = None;
+            return;
+        };
+        let title = format!("Block {name}?");
+        let q = super::group::Question {
+            title: &title,
+            body: "You won't be able to message or call each other on Messenger. \
+                   They aren't told that you blocked them. You can unblock them later.",
+            action: "Block",
+        };
+        if let Some(yes) = super::group::ask(ctx, Id::unique(("block", key)), &q) {
+            self.confirm_block = None;
+            if yes {
+                self.send(UiCommand::SetBlocked {
+                    thread: key,
+                    blocked: true,
+                });
+            }
+        }
+    }
+
+    /// In place of the message box when we blocked the person: no one can
+    /// write, and Unblock is right here.
+    pub(super) fn blocked_bar(&mut self, ui: &mut egui::Ui, thread: &ThreadSummary) {
+        let p = theme::palette(ui.ctx());
+        let mut unblock = false;
+        egui::Frame::new()
+            .fill(p.field_bg)
+            .corner_radius(egui::CornerRadius::same(12))
+            .inner_margin(egui::Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    // The text wraps in the room the button leaves.
+                    let text_width = (ui.available_width() - 84.0 - 12.0).max(80.0);
+                    ui.vertical(|ui| {
+                        ui.set_max_width(text_width);
+                        ui.label(
+                            RichText::new(format!("You blocked {}", thread.name))
+                                .strong()
+                                .color(p.text),
+                        );
+                        ui.label(
+                            RichText::new("You can't message or call each other in this chat.")
+                                .small()
+                                .color(p.text_weak),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let button =
+                            egui::Button::new(RichText::new("Unblock").strong().color(p.on_accent))
+                                .fill(p.accent)
+                                .corner_radius(egui::CornerRadius::same(8))
+                                .min_size(egui::vec2(84.0, 32.0));
+                        unblock = ui.add(button).clicked();
+                    });
+                });
+            });
+        if unblock {
+            self.send(UiCommand::SetBlocked {
+                thread: thread.key,
+                blocked: false,
+            });
         }
     }
 
@@ -264,6 +360,7 @@ mod tests {
             muted_until_ms: mute_until(1_000, Some(MINUTE_MS)),
             request: false,
             read_watermark_ms: 0,
+            blocked: false,
         };
         assert!(summary.is_muted(1_000));
         assert!(!summary.is_muted(1_000 + MINUTE_MS));

@@ -88,6 +88,8 @@ pub struct App {
     new_chat: Option<new_chat::NewChat>,
     /// A chat waiting for the "delete this chat?" answer.
     confirm_delete: Option<ThreadKey>,
+    /// A one-to-one chat waiting for the "block them?" confirmation.
+    confirm_block: Option<ThreadKey>,
     /// A group change waiting for a yes.
     group_confirm: Option<group::Confirm>,
     /// The group name being typed in the details panel.
@@ -133,6 +135,7 @@ impl App {
             update: UpdateState::None,
             new_chat: None,
             confirm_delete: None,
+            confirm_block: None,
             group_confirm: None,
             group_rename: None,
             stickers: stickers::Shelf::default(),
@@ -191,6 +194,7 @@ impl App {
         self.confirm_logout = false;
         self.new_chat = None;
         self.confirm_delete = None;
+        self.confirm_block = None;
         self.group_confirm = None;
         self.group_rename = None;
         self.stickers.clear();
@@ -416,6 +420,7 @@ impl eframe::App for App {
                     self.viewer_ui(&ctx);
                     self.settings_dialog(&ctx);
                     self.delete_dialog(&ctx);
+                    self.block_dialog(&ctx);
                     self.group_dialog(&ctx);
                     self.new_chat_dialog(&ctx);
                     self.forward_dialog(&ctx);

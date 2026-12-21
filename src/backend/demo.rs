@@ -265,6 +265,15 @@ impl Demo {
                     self.emit(UiEvent::ThreadsUpserted(vec![summary]));
                 }
             }
+            UiCommand::SetBlocked { thread, blocked } => {
+                if let Some(t) = self.thread_mut(thread)
+                    && !t.summary.is_group
+                {
+                    t.summary.blocked = blocked;
+                    let summary = t.summary.clone();
+                    self.emit(UiEvent::ThreadsUpserted(vec![summary]));
+                }
+            }
             UiCommand::Mute { thread, until_ms } => {
                 if let Some(t) = self.thread_mut(thread) {
                     t.summary.muted_until_ms = until_ms;
@@ -1249,6 +1258,7 @@ impl Demo {
                 muted_until_ms: 0,
                 request: false,
                 read_watermark_ms: 0,
+                blocked: false,
             },
             lang: Lang::En,
             people: vec![(person.id, person.name)],
@@ -1294,6 +1304,7 @@ impl Demo {
                 muted_until_ms: 0,
                 request: false,
                 read_watermark_ms: 0,
+                blocked: false,
             },
             lang: Lang::En,
             people: people.into_iter().map(|p| (p.id, p.name)).collect(),
@@ -1348,6 +1359,7 @@ impl Demo {
                     muted_until_ms: 0,
                     request: false,
                     read_watermark_ms: 0,
+                    blocked: false,
                 },
                 lang: spec.lang,
                 people,

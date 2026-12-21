@@ -24,6 +24,11 @@ pub(super) enum Done {
         thread: ThreadKey,
         result: Result<(), String>,
     },
+    Blocked {
+        thread: ThreadKey,
+        blocked: bool,
+        result: Result<(), String>,
+    },
     Accepted {
         thread: ThreadKey,
         result: Result<(), String>,
@@ -113,6 +118,35 @@ impl Backend {
             let _ = tx.send(Internal::Chats(Done::Muted {
                 thread,
                 before,
+                result,
+            }));
+        });
+    }
+
+    /// Block or unblock the person in a one-to-one chat (MX
+    /// `HandleMatrixBlockUser`). It shows at once and is put back if
+    /// Messenger refuses.
+    pub(super) fn set_blocked(&mut self, thread: ThreadKey, blocked: bool) {
+        let Some(client) = self.client().cloned() else {
+            return self.emit(UiEvent::Notice(OFFLINE.into()));
+        };
+        let Some(user) = self.mapper.other_person(thread) else {
+            return self.emit(UiEvent::Notice(
+                "Only the person in a one-to-one chat can be blocked.".into(),
+            ));
+        };
+        if let Some(ev) = self.mapper.set_blocked(thread, blocked) {
+            self.emit(ev);
+        }
+        let tx = self.internal_tx.clone();
+        tokio::spawn(async move {
+            let result = client
+                .set_blocked(user, blocked)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Internal::Chats(Done::Blocked {
+                thread,
+                blocked,
                 result,
             }));
         });
@@ -304,6 +338,19 @@ impl Backend {
                 self.emit(UiEvent::Notice("Could not change the chat's mute.".into()));
             }
             Done::Muted { .. } => {}
+            Done::Blocked {
+                thread,
+                blocked,
+                result: Err(e),
+            } => {
+                tracing::warn!(thread, blocked, error = %e, "block change failed");
+                if let Some(ev) = self.mapper.set_blocked(thread, !blocked) {
+                    self.emit(ev);
+                }
+                let what = if blocked { "block" } else { "unblock" };
+                self.emit(UiEvent::Notice(format!("Could not {what} them: {e}")));
+            }
+            Done::Blocked { .. } => {}
             Done::Group {
                 thread,
                 change: GroupChange::Leave,
