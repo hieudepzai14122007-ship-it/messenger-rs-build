@@ -91,7 +91,7 @@ fn main() -> eframe::Result {
             .with_title(ui::desktop::TITLE)
             .with_app_id("messenger-native")
             .with_inner_size([1000.0, 700.0])
-            .with_min_inner_size([640.0, 420.0]),
+            .with_min_inner_size(ui::MIN_WINDOW),
         ..Default::default()
     };
 

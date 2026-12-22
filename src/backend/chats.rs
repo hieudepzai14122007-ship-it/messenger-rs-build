@@ -78,6 +78,12 @@ pub(crate) enum GroupChange {
     Add(Vec<i64>),
     Remove(i64),
     Leave,
+    /// The photo to use, or none to remove it.
+    Photo(Option<std::path::PathBuf>),
+    Admin {
+        user: i64,
+        admin: bool,
+    },
 }
 
 impl GroupChange {
@@ -88,6 +94,9 @@ impl GroupChange {
             GroupChange::Add(_) => "Could not add them to the group.",
             GroupChange::Remove(_) => "Could not remove them from the group.",
             GroupChange::Leave => "Could not leave the group.",
+            GroupChange::Photo(_) => "Could not change the group's photo.",
+            GroupChange::Admin { admin: true, .. } => "Could not make them an admin.",
+            GroupChange::Admin { admin: false, .. } => "Could not remove them as an admin.",
         }
     }
 }
@@ -112,6 +121,39 @@ pub(super) fn people_from(rows: &[LsInsertSearchResult]) -> Vec<Person> {
             })
         })
         .collect()
+}
+
+/// Uploads a group's new photo, as mautrix-meta `HandleMatrixRoomAvatar`
+/// does: its id, or 0 with no photo (which removes the group's).
+async fn upload_photo(
+    link: Option<super::Link>,
+    thread: ThreadKey,
+    photo: Option<&std::path::PathBuf>,
+) -> anyhow::Result<i64> {
+    use anyhow::Context;
+    let Some(path) = photo else {
+        return Ok(0);
+    };
+    let data = tokio::fs::read(path).await.context("reading the photo")?;
+    let mime = super::media::group_photo_type(path, &data)?;
+    let upload = |http: crate::proto::http::HttpClient| {
+        let data = &data;
+        async move {
+            http.upload_media(thread, "avatar.jpg", mime, data, None, None)
+                .await
+        }
+    };
+    let mut link = link.context("Not connected.")?;
+    let live = link.wait().await?;
+    let uploaded = match upload(live.http).await {
+        // As for files: with a fresh page, once more.
+        Err(e) if super::wants_reload(&e) => match link.reloaded(live.page).await {
+            Some(live) => upload(live.http).await?,
+            None => return Err(e),
+        },
+        done => done?,
+    };
+    Ok(uploaded.fbid())
 }
 
 impl Backend {
@@ -266,8 +308,15 @@ impl Backend {
         }
         let me = self.mapper.me();
         let tx = self.internal_tx.clone();
+        let link = self.link();
         tokio::spawn(async move {
             let result = match &change {
+                GroupChange::Photo(photo) => match upload_photo(link, thread, photo.as_ref()).await
+                {
+                    Ok(id) => client.set_thread_image(thread, id).await,
+                    Err(e) => Err(e),
+                },
+                GroupChange::Admin { user, admin } => client.set_admin(thread, *user, *admin).await,
                 GroupChange::Rename(name) => client.rename_thread(thread, name).await,
                 GroupChange::Add(people) => client.add_participants(thread, people).await,
                 GroupChange::Remove(user) => client.remove_participant(thread, *user).await,
@@ -437,9 +486,11 @@ impl Backend {
                 }
                 // What was seen of it may be shown as seen now.
                 let read_to = self.mapper.thread(thread).map(|t| t.last_activity_ms);
-                if let (Some(client), Some(ts), false) =
-                    (self.client().cloned(), read_to, self.is_encrypted(thread))
-                {
+                if let (Some(client), Some(ts), false) = (
+                    self.client().cloned().filter(|_| self.privacy.seen),
+                    read_to,
+                    self.is_encrypted(thread),
+                ) {
                     tokio::spawn(async move {
                         if let Err(e) = client.mark_read(thread, ts).await {
                             tracing::debug!(thread, error = %e, "mark read failed");

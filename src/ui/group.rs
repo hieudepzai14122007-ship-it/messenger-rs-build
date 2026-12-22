@@ -20,6 +20,14 @@ pub(super) enum Confirm {
         name: String,
     },
     Leave(ThreadKey),
+    /// Make them an admin (`admin`), or no longer one.
+    Admin {
+        thread: ThreadKey,
+        user_id: i64,
+        name: String,
+        admin: bool,
+    },
+    RemovePhoto(ThreadKey),
 }
 
 /// The group can be changed from here.
@@ -40,9 +48,11 @@ pub(super) struct Question<'a> {
     pub title: &'a str,
     pub body: &'a str,
     pub action: &'a str,
+    /// It takes something away: a red button.
+    pub danger: bool,
 }
 
-/// A yes-or-no dialog with a red action button. `Some(true)`: yes,
+/// A yes-or-no dialog. `Some(true)`: yes,
 /// `Some(false)`: cancelled (also by Esc or a click outside).
 pub(super) fn ask(ctx: &egui::Context, id: Id, q: &Question) -> Option<bool> {
     let p = theme::palette(ctx);
@@ -66,7 +76,7 @@ pub(super) fn ask(ctx: &egui::Context, id: Id, q: &Question) -> Option<bool> {
                     .font(FontId::new(14.0, fonts::bold()))
                     .color(Color32::WHITE),
             )
-            .fill(p.error)
+            .fill(if q.danger { p.error } else { p.accent })
             .corner_radius(CornerRadius::same(8))
             .min_size(vec2(84.0, 32.0));
             if ui.add(yes).clicked() {
@@ -93,7 +103,10 @@ impl App {
             return;
         };
         let thread = match &confirm {
-            Confirm::Remove { thread, .. } | Confirm::Leave(thread) => *thread,
+            Confirm::Remove { thread, .. }
+            | Confirm::Admin { thread, .. }
+            | Confirm::Leave(thread)
+            | Confirm::RemovePhoto(thread) => *thread,
         };
         let Some(group) = self.store.thread(thread).map(|t| t.name.clone()) else {
             self.group_confirm = None;
@@ -110,11 +123,32 @@ impl App {
                 "You'll stop getting its messages, and it leaves your chat list.".to_string(),
                 "Leave",
             ),
+            Confirm::Admin {
+                name, admin: true, ..
+            } => (
+                format!("Make {name} an admin?"),
+                format!(
+                    "{name} will be able to remove people from “{group}”, and to add or \
+                     remove admins."
+                ),
+                "Make admin",
+            ),
+            Confirm::Admin { name, .. } => (
+                format!("Remove {name} as an admin?"),
+                format!("{name} stays in “{group}”."),
+                "Remove",
+            ),
+            Confirm::RemovePhoto(_) => (
+                "Remove the group's photo?".to_string(),
+                format!("Everyone in “{group}” will see it without one."),
+                "Remove",
+            ),
         };
         let q = Question {
             title: &title,
             body: &body,
             action,
+            danger: !matches!(confirm, Confirm::Admin { admin: true, .. }),
         };
         let Some(yes) = ask(ctx, Id::unique(("group_confirm", thread)), &q) else {
             return;
@@ -127,10 +161,39 @@ impl App {
             Confirm::Remove {
                 thread, user_id, ..
             } => self.send(UiCommand::RemoveMember { thread, user_id }),
+            Confirm::Admin {
+                thread,
+                user_id,
+                admin,
+                ..
+            } => self.send(UiCommand::SetAdmin {
+                thread,
+                user_id,
+                admin,
+            }),
+            Confirm::RemovePhoto(thread) => self.send(UiCommand::SetGroupPhoto {
+                thread,
+                photo: None,
+            }),
             Confirm::Leave(thread) => {
                 self.send(UiCommand::LeaveGroup { thread });
                 self.notice = Some(("Leaving the group…".into(), std::time::Instant::now()));
             }
+        }
+    }
+
+    /// Ask for a picture, and make it the group's photo.
+    pub(super) fn pick_group_photo(&mut self, thread: ThreadKey) {
+        let photo = rfd::FileDialog::new()
+            .set_title("Choose the group's photo")
+            .add_filter("Photos", &["jpg", "jpeg", "png", "webp"])
+            .pick_file();
+        if photo.is_some() {
+            self.send(UiCommand::SetGroupPhoto { thread, photo });
+            self.notice = Some((
+                "Changing the group's photo…".into(),
+                std::time::Instant::now(),
+            ));
         }
     }
 

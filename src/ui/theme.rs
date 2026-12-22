@@ -136,6 +136,24 @@ pub fn install(ctx: &egui::Context) {
     }
 }
 
+/// The text sizes offered in Settings, in percent.
+pub const TEXT_SIZES: [u32; 6] = [90, 100, 110, 125, 140, 150];
+/// The smallest and largest size the keyboard may set.
+const TEXT_SIZE_RANGE: (u32, u32) = (80, 200);
+
+/// Sizes the text and everything around it, as a browser's zoom does.
+pub fn set_text_size(ctx: &egui::Context, percent: u32) {
+    let (min, max) = TEXT_SIZE_RANGE;
+    ctx.set_zoom_factor(percent.clamp(min, max) as f32 / 100.0);
+}
+
+/// The size in use, in percent: egui's own zoom keys change it too.
+pub fn text_size(ctx: &egui::Context) -> u32 {
+    let (min, max) = TEXT_SIZE_RANGE;
+    let size = (ctx.zoom_factor() * 100.0).round() as u32;
+    size.clamp(min, max)
+}
+
 /// Use the colours chosen in Settings.
 pub fn apply(ctx: &egui::Context, choice: crate::desktop::prefs::ThemeChoice) {
     use crate::desktop::prefs::ThemeChoice;
@@ -185,4 +203,27 @@ fn visuals(theme: Theme, p: &Palette) -> Visuals {
     w.open.corner_radius = r;
     w.noninteractive.corner_radius = r;
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_text_size_stays_usable() {
+        let ctx = egui::Context::default();
+        let size_after = |percent| {
+            set_text_size(&ctx, percent);
+            // The zoom takes effect with the next frame.
+            let mut frame = ctx.run_ui(egui::RawInput::default(), |_| {});
+            frame.textures_delta.clear();
+            text_size(&ctx)
+        };
+        for percent in TEXT_SIZES {
+            assert_eq!(size_after(percent), percent);
+        }
+        // A damaged settings file can't make the app too small or big to use.
+        assert_eq!(size_after(0), TEXT_SIZE_RANGE.0);
+        assert_eq!(size_after(u32::MAX), TEXT_SIZE_RANGE.1);
+    }
 }

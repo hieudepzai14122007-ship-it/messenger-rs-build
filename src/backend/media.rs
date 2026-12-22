@@ -47,6 +47,18 @@ impl FileType {
     }
 }
 
+/// The type of a group's new photo; refuses what Messenger doesn't take as one.
+pub fn group_photo_type(path: &Path, data: &[u8]) -> anyhow::Result<&'static str> {
+    if data.len() as u64 > MAX_UPLOAD_BYTES {
+        anyhow::bail!("the photo is larger than 25 MB");
+    }
+    let mime = detect(path, &data[..data.len().min(64)]).mime;
+    if !matches!(mime, "image/jpeg" | "image/png" | "image/webp") {
+        anyhow::bail!("not a JPEG, PNG or WebP picture");
+    }
+    Ok(mime)
+}
+
 /// Recognise a file from its first bytes, falling back to its extension.
 pub fn detect(path: &Path, head: &[u8]) -> FileType {
     use AttachmentKind::{Audio, File, Image, Video};
@@ -430,6 +442,36 @@ fn reserve_unique_path(dir: &Path, name: &str) -> std::io::Result<PathBuf> {
         std::io::ErrorKind::AlreadyExists,
         "too many files with this name",
     ))
+}
+
+/// Saves a file in Downloads that only this user can open, under `name` or
+/// a numbered one.
+pub fn save_private(name: &str, contents: &[u8]) -> Result<PathBuf> {
+    let dir = dirs::download_dir()
+        .or_else(dirs::home_dir)
+        .context("no Downloads folder")?;
+    save_private_in(&dir, name, contents)
+}
+
+fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    // Before anything is in it.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    std::fs::write(path, contents)
+}
+
+fn save_private_in(dir: &Path, name: &str, contents: &[u8]) -> Result<PathBuf> {
+    std::fs::create_dir_all(dir).context("opening the Downloads folder")?;
+    let path = reserve_unique_path(dir, name).context("choosing a file name in Downloads")?;
+    let written = write_private(&path, contents);
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&path);
+        return Err(anyhow::Error::new(e).context("writing the file"));
+    }
+    Ok(path)
 }
 
 /// A hidden temporary name next to `target`, unique to this download.
@@ -1078,6 +1120,35 @@ mod tests {
         assert_eq!(media_extension("application/x-msdownload"), None);
         assert_eq!(media_extension("text/html"), None);
         assert_eq!(media_extension(""), None);
+    }
+
+    #[test]
+    fn group_photos_are_pictures_messenger_takes() {
+        let p = Path::new("x");
+        let kind = |head: &[u8]| group_photo_type(p, head).ok();
+        assert_eq!(kind(b"\xff\xd8\xff\xe0.."), Some("image/jpeg"));
+        assert_eq!(kind(b"\x89PNG\r\n\x1a\n"), Some("image/png"));
+        assert_eq!(kind(b"GIF89a"), None);
+        assert_eq!(kind(b"%PDF-1.7"), None);
+        let mut big = b"\xff\xd8\xff\xe0".to_vec();
+        big.resize(MAX_UPLOAD_BYTES as usize + 1, 0);
+        assert_eq!(kind(&big), None);
+    }
+
+    #[test]
+    fn an_exported_chat_is_private_and_overwrites_nothing() {
+        let dir = std::env::temp_dir().join(format!("mn-private-{}", std::process::id()));
+        let a = save_private_in(&dir, "chat.txt", b"one").unwrap();
+        let b = save_private_in(&dir, "chat.txt", b"two").unwrap();
+        assert_eq!(std::fs::read(&a).unwrap(), b"one");
+        assert_eq!(std::fs::read(&b).unwrap(), b"two");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&a).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

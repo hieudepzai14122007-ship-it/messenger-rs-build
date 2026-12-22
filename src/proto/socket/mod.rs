@@ -433,6 +433,45 @@ impl Task for RemoveParticipantTask {
     }
 }
 
+/// Change a group's photo. Go: `SetThreadImageTask` (socket/threads.go).
+#[derive(Debug, Clone, Serialize)]
+pub struct SetThreadImageTask {
+    pub thread_key: i64,
+    /// An uploaded photo; 0 (left out) removes the group's photo.
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub image_id: i64,
+    /// 1
+    pub sync_group: i64,
+}
+
+impl Task for SetThreadImageTask {
+    fn label(&self) -> &str {
+        "37"
+    }
+    fn queue_name(&self) -> String {
+        "thread_image".into()
+    }
+}
+
+/// Make someone an admin of a group, or no longer one. Go: `UpdateAdminTask`
+/// (socket/threads.go), which messagix defines but mautrix-meta never sends.
+#[derive(Debug, Clone, Serialize)]
+pub struct UpdateAdminTask {
+    pub thread_key: i64,
+    pub contact_id: i64,
+    /// 1 or 0
+    pub is_admin: i64,
+}
+
+impl Task for UpdateAdminTask {
+    fn label(&self) -> &str {
+        "25"
+    }
+    fn queue_name(&self) -> String {
+        "admin_status".into()
+    }
+}
+
 /// Make a group. Go: `CreateGroupPayload` (socket/threads.go); MX
 /// `CreateGroup` sends source 0 and send type 8.
 #[derive(Debug, Clone, Serialize)]
@@ -1312,6 +1351,39 @@ mod tests {
         assert_eq!(
             (remove.label(), remove.queue_name().as_str()),
             ("140", "remove_participant_v2")
+        );
+
+        let mut photo = SetThreadImageTask {
+            thread_key: 5,
+            image_id: 9,
+            sync_group: 1,
+        };
+        assert_eq!(
+            serde_json::to_string(&photo).unwrap(),
+            r#"{"thread_key":5,"image_id":9,"sync_group":1}"#
+        );
+        photo.image_id = 0;
+        assert_eq!(
+            serde_json::to_string(&photo).unwrap(),
+            r#"{"thread_key":5,"sync_group":1}"#
+        );
+        assert_eq!(
+            (photo.label(), photo.queue_name().as_str()),
+            ("37", "thread_image")
+        );
+
+        let admin = UpdateAdminTask {
+            thread_key: 5,
+            contact_id: 11,
+            is_admin: 1,
+        };
+        assert_eq!(
+            serde_json::to_string(&admin).unwrap(),
+            r#"{"thread_key":5,"contact_id":11,"is_admin":1}"#
+        );
+        assert_eq!(
+            (admin.label(), admin.queue_name().as_str()),
+            ("25", "admin_status")
         );
     }
 

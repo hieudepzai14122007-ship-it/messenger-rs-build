@@ -286,13 +286,24 @@ allowed for the app.
   name, opens a panel on the right with the people in a group, the photos and
   videos, files and links shared in the messages loaded so far, and buttons to
   mute (or unmute), search and delete the chat.
+- **Export a chat:** *Export chat…* in the details panel saves the chat in your
+  Downloads folder, as a web page or plain text, with names, times, replies and
+  reactions. It loads the older messages first (a long chat can take several
+  minutes; *Stop and save* keeps what came so far), or saves only the ones loaded.
+  Photos and other files are named in it, not included. The file is not encrypted:
+  anyone who can open it can read the chat.
 - **Groups:** in a group's details panel, click its name to rename it, *+ Add
   people* to pick people to add, the × next to a member (shown on hover) to remove
   them, and *Leave group* at the bottom. Removing someone and leaving ask first.
-  These are not offered in encrypted groups yet, which use WhatsApp's group
+  Click the group's picture to choose a new one (JPEG, PNG or WebP) or remove it.
+  Admins are marked *Admin* in the list; when you are one, the … next to a member
+  makes them an admin or takes that back. These are not offered in encrypted groups yet, which use WhatsApp's group
   protocol.
 - **Light or dark:** *Settings → Appearance* follows the system's theme, or keeps
   the app light or dark.
+- **Text size:** *Settings → Appearance* has sizes from 90% to 150%, for the text
+  and everything around it. Ctrl + and Ctrl - (⌘ on macOS) change it too, and
+  Ctrl 0 goes back to 100%. The app remembers it.
 
 ### Keyboard shortcuts
 
@@ -332,6 +343,11 @@ Hover over a message to see three buttons next to it: **react**, **reply** and
   you scroll down or leave the chat). While someone types, three dots
   bounce at the bottom of the chat. The other side sees when you type, too (it
   stops 5 seconds after your last keystroke, or when you send or clear the text).
+- **Privacy:** *Settings → Privacy* has a switch for each: *Tell people when I've
+  seen their messages* and *Show people when I'm typing*. You still see theirs.
+  With the first one off, a chat you read here stays unread on your phone and on
+  messenger.com, since Messenger has no way to mark it read without telling the
+  others.
 - **Edit:** *More → Edit*, or ↑ in an empty message box, puts your last message's
   text in the composer; Enter saves, Esc cancels. Messenger allows edits for 15
   minutes after sending. Edited messages say *Edited*.
@@ -355,8 +371,8 @@ Hover over a message to see three buttons next to it: **react**, **reply** and
 - **Like and stickers:** with an empty message box, *Send* becomes 👍, which sends
   Messenger's Like. The smiley's picker has a 🐱 *Stickers* tab with the packs in
   your Messenger sticker tray (loaded when you open the tab) and the stickers you
-  sent lately (kept on this computer). Encrypted chats get a 👍 emoji for Like and
-  no stickers yet.
+  sent lately (kept on this computer). Encrypted chats take stickers too; Like
+  goes there as a 👍 emoji.
 - **@mentions:** in a group, type `@` and a name to pick someone from the list
   (↑/↓ and Enter or Tab, Esc closes it). Mentioned names show in bold in the
   message. It works in encrypted groups too.
@@ -388,7 +404,7 @@ Hover over a message to see three buttons next to it: **react**, **reply** and
 
 ![Searching a chat (demo data)](docs/screenshots/search.png)
 
-All of this works in end-to-end encrypted chats too, except stickers.
+All of this works in end-to-end encrypted chats too.
 Search only looks through messages the app has loaded; Messenger's own search of a
 whole chat's history is not used.
 
@@ -445,8 +461,8 @@ Things to know:
   file is encrypted on this computer with a new key before it is uploaded to Meta's
   media servers; the key goes only inside the end-to-end encrypted message. MP4 and
   QuickTime videos go as videos (other video types, and audio files, go as files,
-  since Messenger's apps only play those and voice messages). Stickers can't be sent
-  yet.
+  since Messenger's apps only play those and voice messages). Stickers go as
+  stickers: the picture is downloaded, then encrypted and uploaded the same way.
 - Nothing is sent until the keys it used are saved, and a message that arrives is
   confirmed to the server only once it is saved here. *Click to retry* on a message that
   failed sends it under the same id, so nobody gets it twice.
@@ -460,8 +476,8 @@ Things to know:
 - **Encrypted group chats** work like one-to-one ones: messages, photos, videos,
   voice messages and files can be sent and read. The app asks the server who is in
   the group the first time you send to it, and again when someone joins or leaves.
-- Typing shows and is sent in encrypted chats too. Stickers other than Like can't
-  be sent there yet, and groups can't be renamed or changed from the app.
+- Typing shows and is sent in encrypted chats too. Encrypted groups can't be
+  renamed or changed from the app yet.
 - While the encrypted-chat connection is down, encrypted chats show a banner and the
   app retries in the background (*Retry now* in *Settings* also retries it).
 

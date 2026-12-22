@@ -5,6 +5,7 @@ mod chats;
 mod conversation;
 pub mod desktop;
 mod emoji;
+mod export;
 mod fonts;
 mod forward;
 mod group;
@@ -48,6 +49,11 @@ use store::Store;
 /// How long a `Notice` stays on screen (a toast at the bottom).
 const NOTICE_TTL: Duration = Duration::from_secs(6);
 
+/// The smallest window, in points.
+pub const MIN_WINDOW: [f32; 2] = [640.0, 420.0];
+/// The room an open chat needs next to the chat list or its details.
+const CHAT_MIN_WIDTH: f32 = 320.0;
+
 pub struct App {
     ctx: egui::Context,
     tx: Sender<UiCommand>,
@@ -82,6 +88,10 @@ pub struct App {
     info_media_shown: usize,
     /// The "Forward" dialog, while open.
     forward: Option<forward::Forward>,
+    /// The text size the smallest window size was set for.
+    window_min_for: u32,
+    /// The "Export chat" dialog, while open.
+    export: Option<export::Export>,
     /// The chat last marked read while open, and its last activity then.
     seen_told: Option<(ThreadKey, i64)>,
     /// Scroll the chat list to this chat (opened from the keyboard).
@@ -117,6 +127,9 @@ impl App {
         theme::install(&cc.egui_ctx);
         let desktop = desktop::Desktop::new(&cc.egui_ctx, launch);
         theme::apply(&cc.egui_ctx, desktop.prefs.theme);
+        theme::set_text_size(&cc.egui_ctx, desktop.prefs.text_size);
+        // First of all, so nothing goes out that is turned off.
+        let _ = tx.send(UiCommand::SetPrivacy(desktop.prefs.privacy()));
         Self {
             desktop,
             ctx: cc.egui_ctx.clone(),
@@ -150,6 +163,8 @@ impl App {
             seen_told: None,
             scroll_list_to: None,
             forward: None,
+            window_min_for: 100,
+            export: None,
             info_open: false,
             info_media_shown: 0,
         }
@@ -230,6 +245,7 @@ impl App {
         self.stickers.clear();
         self.viewer = None;
         self.forward = None;
+        self.export = None;
         self.search.clear();
         self.seen_told = None;
         self.scroll_list_to = None;
@@ -365,6 +381,7 @@ impl App {
                     self.desktop.save_prefs();
                 }
             }
+            UiEvent::GroupAdmins { thread, admins } => self.store.set_admins(thread, admins),
             UiEvent::ReadReceipts { thread, receipts } => {
                 self.store.set_receipts(thread, receipts);
             }
@@ -397,6 +414,27 @@ impl App {
         let ok = ctx.fonts_mut(|f| f.has_glyphs(&FontId::proportional(14.0), sample));
         if !ok {
             tracing::warn!("the UI font lacks some Vietnamese glyphs; set MESSENGER_FONT");
+        }
+    }
+
+    /// Remembers a text size set with the keyboard (egui's own Ctrl + and
+    /// Ctrl -), within the sizes that keep the app usable.
+    fn keep_text_size(&mut self, ctx: &egui::Context) {
+        let size = theme::text_size(ctx);
+        if size != self.desktop.prefs.text_size {
+            theme::set_text_size(ctx, size);
+            self.desktop.prefs.text_size = size;
+            self.desktop.save_prefs();
+        }
+        // The smallest window grows with the text: it is in egui's points.
+        if self.window_min_for != size {
+            self.window_min_for = size;
+            let screen = ctx
+                .input(|i| i.viewport().monitor_size)
+                .filter(|s| s.x > 0.0 && s.y > 0.0)
+                .map_or(egui::Vec2::INFINITY, |s| s * 0.9);
+            let min = egui::Vec2::from(MIN_WINDOW).min(screen);
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(min));
         }
     }
 
@@ -447,6 +485,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.handle_close_request(&ctx);
         self.quit_shortcut(&ctx);
+        self.keep_text_size(&ctx);
         self.check_fonts(&ctx);
         self.media.begin_frame();
         self.voice.begin_frame();
@@ -486,6 +525,7 @@ impl eframe::App for App {
                     self.group_dialog(&ctx);
                     self.new_chat_dialog(&ctx);
                     self.forward_dialog(&ctx);
+                    self.export_dialog(&ctx);
                     self.sync_drafts();
                     self.mark_seen(&ctx);
                     if esc_closes_chat {
@@ -599,17 +639,25 @@ impl App {
 
     fn main_ui(&mut self, ui: &mut egui::Ui) {
         let p = theme::palette(ui.ctx());
+        // Large text leaves less room: the open chat keeps enough for its
+        // message box.
+        let list_max = (ui.available_width() - CHAT_MIN_WIDTH).clamp(220.0, 480.0);
         egui::Panel::left("chat_list")
             .resizable(true)
             .default_size(330.0)
-            .size_range(250.0..=480.0)
+            .size_range(list_max.min(250.0)..=list_max)
             .frame(egui::Frame::new().fill(p.sidebar_bg))
             .show(ui, |ui| self.chat_list_ui(ui));
 
         if let Some(key) = self.selected
             && self.store.thread(key).is_some()
         {
-            self.info_panel(ui, key);
+            // Without room for both, the details take the chat's place.
+            let covers = ui.available_width() < info::PANEL_WIDTH + CHAT_MIN_WIDTH;
+            self.info_panel(ui, key, covers);
+            if covers && self.info_open {
+                return;
+            }
         }
 
         egui::CentralPanel::no_frame()

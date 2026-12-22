@@ -168,6 +168,7 @@ impl App {
             body: "It is deleted from your Messenger account, on every device. \
                    The others in it keep their copy. This can't be undone.",
             action: "Delete",
+            danger: true,
         };
         let answer = super::group::ask(ctx, Id::unique(("delete_chat", key)), &q);
         if let Some(yes) = answer {
@@ -199,6 +200,7 @@ impl App {
             body: "You won't be able to message or call each other on Messenger. \
                    They aren't told that you blocked them. You can unblock them later.",
             action: "Block",
+            danger: true,
         };
         if let Some(yes) = super::group::ask(ctx, Id::unique(("block", key)), &q) {
             self.confirm_block = None;

@@ -193,6 +193,9 @@ pub(super) fn tab(
                     }
                 }
             });
+            // The scroll bar goes here, not over the names, where it takes
+            // the clicks meant for them.
+            ui.add_space(8.0);
         });
     let recent = shelf.recent_now(recent);
     let shown: Result<&[Sticker], &str> = match open.as_deref() {

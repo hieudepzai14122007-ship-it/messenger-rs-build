@@ -22,9 +22,9 @@ use super::socket::{
     DeleteThreadTask, EditMessageTask, FetchMessagesTask, FetchThreadsTask, GetContactsFullTask,
     IssuedTask, LS_TYPE_STATELESS, LS_TYPE_TASKS, MentionData, MuteCallsFromThreadTask,
     MuteThreadTask, PollPointQueryTask, PublishResponse, RemoveParticipantTask, RenameThreadTask,
-    SearchUserTask, SendMessageTask, SendReactionTask, SetUserBlockStatusTask, TOP_OF_INBOX_TS,
-    Task, TaskBatch, ThreadMarkReadTask, UpdatePollTask, UpdatePresenceTask, encode_ls_request,
-    epoch_id, now_ms, stateless_task,
+    SearchUserTask, SendMessageTask, SendReactionTask, SetThreadImageTask, SetUserBlockStatusTask,
+    TOP_OF_INBOX_TS, Task, TaskBatch, ThreadMarkReadTask, UpdateAdminTask, UpdatePollTask,
+    UpdatePresenceTask, encode_ls_request, epoch_id, now_ms, stateless_task,
 };
 use super::sync::{
     KeyStore, MINIMAL_FB_SYNC, SYNC_STATUS_RESYNC, SyncBlock, SyncState, ThreadRange,
@@ -210,6 +210,8 @@ struct Inner {
     events: mpsc::UnboundedSender<ClientEvent>,
     frames: mpsc::UnboundedSender<Vec<u8>>,
     synced_once: AtomicBool,
+    /// Sending a message also marks its chat read.
+    read_on_send: AtomicBool,
 }
 
 impl Client {
@@ -231,6 +233,7 @@ impl Client {
             events,
             frames,
             synced_once: AtomicBool::new(false),
+            read_on_send: AtomicBool::new(true),
         });
         let weak = Arc::downgrade(&inner);
         tokio::spawn(async move {
@@ -663,6 +666,12 @@ impl Client {
         Ok(())
     }
 
+    /// Whether sending a message also marks its chat read, which the others
+    /// see as "Seen" (on unless turned off).
+    pub fn set_read_on_send(&self, on: bool) {
+        self.inner.read_on_send.store(on, Ordering::Relaxed);
+    }
+
     /// MX ToMeta: the message task plus a read receipt for the thread.
     async fn send_message(&self, send: SendMessageTask, otid: &str) -> Result<String> {
         let thread = send.thread_id;
@@ -671,7 +680,11 @@ impl Client {
             last_read_watermark_ts: now_ms(),
             sync_group: 1,
         };
-        let resp = self.execute(&[&send, &read]).await?;
+        let resp = if self.inner.read_on_send.load(Ordering::Relaxed) {
+            self.execute(&[&send, &read]).await?
+        } else {
+            self.execute(&[&send]).await?
+        };
         send_outcome(&resp, otid)
     }
 
@@ -788,6 +801,32 @@ impl Client {
                 thread_id: thread,
                 contact_id: user,
                 sync_group: 1,
+            }])
+            .await?;
+        task_outcome(&resp)
+    }
+
+    /// Change a group's photo to an uploaded one; 0 removes it (MX
+    /// `HandleMatrixRoomAvatar`).
+    pub async fn set_thread_image(&self, thread: ThreadKey, image_id: i64) -> Result<()> {
+        let resp = self
+            .execute(&[&SetThreadImageTask {
+                thread_key: thread,
+                image_id,
+                sync_group: 1,
+            }])
+            .await?;
+        task_outcome(&resp)
+    }
+
+    /// Make someone an admin of a group, or no longer one (messagix
+    /// `UpdateAdminTask`).
+    pub async fn set_admin(&self, thread: ThreadKey, user: i64, admin: bool) -> Result<()> {
+        let resp = self
+            .execute(&[&UpdateAdminTask {
+                thread_key: thread,
+                contact_id: user,
+                is_admin: i64::from(admin),
             }])
             .await?;
         task_outcome(&resp)
@@ -1463,6 +1502,13 @@ mod tests {
             gw.seen.lock().unwrap().last(),
             Some(&Seen::Tasks(vec![46, 21]))
         );
+
+        // With "Seen" turned off, sending says nothing about reading.
+        client.set_read_on_send(false);
+        let sending = client.send_text(THREAD, "7000000000000000003", "yo", None, None, false);
+        assert!(timeout(WAIT, sending).await.unwrap().is_ok());
+        assert_eq!(gw.seen.lock().unwrap().last(), Some(&Seen::Tasks(vec![46])));
+        client.set_read_on_send(true);
 
         // Media: the uploaded ids go in attachment_fbids with send_type 3.
         let mid = timeout(

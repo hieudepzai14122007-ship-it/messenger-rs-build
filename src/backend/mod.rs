@@ -8,7 +8,7 @@ mod encrypted;
 pub(crate) use encrypted::UNDECRYPTABLE_TEXT;
 mod history;
 mod mapper;
-mod media;
+pub(crate) mod media;
 mod polls;
 mod stickers;
 pub(crate) mod store;
@@ -22,7 +22,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::model::{
-    AttachmentKind, AttachmentSummary, ChatMessage, ConnState, EncryptionState, ThreadKey,
+    AttachmentKind, AttachmentSummary, ChatMessage, ConnState, EncryptionState, Privacy, ThreadKey,
     UiCommand, UiEvent, UpdateState,
 };
 use crate::proto::client::{
@@ -248,6 +248,13 @@ enum Internal {
         otid: String,
         reply_to: Option<String>,
     },
+    /// A sticker for an encrypted chat is on disk: send it.
+    StickerReady {
+        thread: ThreadKey,
+        otid: String,
+        file: encrypted::OutgoingFile,
+        reply_to: Option<String>,
+    },
     /// A forwarded attachment is on disk: send it.
     ForwardFile {
         thread: ThreadKey,
@@ -327,6 +334,8 @@ struct Backend {
     installed: u64,
     /// Polls being loaded in full, by id.
     polls_loading: std::collections::HashSet<i64>,
+    /// What the others may be told about us.
+    privacy: Privacy,
 }
 
 /// What a connected session gives to a send.
@@ -506,6 +515,7 @@ impl Backend {
             updating: false,
             installed: 0,
             polls_loading: std::collections::HashSet::new(),
+            privacy: Privacy::default(),
         }
     }
 
@@ -532,6 +542,7 @@ impl Backend {
                 | UiEvent::MessagesUpserted { .. }
                 | UiEvent::MessageRemoved { .. }
                 | UiEvent::ReadReceipts { .. }
+                | UiEvent::GroupAdmins { .. }
         ) {
             self.cache_dirty.set(true);
         }
@@ -859,22 +870,27 @@ impl Backend {
             .and_then(|s| s.client.as_ref())
     }
 
-    /// The user read a chat: show it as read here at once, and tell Messenger.
-    /// Messenger does not always echo our own read back, so waiting for it
-    /// left the chat unread in the list after switching to another one.
     /// The chat is a message request: no read receipts go out until it is
     /// accepted, and what is sent from it accepts it.
     fn is_request(&self, thread: ThreadKey) -> bool {
         self.mapper.thread(thread).is_some_and(|t| t.request)
     }
 
+    /// Shows a chat read here, and tells nobody.
+    fn read_quietly(&mut self, thread: ThreadKey) {
+        if let Some(ev) = self.mapper.read_here(thread) {
+            self.emit(ev);
+        }
+    }
+
+    /// The user read a chat: show it as read here at once, and tell Messenger.
+    /// Messenger does not always echo our own read back, so waiting for it
+    /// left the chat unread in the list after switching to another one.
     fn mark_read(&mut self, thread: ThreadKey) {
-        if self.is_request(thread) {
-            // Shown read here; the sender is not told until it is accepted.
-            if let Some(ev) = self.mapper.read_here(thread) {
-                self.emit(ev);
-            }
-            return;
+        // The sender of a request is not told until it is accepted; with
+        // "Seen" turned off, nobody is.
+        if self.is_request(thread) || !self.privacy.seen {
+            return self.read_quietly(thread);
         }
         if self.is_encrypted(thread) {
             return self.open_encrypted(thread);
@@ -1100,6 +1116,14 @@ impl Backend {
             UiCommand::AddMembers { thread, people } => {
                 self.change_group(thread, GroupChange::Add(people));
             }
+            UiCommand::SetGroupPhoto { thread, photo } => {
+                self.change_group(thread, GroupChange::Photo(photo));
+            }
+            UiCommand::SetAdmin {
+                thread,
+                user_id: user,
+                admin,
+            } => self.change_group(thread, GroupChange::Admin { user, admin }),
             UiCommand::RemoveMember { thread, user_id } => {
                 self.change_group(thread, GroupChange::Remove(user_id));
             }
@@ -1256,6 +1280,14 @@ impl Backend {
                     }
                 });
             }
+            UiCommand::SetPrivacy(privacy) => {
+                self.privacy = privacy;
+                if let Some(client) = self.session.as_ref().and_then(|s| s.client.as_ref()) {
+                    client.set_read_on_send(privacy.seen);
+                }
+            }
+            // Turned off in Settings (which said "stopped" first).
+            UiCommand::Typing { .. } if !self.privacy.typing => {}
             UiCommand::Typing { thread, typing } => {
                 if self.is_encrypted(thread) {
                     return self.send_encrypted_typing(thread, typing);
@@ -1698,6 +1730,7 @@ impl Backend {
                 let mut again = false;
                 if let Some(s) = &mut self.session {
                     again = same && s.client.is_some();
+                    client.set_read_on_send(self.privacy.seen);
                     s.client = Some(client);
                     s.http = Some(http.clone());
                     s.pages += 1;
@@ -1756,6 +1789,12 @@ impl Backend {
                 otid,
                 reply_to,
             } => self.send_file(thread, path, otid, None, reply_to),
+            Internal::StickerReady {
+                thread,
+                otid,
+                file,
+                reply_to,
+            } => self.send_encrypted_file(thread, otid, file, reply_to),
             Internal::ForwardFile {
                 thread,
                 path,

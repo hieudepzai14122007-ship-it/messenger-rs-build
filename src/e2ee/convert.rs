@@ -354,8 +354,8 @@ pub enum Draft<'a> {
         target: &'a MessageRef,
     },
     /// A file already uploaded: `transport` is its serialized transport
-    /// (`ImageTransport`, `VideoTransport`, `AudioTransport` or
-    /// `DocumentTransport`, by `kind`).
+    /// (`ImageTransport`, `StickerTransport`, `VideoTransport`,
+    /// `AudioTransport` or `DocumentTransport`, by `kind`).
     Media {
         kind: OutgoingMedia,
         transport: &'a [u8],
@@ -370,6 +370,7 @@ pub enum Draft<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutgoingMedia {
     Image,
+    Sticker,
     Video,
     /// A voice message (the only audio Messenger takes).
     Voice,
@@ -473,6 +474,10 @@ pub fn encode(draft: &Draft<'_>, chat: &str, franking_key: [u8; 32], now_ms: i64
                         caption,
                     }),
                     "image",
+                ),
+                OutgoingMedia::Sticker => (
+                    ContentKind::StickerMessage(consumer::StickerMessage { sticker: sub }),
+                    "sticker",
                 ),
                 OutgoingMedia::Video => (
                     ContentKind::VideoMessage(consumer::VideoMessage {
@@ -681,6 +686,12 @@ mod tests {
         let transport = vec![9, 8, 7];
         let cases = [
             (OutgoingMedia::Video, "video", AttachmentKind::Video, false),
+            (
+                OutgoingMedia::Sticker,
+                "sticker",
+                AttachmentKind::Sticker,
+                false,
+            ),
             (OutgoingMedia::Voice, "ptt", AttachmentKind::Audio, true),
             (
                 OutgoingMedia::Document,

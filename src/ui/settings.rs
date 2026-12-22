@@ -104,6 +104,8 @@ impl App {
                         ui.add_space(14.0);
                         self.notifications_section(ui, &p);
                         ui.add_space(14.0);
+                        self.privacy_section(ui, &p);
+                        ui.add_space(14.0);
                         self.active_section(ui, &p);
                         ui.add_space(14.0);
                         self.background_section(ui, &p);
@@ -111,7 +113,10 @@ impl App {
                         self.updates_section(ui, &p);
                     });
                 ui.add_space(16.0);
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                // One button high: it would take all the height the dialog had before,
+                // which then never shrinks (after the text size changed, say).
+                let row = vec2(ui.available_width(), 32.0);
+                ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(Align::Center), |ui| {
                     let done = egui::Button::new(
                         RichText::new("Done")
                             .font(FontId::new(14.0, fonts::bold()))
@@ -148,6 +153,18 @@ impl App {
         }
         if after.theme != before.theme {
             theme::apply(ctx, after.theme);
+        }
+        if after.text_size != before.text_size {
+            theme::set_text_size(ctx, after.text_size);
+        }
+        if after.privacy() != before.privacy() {
+            // Said while it still can be: nobody keeps seeing "typing…".
+            if !after.send_typing
+                && let Some(open) = self.selected
+            {
+                self.stop_typing(open);
+            }
+            self.send(UiCommand::SetPrivacy(after.privacy()));
         }
         if after.notifications != before.notifications {
             self.set_notifications(after.notifications);
@@ -228,6 +245,20 @@ impl App {
             ui.selectable_value(choice, ThemeChoice::Light, "Light");
             ui.selectable_value(choice, ThemeChoice::Dark, "Dark");
         });
+        ui.add_space(4.0);
+        let size = &mut self.desktop.prefs.text_size;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Text size").color(p.text));
+            for percent in theme::TEXT_SIZES {
+                ui.selectable_value(size, percent, format!("{percent}%"));
+            }
+        });
+        let keys = if cfg!(target_os = "macos") {
+            "Cmd + and Cmd - change it too, Cmd 0 puts it back."
+        } else {
+            "Ctrl + and Ctrl - change it too, Ctrl 0 puts it back."
+        };
+        hint(ui, keys, p.text_weak);
     }
 
     fn spelling_section(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
@@ -288,6 +319,23 @@ impl App {
             "Muted chats and the chat you're reading never notify.",
             p.text_weak,
         );
+    }
+
+    fn privacy_section(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
+        let prefs = &mut self.desktop.prefs;
+        section(ui, "Privacy", p.text);
+        ui.checkbox(
+            &mut prefs.send_seen,
+            "Tell people when I've seen their messages",
+        );
+        ui.checkbox(&mut prefs.send_typing, "Show people when I'm typing");
+        if !prefs.send_seen {
+            hint(
+                ui,
+                "Chats you read here stay unread on your phone and on messenger.com.",
+                p.text_weak,
+            );
+        }
     }
 
     fn active_section(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {

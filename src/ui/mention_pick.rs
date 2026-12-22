@@ -94,6 +94,7 @@ mod tests {
             name: name.into(),
             id,
             picture: None,
+            admin: false,
         }
     }
 

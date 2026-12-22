@@ -44,6 +44,8 @@ pub struct Store {
     uploads: HashMap<String, f32>,
     /// The other people's read positions, per chat.
     receipts: HashMap<ThreadKey, Vec<ReadReceipt>>,
+    /// The admins of each group, us included.
+    admins: HashMap<ThreadKey, Vec<i64>>,
     typing: HashMap<ThreadKey, Vec<Typist>>,
     /// When people were last on Messenger, by user id.
     presence: HashMap<i64, Presence>,
@@ -124,6 +126,14 @@ impl Store {
 
     pub fn receipts(&self, thread: ThreadKey) -> &[ReadReceipt] {
         self.receipts.get(&thread).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn admins(&self, thread: ThreadKey) -> &[i64] {
+        self.admins.get(&thread).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn set_admins(&mut self, thread: ThreadKey, admins: Vec<i64>) {
+        self.admins.insert(thread, admins);
     }
 
     pub fn set_receipts(&mut self, thread: ThreadKey, receipts: Vec<ReadReceipt>) {
