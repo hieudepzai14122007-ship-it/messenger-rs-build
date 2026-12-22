@@ -27,6 +27,7 @@ use super::pb::media::{
     MediaIntegral, MediaTransport, StickerTransport, Thumbnail, VideoAncillary, VideoTransport,
 };
 use crate::model::AttachmentKind;
+use crate::proto::http::client::describe_reqwest_error;
 
 /// Bytes of the MAC appended to the ciphertext.
 const MAC_LEN: usize = 10;
@@ -318,7 +319,7 @@ pub async fn upload(
         .body(media.data.clone())
         .send()
         .await
-        .map_err(|e| MediaError::Upload(e.to_string()))?;
+        .map_err(|e| MediaError::Upload(describe_reqwest_error(e)))?;
     let status = resp.status();
     if !status.is_success() {
         return Err(MediaError::Status(status.as_u16()));
@@ -326,7 +327,7 @@ pub async fn upload(
     let body = resp
         .bytes()
         .await
-        .map_err(|e| MediaError::Upload(e.to_string()))?;
+        .map_err(|e| MediaError::Upload(describe_reqwest_error(e)))?;
     let uploaded: Uploaded =
         serde_json::from_slice(&body).map_err(|e| MediaError::Answer(e.to_string()))?;
     if uploaded.direct_path.is_empty() {
@@ -484,7 +485,7 @@ pub async fn download(
         let mut resp = match resp {
             Ok(resp) => resp,
             Err(e) => {
-                last = MediaError::Download(e.to_string());
+                last = MediaError::Download(describe_reqwest_error(e));
                 continue;
             }
         };
@@ -505,7 +506,7 @@ pub async fn download(
             while let Some(chunk) = resp
                 .chunk()
                 .await
-                .map_err(|e| MediaError::Download(e.to_string()))?
+                .map_err(|e| MediaError::Download(describe_reqwest_error(e)))?
             {
                 body.extend_from_slice(&chunk);
                 if body.len() as u64 > limit {
@@ -652,7 +653,11 @@ pub fn image_transport(
     height: u32,
     now_secs: i64,
 ) -> Vec<u8> {
-    let thumb = thumbnail_size(width, height);
+    // iOS needs a size that is not empty (mautrix-meta `reuploadMediaToWhatsApp`).
+    let thumb = match thumbnail_size(width, height) {
+        (0, _) => (THUMBNAIL_MAX, THUMBNAIL_MAX),
+        size => size,
+    };
     ImageTransport {
         integral: Some(ImageIntegral {
             transport: Some(media_transport(
@@ -699,6 +704,38 @@ pub fn video_transport(
             height: Some(height),
             width: Some(width),
             sidecar: (!media.sidecar.is_empty()).then(|| media.sidecar.clone()),
+            is_hd: Some(false),
+        }),
+    }
+    .encode_to_vec()
+}
+
+/// The serialized `VideoTransport` for an uploaded GIF, still an `image/gif`
+/// file (as mautrix-meta sends GIFs).
+pub fn gif_transport(
+    media: &EncryptedMedia,
+    uploaded: &Uploaded,
+    mimetype: &str,
+    (width, height): (u32, u32),
+    now_secs: i64,
+) -> Vec<u8> {
+    VideoTransport {
+        integral: Some(AnyIntegral {
+            transport: Some(media_transport(
+                media,
+                uploaded,
+                mimetype,
+                thumbnail_size(width, height),
+                Some(media.file_length),
+                now_secs,
+            )),
+        }),
+        ancillary: Some(VideoAncillary {
+            seconds: None,
+            gif_playback: Some(true),
+            height: Some(height),
+            width: Some(width),
+            sidecar: None,
             is_hd: Some(false),
         }),
     }
@@ -942,6 +979,50 @@ mod tests {
             (Some(400), Some(300))
         );
         assert_eq!(t.ancillary.unwrap().width, Some(1600));
+        // A photo whose size could not be read still gets a thumbnail size.
+        let bytes = image_transport(&enc, &uploaded, "image/jpeg", 0, 0, 1);
+        let t = ImageTransport::decode(&bytes[..]).unwrap();
+        let media = t.integral.unwrap().transport.unwrap();
+        let thumb = media.ancillary.unwrap().thumbnail.unwrap();
+        assert_eq!(
+            (thumb.thumbnail_width, thumb.thumbnail_height),
+            (Some(400), Some(400))
+        );
+    }
+
+    #[test]
+    fn gifs_are_sent_as_looping_videos() {
+        let enc = encrypt_with(b"GIF89a", MediaKind::Video, [3; 32]);
+        let uploaded = Uploaded {
+            direct_path: "/v/t62/abc".into(),
+            object_id: "123".into(),
+        };
+        let bytes = gif_transport(&enc, &uploaded, "image/gif", (800, 400), 1);
+        let t = VideoTransport::decode(&bytes[..]).unwrap();
+        let a = t.ancillary.unwrap();
+        assert_eq!((a.gif_playback, a.sidecar), (Some(true), None));
+        let media = t.integral.unwrap().transport.unwrap().ancillary.unwrap();
+        assert_eq!(media.mimetype.as_deref(), Some("image/gif"));
+        assert_eq!(media.file_length, Some(6));
+        let got = read_transport(AttachmentKind::Video, &bytes).unwrap();
+        assert_eq!(got.file.kind, MediaKind::Video);
+        assert_eq!((got.width, got.height), (800, 400));
+    }
+
+    #[tokio::test]
+    async fn a_network_error_does_not_show_the_token() {
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let conn = MediaConn {
+            auth: "SECRET".into(),
+            hosts: vec!["127.0.0.1:1".into()],
+            expires: Instant::now(),
+        };
+        let enc = encrypt_with(b"x", MediaKind::Image, [1; 32]);
+        let e = upload(&http, &conn, "https://www.facebook.com", "test", &enc)
+            .await
+            .unwrap_err();
+        assert!(matches!(e, MediaError::Upload(_)), "{e}");
+        assert!(!e.to_string().contains("SECRET"), "{e}");
     }
 
     #[test]

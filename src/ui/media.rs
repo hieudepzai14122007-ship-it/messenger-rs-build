@@ -131,6 +131,12 @@ impl MediaCache {
         }
     }
 
+    /// Forget every failed image: back online, they may load now.
+    pub fn retry_failed(&mut self) {
+        self.entries
+            .retain(|_, e| !matches!(e.state, State::Failed(_)));
+    }
+
     pub fn take_requests(&mut self) -> Vec<ImageKey> {
         std::mem::take(&mut self.requests)
     }
@@ -705,6 +711,13 @@ mod tests {
         assert!(matches!(c.get(&key(2)), Lookup::Failed("404")));
         c.retry(&key(2));
         assert!(matches!(c.get(&key(2)), Lookup::Loading));
+
+        c.insert(&ctx, key(2), Err("offline".into()));
+        c.take_requests();
+        c.retry_failed();
+        assert!(c.peek(&key(1)).is_some(), "loaded ones stay");
+        assert!(matches!(c.get(&key(2)), Lookup::Loading));
+        assert_eq!(c.take_requests(), vec![key(2)]);
 
         // 3 x 1 M pixels > budget: the least recently used one goes, the others stay.
         c.begin_frame();

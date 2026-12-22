@@ -472,6 +472,11 @@ impl Backend {
             } => {
                 let ev = self.mapper.start_group(key, &people, &name, now_ms());
                 self.emit(ev);
+                // Its people, for the chat's details.
+                self.emit(UiEvent::ReadReceipts {
+                    thread: key,
+                    receipts: self.mapper.receipts_of(key),
+                });
                 self.emit(UiEvent::ChatStarted(key));
                 if !name.trim().is_empty() {
                     self.change_group(key, GroupChange::Rename(name.trim().to_string()));

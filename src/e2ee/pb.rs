@@ -374,6 +374,23 @@ pub mod application {
     }
 }
 
+/// `WAArmadilloApplication`: Messenger's own messages. Only whether one is
+/// something to show is read.
+pub mod armadillo {
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct Armadillo {
+        #[prost(message, optional, tag = "1")]
+        pub payload: Option<Payload>,
+    }
+
+    /// The other kinds of payload (chat actions, backup secrets) are skipped.
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct Payload {
+        #[prost(bytes = "vec", optional, tag = "1")]
+        pub content: Option<Vec<u8>>,
+    }
+}
+
 /// `WAConsumerApplication`: what a person wrote or sent.
 /// `waMediaTransport`: where an uploaded, encrypted file is and how to open it.
 pub mod media {

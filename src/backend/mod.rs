@@ -17,19 +17,21 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 use crate::model::{
     AttachmentKind, AttachmentSummary, ChatMessage, ConnState, EncryptionState, ThreadKey,
     UiCommand, UiEvent, UpdateState,
 };
 use crate::proto::client::{
-    Client, ClientConfig, ClientEvent, apply_page_sync, parent_thread_keys,
+    Client, ClientConfig, ClientEvent, InboxSyncFailed, apply_page_sync, parent_thread_keys,
 };
 use crate::proto::dgw::{DgwError, Socket, SocketOptions};
+use crate::proto::http::error::ERROR_CODE_PLEASE_RELOAD_PAGE;
 use crate::proto::http::mercury::Waveform;
-use crate::proto::http::{Cookies, HttpClient, load_messages_page};
+use crate::proto::http::{Cookies, HttpClient, HttpError, load_messages_page};
 use crate::proto::sync::{CHANNEL_CONTACT, CHANNEL_MAILBOX, SyncParams, SyncState};
 use crate::proto::table::LsTable;
 use crate::update;
@@ -43,6 +45,22 @@ const CACHE_SAVE_EVERY: Duration = Duration::from_secs(30);
 /// First look for an update this long after start, then this often.
 const UPDATE_FIRST_CHECK: Duration = Duration::from_secs(5);
 const UPDATE_CHECK_EVERY: Duration = Duration::from_secs(6 * 3600);
+/// MX `min_full_reconnect_interval_seconds`: the messages page is loaded again
+/// because of an error at most this often.
+const MIN_RELOAD_INTERVAL: Duration = Duration::from_secs(3600);
+/// MX `force_refresh_interval_seconds`: it is loaded again after this long anyway,
+/// less up to a tenth.
+const FORCE_RELOAD_AFTER: Duration = Duration::from_secs(20 * 3600);
+/// MX: after a connection this long the next one is tried at once.
+const LONG_CONNECTION: Duration = Duration::from_secs(120);
+/// A send waits this long for the connection (MX `WaitUntilCanSendMessages`)
+/// and is tried this many times.
+const SEND_WAIT: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 15_000 });
+const SEND_TRIES: u32 = 5;
+/// The end of a connection is told a moment after a send fails with it.
+const SEND_PAUSE: Duration = Duration::from_millis(if cfg!(test) { 1 } else { 1000 });
+/// An upload that needs a fresh page waits this long for it.
+const RELOAD_WAIT: Duration = Duration::from_secs(60);
 
 /// Disconnected when the backend thread ends (see [`wait_for_shutdown`]).
 static SHUTDOWN: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>> =
@@ -216,6 +234,12 @@ enum Internal {
     },
     OlderDone {
         thread: ThreadKey,
+        /// Which request it was: a newer one is not ended by it.
+        request: u64,
+    },
+    /// The newest messages of a chat could not be loaded.
+    NewestFailed {
+        thread: ThreadKey,
     },
     /// A pasted photo was saved as a file: send it.
     PastedSaved {
@@ -245,6 +269,8 @@ enum Internal {
         error: String,
     },
     Expired,
+    /// Facebook wants something done on its website before it lets us in.
+    NeedsAttention(&'static str),
     /// From the encrypted-chat task.
     Encrypted(encrypted::Update),
     /// An encrypted message was sent (or not).
@@ -269,11 +295,20 @@ enum Internal {
 struct Backend {
     ctx: egui::Context,
     ui: std::sync::mpsc::Sender<UiEvent>,
+    /// Results of the session's work. Both channels are replaced when a session
+    /// ends, so what an old one still sends never reaches the next.
     internal_tx: mpsc::UnboundedSender<Internal>,
-    internal_rx: Option<mpsc::UnboundedReceiver<Internal>>,
+    internal_rx: mpsc::UnboundedReceiver<Internal>,
     client_tx: mpsc::UnboundedSender<ClientEvent>,
-    client_rx: Option<mpsc::UnboundedReceiver<ClientEvent>>,
+    client_rx: mpsc::UnboundedReceiver<ClientEvent>,
+    /// Results that belong to no session: updates and the login window.
+    app_tx: mpsc::UnboundedSender<Internal>,
+    app_rx: mpsc::UnboundedReceiver<Internal>,
     session: Option<Session>,
+    /// Cookies to log in with, once the old session is put away.
+    login: Option<Cookies>,
+    /// Chats whose messages were asked for on this connection.
+    fetched_threads: std::collections::HashSet<ThreadKey>,
     mapper: Mapper,
     media: media::Media,
     kept: encrypted::Kept,
@@ -294,9 +329,130 @@ struct Backend {
     polls_loading: std::collections::HashSet<i64>,
 }
 
+/// What a connected session gives to a send.
+#[derive(Clone)]
+struct Live {
+    client: Client,
+    http: HttpClient,
+    /// Counts the times the messages page was loaded.
+    page: u64,
+}
+
+/// Lets a send outlast a short reconnect.
+struct Link {
+    live: watch::Receiver<Option<Live>>,
+    reload: Arc<Reload>,
+}
+
+impl Link {
+    /// The connected session, waiting a little for it.
+    async fn wait(&mut self) -> Result<Live> {
+        wait_live(&mut self.live).await.context("Not connected.")
+    }
+
+    /// The session once the page has been loaded again after load `page`;
+    /// `None` when that is not allowed now, or did not work.
+    async fn reloaded(&mut self, page: u64) -> Option<Live> {
+        if !self.reload.ask() {
+            return None;
+        }
+        let newer = self
+            .live
+            .wait_for(|l| l.as_ref().is_some_and(|l| l.page > page));
+        match tokio::time::timeout(RELOAD_WAIT, newer).await {
+            Ok(Ok(live)) => live.clone(),
+            _ => None,
+        }
+    }
+}
+
+async fn wait_live<T: Clone>(live: &mut watch::Receiver<Option<T>>) -> Option<T> {
+    match tokio::time::timeout(SEND_WAIT, live.wait_for(Option::is_some)).await {
+        Ok(Ok(l)) => l.clone(),
+        _ => None,
+    }
+}
+
+/// Run a send, again if the connection was lost under it (MX
+/// `HandleMatrixMessage`). `task` must send the same thing each time, otid
+/// included: the server then takes it once.
+async fn send_retrying<T: Clone, F: Future<Output = Result<String>>>(
+    live: &mut watch::Receiver<Option<T>>,
+    task: impl Fn(T) -> F,
+) -> Result<String> {
+    let mut lost = None;
+    for _ in 0..SEND_TRIES {
+        let Some(l) = wait_live(live).await else {
+            break;
+        };
+        match task(l).await {
+            Err(e) if is_connection_error(&e) => {
+                tracing::warn!(
+                    error = format!("{e:#}"),
+                    "the connection was lost while sending"
+                );
+                lost = Some(e);
+                tokio::time::sleep(SEND_PAUSE).await;
+            }
+            done => return done,
+        }
+    }
+    Err(lost.unwrap_or_else(|| anyhow::anyhow!("Not connected.")))
+}
+
+/// When the messages page may be loaded again (MX `FullReconnect`).
+#[derive(Default)]
+struct Reload {
+    asked: Notify,
+    last: std::sync::Mutex<Option<Instant>>,
+}
+
+impl Reload {
+    fn last(&self) -> std::sync::MutexGuard<'_, Option<Instant>> {
+        self.last
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn allowed(&self) -> bool {
+        self.last()
+            .is_none_or(|t| t.elapsed() > MIN_RELOAD_INTERVAL)
+    }
+
+    /// The page was loaded again.
+    fn done(&self) {
+        *self.last() = Some(Instant::now());
+    }
+
+    /// Ask for it; false when it is too soon.
+    fn ask(&self) -> bool {
+        let allowed = self.allowed();
+        if allowed {
+            self.asked.notify_one();
+        }
+        allowed
+    }
+
+    /// Resolves when it was asked for and is allowed.
+    async fn wanted(&self) {
+        loop {
+            self.asked.notified().await;
+            if self.allowed() {
+                return;
+            }
+        }
+    }
+}
+
 struct Session {
     supervisor: JoinHandle<()>,
     retry: Arc<Notify>,
+    reload: Arc<Reload>,
+    /// Set while connected.
+    live: watch::Sender<Option<Live>>,
+    pages: u64,
+    /// The cookies as last written to disk.
+    saved_cookies: Option<Cookies>,
     client: Option<Client>,
     http: Option<HttpClient>,
     connected: bool,
@@ -304,19 +460,41 @@ struct Session {
     encrypted: Option<encrypted::Encrypted>,
 }
 
+impl Session {
+    fn set_connected(&mut self, connected: bool) {
+        self.connected = connected;
+        let live = self
+            .client
+            .clone()
+            .zip(self.http.clone())
+            .filter(|_| connected)
+            .map(|(client, http)| Live {
+                client,
+                http,
+                page: self.pages,
+            });
+        self.live.send_replace(live);
+    }
+}
+
 impl Backend {
     fn new(ctx: egui::Context, ui: std::sync::mpsc::Sender<UiEvent>) -> Self {
         let (internal_tx, internal_rx) = mpsc::unbounded_channel();
         let (client_tx, client_rx) = mpsc::unbounded_channel();
+        let (app_tx, app_rx) = mpsc::unbounded_channel();
         let media = media::Media::new(ui.clone(), ctx.clone());
         Self {
             ctx,
             ui,
             internal_tx,
-            internal_rx: Some(internal_rx),
+            internal_rx,
             client_tx,
-            client_rx: Some(client_rx),
+            client_rx,
+            app_tx,
+            app_rx,
             session: None,
+            login: None,
+            fetched_threads: std::collections::HashSet::new(),
             mapper: Mapper::new(0),
             media,
             kept: encrypted::Kept::default(),
@@ -426,7 +604,7 @@ impl Backend {
 
     /// Look for a newer build now, because the user asked.
     fn check_for_updates(&mut self) {
-        let tx = self.internal_tx.clone();
+        let tx = self.app_tx.clone();
         tokio::spawn(async move {
             let found = match update::http_client() {
                 Ok(http) => update::check(&http).await,
@@ -448,7 +626,7 @@ impl Backend {
             return;
         }
         self.updating = true;
-        let tx = self.internal_tx.clone();
+        let tx = self.app_tx.clone();
         let ui = self.ui.clone();
         let ctx = self.ctx.clone();
         tokio::spawn(async move {
@@ -487,9 +665,6 @@ impl Backend {
     }
 
     async fn run(mut self, mut cmds: mpsc::UnboundedReceiver<UiCommand>) {
-        let mut internal = self.internal_rx.take().expect("run once");
-        let mut client_events = self.client_rx.take().expect("run once");
-
         match store::load_cookies() {
             Ok(Some(c)) => {
                 self.load_cache(c.user_id()).await;
@@ -503,7 +678,7 @@ impl Backend {
         }
 
         if update::enabled() {
-            let tx = self.internal_tx.clone();
+            let tx = self.app_tx.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(UPDATE_FIRST_CHECK).await;
                 let Ok(http) = update::http_client() else {
@@ -528,13 +703,25 @@ impl Backend {
         cache_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
-                _ = cache_timer.tick() => self.save_cache(),
+                _ = cache_timer.tick() => {
+                    self.save_cache();
+                    self.save_cookies();
+                }
                 cmd = cmds.recv() => match cmd {
                     Some(cmd) => self.guarded("a command", |b| b.on_command(cmd)),
                     None => break, // the UI closed
                 },
-                Some(ev) = internal.recv() => self.guarded("a background result", |b| b.on_internal(ev)),
-                Some(ev) = client_events.recv() => self.guarded("a server event", |b| b.on_client_event(ev)),
+                Some(ev) = self.app_rx.recv() => self.guarded("a background result", |b| b.on_internal(ev)),
+                Some(ev) = self.internal_rx.recv() => self.guarded("a background result", |b| b.on_internal(ev)),
+                Some(ev) = self.client_rx.recv() => self.guarded("a server event", |b| b.on_client_event(ev)),
+            }
+            if let Some(cookies) = self.login.take() {
+                // The chats and drafts of this account from its last session.
+                if let Some(write) = self.cache_write.take() {
+                    let _ = write.await;
+                }
+                self.load_cache(cookies.user_id()).await;
+                self.start_session(cookies);
             }
         }
         self.stop_session().await;
@@ -542,15 +729,21 @@ impl Backend {
 
     fn start_session(&mut self, cookies: Cookies) {
         let retry = Arc::new(Notify::new());
+        let reload = Arc::new(Reload::default());
         let supervisor = tokio::spawn(supervise(
             cookies,
             self.internal_tx.clone(),
             self.client_tx.clone(),
             retry.clone(),
+            reload.clone(),
         ));
         self.session = Some(Session {
             supervisor,
             retry,
+            reload,
+            live: watch::channel(None).0,
+            pages: 0,
+            saved_cookies: None,
             client: None,
             http: None,
             connected: false,
@@ -558,9 +751,40 @@ impl Backend {
         });
     }
 
+    /// Put the session away (logged out, expired, or another login): nothing it
+    /// still sends is taken any more.
+    fn end_session(&mut self) {
+        (self.internal_tx, self.internal_rx) = mpsc::unbounded_channel();
+        (self.client_tx, self.client_rx) = mpsc::unbounded_channel();
+        self.polls_loading.clear();
+        self.fetched_threads.clear();
+        self.media.set_e2ee(None);
+        if let Some(s) = self.session.take() {
+            s.supervisor.abort();
+            if let Some(c) = s.client {
+                tokio::spawn(async move { c.disconnect().await });
+            }
+        }
+    }
+
+    /// The app is closing.
     async fn stop_session(&mut self) {
+        self.save_cookies();
+        // The encrypted chats first: what they still told us is kept, then the
+        // keys are saved (when `encrypted` is dropped).
+        let mut encrypted = self.session.as_mut().and_then(|s| s.encrypted.take());
+        if let Some(e) = &mut encrypted {
+            e.stop().await;
+            while let Ok(ev) = self.internal_rx.try_recv() {
+                if matches!(ev, Internal::Encrypted(_) | Internal::EncryptedSent { .. }) {
+                    self.guarded("a background result", |b| b.on_internal(ev));
+                }
+            }
+        }
         self.save_kept();
-        // The app is closing: wait for the cache, so the next start has it.
+        self.kept.finish().await;
+        drop(encrypted);
+        // Wait for the cache, so the next start has it.
         self.save_cache();
         if let Some(write) = self.cache_write.take() {
             let _ = write.await;
@@ -572,6 +796,52 @@ impl Backend {
             }
         }
         self.mapper = Mapper::new(0);
+    }
+
+    /// Write the cookies when Facebook changed them, so the next start has the
+    /// current ones.
+    fn save_cookies(&mut self) {
+        let Some(s) = &mut self.session else {
+            return;
+        };
+        let Some(now) = s.http.as_ref().map(HttpClient::cookies) else {
+            return;
+        };
+        if !now.is_logged_in() || s.saved_cookies.as_ref() == Some(&now) {
+            return;
+        }
+        match store::save_cookies(&now) {
+            Ok(()) => s.saved_cookies = Some(now),
+            Err(e) => tracing::warn!(error = %e, "could not save the session"),
+        }
+    }
+
+    /// For sends, which wait for the connection; `None` when logged out.
+    fn link(&self) -> Option<Link> {
+        self.session.as_ref().map(|s| Link {
+            live: s.live.subscribe(),
+            reload: s.reload.clone(),
+        })
+    }
+
+    /// Ask for the messages of the chats the mapper is missing, once per
+    /// connection each.
+    fn fetch_threads(&mut self) {
+        let Some(client) = self.client().cloned() else {
+            return;
+        };
+        let mut wanted = self.mapper.take_thread_fetches();
+        wanted.retain(|t| self.fetched_threads.insert(*t));
+        if wanted.is_empty() {
+            return;
+        }
+        tokio::spawn(async move {
+            for thread in wanted {
+                if let Err(e) = client.fetch_messages(thread, None).await {
+                    tracing::debug!(thread, error = %e, "loading a chat failed");
+                }
+            }
+        });
     }
 
     /// The HTTP client of a connected session (for uploads).
@@ -675,14 +945,16 @@ impl Backend {
         match cmd {
             UiCommand::Login { cookies } => match Cookies::parse(&cookies) {
                 Ok(c) if c.is_logged_in() => {
-                    if let Some(s) = self.session.take() {
-                        s.supervisor.abort();
-                    }
+                    self.save_kept();
+                    self.end_session();
+                    // Read back if it is the same account: drafts are only there.
+                    self.save_cache();
                     self.mapper = Mapper::new(0);
                     self.kept = encrypted::Kept::default();
                     self.emit(UiEvent::Encryption(EncryptionState::Off));
                     self.stop_history();
-                    self.start_session(c);
+                    // Started by the loop, which can wait for the cache.
+                    self.login = Some(c);
                 }
                 Ok(_) => self.emit(UiEvent::State(ConnState::Failed(
                     "These cookies are not logged in: c_user and xs are both needed.".into(),
@@ -692,26 +964,20 @@ impl Backend {
                 )))),
             },
             UiCommand::LoginWithFacebook => {
-                let tx = self.internal_tx.clone();
+                let tx = self.app_tx.clone();
                 tokio::task::spawn_blocking(move || {
                     let result = crate::login_window::ask().map_err(|e| format!("{e:#}"));
                     let _ = tx.send(Internal::LoginWindowClosed(result));
                 });
             }
             UiCommand::Logout => {
-                if let Some(s) = self.session.take() {
-                    s.supervisor.abort();
-                    if let Some(c) = s.client {
-                        tokio::spawn(async move { c.disconnect().await });
-                    }
-                }
+                self.end_session();
                 if let Err(e) = store::delete_cookies() {
                     tracing::warn!(error = %e, "could not delete the saved session");
                 }
                 self.stop_history();
                 self.forget_encrypted();
                 self.forget_cache();
-                self.media.set_e2ee(None);
                 media::clear_cache();
                 self.mapper = Mapper::new(0);
                 self.emit(UiEvent::State(ConnState::LoggedOut));
@@ -812,9 +1078,11 @@ impl Backend {
                     self.mapper.expect_newest(thread);
                 }
                 if load {
+                    let tx = self.internal_tx.clone();
                     tokio::spawn(async move {
                         if let Err(e) = client.fetch_messages(thread, None).await {
                             tracing::warn!(thread, error = %e, "loading the chat failed");
+                            let _ = tx.send(Internal::NewestFailed { thread });
                         }
                     });
                 }
@@ -875,7 +1143,7 @@ impl Backend {
                     return;
                 }
                 let before = self.mapper.oldest_message(thread);
-                self.mapper.expect_older(thread);
+                let request = self.mapper.expect_older(thread);
                 let tx = self.internal_tx.clone();
                 tokio::spawn(async move {
                     if let Err(e) = client.fetch_messages(thread, before).await {
@@ -884,7 +1152,7 @@ impl Backend {
                         // Give the pages time to arrive on the sync stream.
                         tokio::time::sleep(Duration::from_secs(10)).await;
                     }
-                    let _ = tx.send(Internal::OlderDone { thread });
+                    let _ = tx.send(Internal::OlderDone { thread, request });
                 });
             }
             UiCommand::React {
@@ -1035,7 +1303,7 @@ impl Backend {
                 }
                 let mention_data = crate::mentions::to_data(&text, &mentions);
                 let from_requests = self.is_request(thread);
-                let Some(client) = self.client().cloned() else {
+                let Some(mut link) = self.link() else {
                     let result = Err("Not connected.".to_string());
                     self.on_internal(Internal::SendDone {
                         thread,
@@ -1046,17 +1314,17 @@ impl Backend {
                 };
                 let tx = self.internal_tx.clone();
                 tokio::spawn(async move {
-                    let result = client
-                        .send_text(
-                            thread,
-                            &otid,
-                            &text,
-                            reply_to.as_deref(),
-                            mention_data,
-                            from_requests,
-                        )
-                        .await
-                        .map_err(|e| format!("{e:#}"));
+                    let (id, body, reply) = (&otid, &text, reply_to.as_deref());
+                    let result = send_retrying(&mut link.live, |live| {
+                        let mentions = mention_data.clone();
+                        async move {
+                            live.client
+                                .send_text(thread, id, body, reply, mentions, from_requests)
+                                .await
+                        }
+                    })
+                    .await
+                    .map_err(|e| format!("{e:#}"));
                     if let Err(e) = &result {
                         tracing::warn!(thread, error = %e, "send failed");
                     }
@@ -1259,7 +1527,7 @@ impl Backend {
             };
             return self.send_encrypted_file(thread, otid, file, reply_to);
         }
-        let (Some(client), Some(http)) = (self.client().cloned(), self.http().cloned()) else {
+        let Some(mut link) = self.link() else {
             return refuse(self, "Not connected.".into());
         };
 
@@ -1273,26 +1541,31 @@ impl Backend {
                     Some(v) => Some(v.waveform(&data).await),
                     None => None,
                 };
-                let uploaded = http
-                    .upload_media(
-                        thread,
-                        &filename,
-                        ftype.mime,
-                        &data,
-                        waveform.as_ref(),
-                        Some(progress),
-                    )
-                    .await?;
+                let upload = |http: HttpClient| {
+                    let (filename, data, waveform) = (&filename, &data, waveform.as_ref());
+                    let progress = Some(progress.clone());
+                    async move {
+                        http.upload_media(thread, filename, ftype.mime, data, waveform, progress)
+                            .await
+                    }
+                };
+                let live = link.wait().await?;
+                let uploaded = match upload(live.http).await {
+                    // As MX: with a fresh page, once more.
+                    Err(e) if wants_reload(&e) => match link.reloaded(live.page).await {
+                        Some(live) => upload(live.http).await?,
+                        None => return Err(e),
+                    },
+                    done => done?,
+                };
                 tracing::info!(thread, kind = ?ftype.kind, size = data.len(), "file uploaded");
-                client
-                    .send_media(
-                        thread,
-                        &otid,
-                        vec![uploaded.fbid()],
-                        reply_to.as_deref(),
-                        from_requests,
-                    )
-                    .await
+                let (id, fbid, reply) = (&otid, uploaded.fbid(), reply_to.as_deref());
+                send_retrying(&mut link.live, |live| async move {
+                    live.client
+                        .send_media(thread, id, vec![fbid], reply, from_requests)
+                        .await
+                })
+                .await
             }
             .await;
             let result = result.map_err(|e| {
@@ -1388,14 +1661,25 @@ impl Backend {
                 }
             }
             Internal::State(state) => {
-                if let Some(s) = &mut self.session {
-                    s.connected = state == ConnState::Connected;
-                }
                 let connected = state == ConnState::Connected;
+                if let Some(s) = &mut self.session {
+                    s.set_connected(connected);
+                }
                 self.emit(UiEvent::State(state));
                 if connected {
+                    self.fetched_threads.clear();
                     self.ask_unknown_people();
+                    // Wanted before we were connected.
+                    self.load_polls();
+                    self.fetch_threads();
                 }
+            }
+            Internal::NeedsAttention(what) => {
+                self.emit(UiEvent::State(ConnState::Reconnecting {
+                    attempt: 1,
+                    error: what.into(),
+                }));
+                self.emit(UiEvent::Notice(what.into()));
             }
             Internal::Ready {
                 client,
@@ -1407,17 +1691,36 @@ impl Backend {
             } => {
                 // Keep what is shown (from the cache, or the last connection)
                 // when it is the same account: the page updates it.
+                let same = self.mapper.me() == me;
                 self.mapper.reconnected(me);
                 self.my_name = name.clone();
+                // Not the first page of this session: it was loaded again.
+                let mut again = false;
                 if let Some(s) = &mut self.session {
+                    again = same && s.client.is_some();
                     s.client = Some(client);
                     s.http = Some(http.clone());
+                    s.pages += 1;
                 }
+                self.save_cookies();
                 self.emit(UiEvent::Me { user_id: me, name });
                 if let Some(page) = page {
                     let evs = self.mapper.apply(&page);
                     self.emit_all(evs);
-                    self.load_polls();
+                }
+                // Encrypted chats have their own connection, and share `http`: they
+                // go on as they are, unless they gave up.
+                if again
+                    && self
+                        .encrypted_task()
+                        .is_some_and(encrypted::Encrypted::is_running)
+                {
+                    return;
+                }
+                self.save_kept();
+                if let Some(s) = &mut self.session {
+                    // Saves its keys, before the next one reads them.
+                    s.encrypted = None;
                 }
                 let account = history::Account {
                     fbid: me,
@@ -1425,7 +1728,9 @@ impl Backend {
                     registration_id: encrypted.registration_id.clone(),
                 };
                 self.start_encrypted(*encrypted, http.clone());
-                self.start_history(account, http);
+                if !again {
+                    self.start_history(account, http);
+                }
             }
             Internal::SendDone {
                 thread,
@@ -1439,8 +1744,9 @@ impl Backend {
                     result,
                 });
             }
-            Internal::OlderDone { thread } => {
-                if let Some(ev) = self.mapper.older_done(thread) {
+            Internal::NewestFailed { thread } => self.mapper.newest_failed(thread),
+            Internal::OlderDone { thread, request } => {
+                if let Some(ev) = self.mapper.older_done(thread, request) {
                     self.emit(ev);
                 }
             }
@@ -1497,11 +1803,9 @@ impl Backend {
             Internal::SaveKept => self.save_kept(),
             Internal::History { session, update } => self.on_history(session, update),
             Internal::Expired => {
-                if let Some(s) = self.session.take() {
-                    s.supervisor.abort();
-                }
                 self.stop_history();
                 self.save_kept();
+                self.end_session();
                 self.emit(UiEvent::Encryption(EncryptionState::Off));
                 if let Err(e) = store::delete_cookies() {
                     tracing::warn!(error = %e, "could not delete the expired session");
@@ -1522,6 +1826,7 @@ impl Backend {
                 let evs = self.mapper.apply(&table);
                 self.emit_all(evs);
                 self.load_polls();
+                self.fetch_threads();
                 self.ask_unknown_people();
                 if !table.ls_delete_then_insert_thread.is_empty()
                     || !table.ls_update_or_insert_thread.is_empty()
@@ -1531,7 +1836,10 @@ impl Backend {
             }
             ClientEvent::Connected { reconnect } => {
                 tracing::info!(reconnect, "connected and synced");
-                if !reconnect && let Some(client) = self.client().cloned() {
+                // The state is told on another channel and may come after this, so
+                // `client()` may not give it yet.
+                let client = self.session.as_ref().and_then(|s| s.client.clone());
+                if !reconnect && let Some(client) = client {
                     // Fill the chat list a bit beyond the first page.
                     tokio::spawn(async move {
                         for _ in 0..2 {
@@ -1591,6 +1899,49 @@ fn is_auth_error(e: &anyhow::Error) -> bool {
     }) || crate::proto::http::is_session_expired(e)
 }
 
+/// The connection failed, not what was asked: trying again can help.
+fn is_connection_error(e: &anyhow::Error) -> bool {
+    e.chain()
+        .filter_map(|c| c.downcast_ref::<DgwError>())
+        .any(|e| !matches!(e, DgwError::Protocol(_)))
+}
+
+/// The HTTP errors in the chain, also those behind "maximum retries reached".
+fn http_errors(e: &anyhow::Error) -> impl Iterator<Item = &HttpError> {
+    e.chain()
+        .filter_map(|c| c.downcast_ref::<HttpError>())
+        .map(|mut e| {
+            while let HttpError::MaxRetriesReached(inner) = e {
+                e = inner;
+            }
+            e
+        })
+}
+
+/// Messenger wants the page loaded again (MX `ErrPleaseReloadPage`).
+fn wants_reload(e: &anyhow::Error) -> bool {
+    http_errors(e)
+        .any(|e| matches!(e, HttpError::Api { code, .. } if *code == ERROR_CODE_PLEASE_RELOAD_PAGE))
+}
+
+/// What to tell the user when only they can go on: trying again does not help.
+fn needs_attention(e: &anyhow::Error) -> Option<&'static str> {
+    Some(match http_errors(e).find(|e| e.needs_user_action())? {
+        HttpError::ConsentRequired { .. } => {
+            "Facebook asks you to accept new terms: open facebook.com and answer there, then \
+             choose Retry now in Settings."
+        }
+        HttpError::AccountSuspended { .. } => {
+            "Facebook says this account is suspended: see facebook.com. Once it works again, \
+             choose Retry now in Settings."
+        }
+        _ => {
+            "Facebook asks for a security check: open facebook.com and complete it, then choose \
+             Retry now in Settings."
+        }
+    })
+}
+
 fn backoff(attempt: u32) -> Duration {
     Duration::from_secs(match attempt {
         0 | 1 => 2,
@@ -1601,20 +1952,68 @@ fn backoff(attempt: u32) -> Duration {
     })
 }
 
-/// Load the page, then keep the socket connected until the task is aborted.
+/// The attempts so far, after one that took `lasted`: 0 after a long connection
+/// (Meta closes those routinely), to try again at once.
+fn next_attempt(attempt: u32, connected: bool, lasted: Duration) -> u32 {
+    if connected && lasted > LONG_CONNECTION {
+        0
+    } else {
+        attempt.saturating_add(1)
+    }
+}
+
+/// Load the page, then keep the socket connected until the task is aborted. The
+/// page is loaded again when the connection needs it (MX `FullReconnect`).
 async fn supervise(
     cookies: Cookies,
     internal: mpsc::UnboundedSender<Internal>,
     client_events: mpsc::UnboundedSender<ClientEvent>,
     retry: Arc<Notify>,
+    reload: Arc<Reload>,
 ) {
+    // One for the whole session: it holds the current cookies.
+    let http = match HttpClient::new(cookies) {
+        Ok(http) => http,
+        Err(e) => {
+            let error = format!("could not start: {e:#}");
+            let _ = internal.send(Internal::State(ConnState::Failed(error)));
+            return;
+        }
+    };
+    let mut first = true;
+    loop {
+        // 1. The messages page: configs, tokens and the first chats.
+        let Some(client) = load_page(&http, &internal, &client_events, &retry).await else {
+            break;
+        };
+        if !std::mem::take(&mut first) {
+            reload.done();
+        }
+        // 2. The realtime socket, reconnecting as needed.
+        match keep_connected(&client, &http, &internal, &retry, &reload).await {
+            Ended::Expired => break,
+            Ended::Reload => {
+                tracing::info!("loading the messages page again");
+                let _ = internal.send(Internal::State(ConnState::LoadingPage));
+                client.disconnect().await;
+            }
+        }
+    }
+    let _ = internal.send(Internal::Expired);
+}
+
+/// Load the messages page, trying until it works. `None`: logged out.
+async fn load_page(
+    http: &HttpClient,
+    internal: &mpsc::UnboundedSender<Internal>,
+    client_events: &mpsc::UnboundedSender<ClientEvent>,
+    retry: &Notify,
+) -> Option<Client> {
     let state = |s: ConnState| {
         let _ = internal.send(Internal::State(s));
     };
-
-    // 1. The messages page: configs, tokens and the first chats.
     let mut attempt = 0u32;
-    let (client, http) = loop {
+    loop {
         state(if attempt == 0 {
             ConnState::LoadingPage
         } else {
@@ -1623,36 +2022,64 @@ async fn supervise(
                 error: "loading Messenger".into(),
             }
         });
-        match prepare(&cookies, &internal, client_events.clone()).await {
-            Ok(v) => break v,
-            Err(e) if is_auth_error(&e) => {
-                tracing::warn!(error = %e, "session rejected");
-                let _ = internal.send(Internal::Expired);
-                return;
-            }
-            Err(e) => {
-                attempt += 1;
-                tracing::warn!(
-                    error = format!("{e:#}"),
-                    attempt,
-                    "loading the messages page failed"
-                );
-                state(ConnState::Reconnecting {
-                    attempt,
-                    error: format!("{e:#}"),
-                });
-                tokio::select! {
-                    _ = tokio::time::sleep(backoff(attempt)) => {},
-                    _ = retry.notified() => {},
-                }
-            }
+        let e = match prepare(http, internal, client_events.clone()).await {
+            Ok(client) => return Some(client),
+            Err(e) => e,
+        };
+        if is_auth_error(&e) {
+            tracing::warn!(error = %e, "session rejected");
+            return None;
         }
-    };
-    drop(http);
+        attempt += 1;
+        tracing::warn!(
+            error = format!("{e:#}"),
+            attempt,
+            "loading the messages page failed"
+        );
+        if let Some(what) = needs_attention(&e) {
+            // Asking on and on could make it worse.
+            let _ = internal.send(Internal::NeedsAttention(what));
+            retry.notified().await;
+            continue;
+        }
+        state(ConnState::Reconnecting {
+            attempt,
+            error: format!("{e:#}"),
+        });
+        tokio::select! {
+            _ = tokio::time::sleep(backoff(attempt)) => {},
+            _ = retry.notified() => {},
+        }
+    }
+}
 
-    // 2. The realtime socket, reconnecting as needed.
+/// Why `keep_connected` returned.
+enum Ended {
+    /// The messages page must be loaded again.
+    Reload,
+    /// The session is not accepted any more.
+    Expired,
+}
+
+async fn keep_connected(
+    client: &Client,
+    http: &HttpClient,
+    internal: &mpsc::UnboundedSender<Internal>,
+    retry: &Notify,
+    reload: &Reload,
+) -> Ended {
+    let state = |s: ConnState| {
+        let _ = internal.send(Internal::State(s));
+    };
+    let early = rand::random_range(0..=FORCE_RELOAD_AFTER.as_secs() / 10);
+    let reload_at = Instant::now() + FORCE_RELOAD_AFTER - Duration::from_secs(early);
     let mut attempt = 0u32;
     loop {
+        // Answers over HTTP may have changed the cookies.
+        let cookies = http.cookies().header();
+        client
+            .socket()
+            .update_options(|o| o.cookie_header = cookies);
         state(if attempt == 0 {
             ConnState::Connecting
         } else {
@@ -1661,28 +2088,42 @@ async fn supervise(
                 error: "connecting".into(),
             }
         });
-        let error = match client.connect().await {
+        let started = Instant::now();
+        let mut connected = false;
+        let mut stale = false;
+        let (error, unauthorized) = match client.connect().await {
             Ok(()) => {
-                attempt = 0;
+                connected = true;
                 state(ConnState::Connected);
-                let reason = client.socket().closed().await;
-                if reason.is_unauthorized() {
-                    let _ = internal.send(Internal::Expired);
-                    return;
-                }
-                reason.to_string()
-            }
-            Err(e) if is_auth_error(&e) => {
-                let _ = internal.send(Internal::Expired);
-                return;
+                let reason = tokio::select! {
+                    reason = client.socket().closed() => reason,
+                    _ = reload.wanted() => return Ended::Reload,
+                    _ = tokio::time::sleep_until(reload_at) => return Ended::Reload,
+                };
+                (reason.to_string(), reason.is_unauthorized())
             }
             Err(e) => {
-                client.disconnect().await;
-                format!("{e:#}")
+                stale = e.downcast_ref::<InboxSyncFailed>().is_some();
+                let reason = client.drop_connection().await;
+                (
+                    format!("{e:#}"),
+                    reason.is_unauthorized() || is_auth_error(&e),
+                )
             }
         };
-        attempt += 1;
+        attempt = next_attempt(attempt, connected, started.elapsed());
         tracing::warn!(error = %error, attempt, "disconnected");
+        // As MX: a fresh page may be all that is missing, also when refused.
+        let reload_now = (unauthorized || stale) && reload.allowed();
+        if reload_now || Instant::now() >= reload_at {
+            return Ended::Reload;
+        }
+        if unauthorized {
+            return Ended::Expired;
+        }
+        if attempt == 0 {
+            continue;
+        }
         state(ConnState::Reconnecting { attempt, error });
         tokio::select! {
             _ = tokio::time::sleep(backoff(attempt)) => {},
@@ -1693,16 +2134,11 @@ async fn supervise(
 
 /// Page load and client setup (MX LoadMessagesPage + setupConfigs).
 async fn prepare(
-    cookies: &Cookies,
+    http: &HttpClient,
     internal: &mpsc::UnboundedSender<Internal>,
     client_events: mpsc::UnboundedSender<ClientEvent>,
-) -> Result<(Client, HttpClient)> {
-    let http = HttpClient::new(cookies.clone()).context("creating the HTTP client")?;
-    let (page, table) = load_messages_page(&http).await?;
-    // Cookies may have been refreshed by the server.
-    if let Err(e) = store::save_cookies(&http.cookies()) {
-        tracing::warn!(error = %e, "could not save the session");
-    }
+) -> Result<Client> {
+    let (page, table) = load_messages_page(http).await?;
 
     let mut sync = SyncState::new();
     sync.params = SyncParams {
@@ -1750,9 +2186,9 @@ async fn prepare(
         me: page.user_id,
         name: page.name.clone(),
         page: table.map(Box::new),
-        encrypted: Box::new(encrypted::Seed::from_page(&page, &http)),
+        encrypted: Box::new(encrypted::Seed::from_page(&page, http)),
     });
-    Ok((client, http))
+    Ok(client)
 }
 
 #[cfg(test)]
@@ -1816,5 +2252,101 @@ mod forward_tests {
         let plan = ForwardPlan::of(&sticker);
         assert!(plan.is_empty());
         assert_eq!(plan.skipped, 1);
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_ended_session_reaches_nobody() {
+        let (ui, _events) = std::sync::mpsc::channel();
+        let mut b = Backend::new(egui::Context::default(), ui);
+        let (old, old_client) = (b.internal_tx.clone(), b.client_tx.clone());
+        let _ = old.send(Internal::State(ConnState::Connected));
+        let _ = old_client.send(ClientEvent::Connected { reconnect: false });
+        b.end_session();
+        assert!(b.internal_rx.try_recv().is_err());
+        assert!(b.client_rx.try_recv().is_err());
+        // Later answers find nobody either; the app's own channel stays.
+        assert!(old.send(Internal::SaveKept).is_err());
+        assert!(b.internal_tx.send(Internal::SaveKept).is_ok());
+        assert!(b.internal_rx.try_recv().is_ok());
+        assert!(b.app_tx.send(Internal::LoginWindowClosed(Ok(None))).is_ok());
+    }
+
+    fn lost() -> anyhow::Error {
+        anyhow::Error::new(DgwError::ClosedBeforeAck).context("sending")
+    }
+
+    #[tokio::test]
+    async fn a_send_waits_for_the_connection_and_is_tried_again_when_it_is_lost() {
+        let (tx, mut rx) = watch::channel(None);
+        let connecting = async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            tx.send_replace(Some(1));
+        };
+        let tries = std::cell::Cell::new(0);
+        let sending = send_retrying(&mut rx, |_| {
+            tries.set(tries.get() + 1);
+            let n = tries.get();
+            async move { if n < 3 { Err(lost()) } else { Ok("mid".into()) } }
+        });
+        let (sent, ()) = tokio::join!(sending, connecting);
+        assert_eq!((sent.unwrap().as_str(), tries.get()), ("mid", 3));
+    }
+
+    #[tokio::test]
+    async fn a_refused_send_is_not_repeated_and_waiting_ends() {
+        let (tx, mut rx) = watch::channel(Some(1));
+        let tries = std::cell::Cell::new(0);
+        let refused = send_retrying(&mut rx, |_| {
+            tries.set(tries.get() + 1);
+            async { anyhow::bail!("rejected by Messenger") }
+        })
+        .await;
+        assert!(refused.is_err());
+        assert_eq!(tries.get(), 1);
+        tx.send_replace(None);
+        let offline = send_retrying(&mut rx, |_| async { Ok(String::new()) }).await;
+        assert_eq!(offline.unwrap_err().to_string(), "Not connected.");
+    }
+
+    #[tokio::test]
+    async fn the_page_is_not_loaded_again_too_soon() {
+        let reload = Reload::default();
+        assert!(reload.ask());
+        reload.wanted().await;
+        // Asked twice before it was done: the second one is answered too.
+        assert!(reload.ask());
+        reload.done();
+        assert!(!reload.ask());
+        let again = tokio::time::timeout(Duration::from_millis(20), reload.wanted()).await;
+        assert!(again.is_err());
+    }
+
+    #[test]
+    fn only_a_long_connection_starts_the_attempts_over() {
+        assert_eq!(next_attempt(3, true, Duration::from_secs(121)), 0);
+        assert_eq!(next_attempt(3, true, Duration::from_secs(5)), 4);
+        assert_eq!(next_attempt(3, false, Duration::from_secs(500)), 4);
+    }
+
+    #[test]
+    fn errors_that_need_the_user_or_a_fresh_page() {
+        let checkpoint = HttpError::CheckpointRequired { url: "u".into() };
+        let e = anyhow::Error::new(HttpError::MaxRetriesReached(Box::new(checkpoint)));
+        assert!(needs_attention(&e).unwrap().contains("security check"));
+        assert!(needs_attention(&lost()).is_none());
+        let e = anyhow::Error::new(HttpError::Api {
+            code: ERROR_CODE_PLEASE_RELOAD_PAGE,
+            summary: String::new(),
+            description: String::new(),
+            redirect_to: String::new(),
+        })
+        .context("uploading the file");
+        assert!(wants_reload(&e) && !wants_reload(&lost()));
+        assert!(is_connection_error(&lost()) && !is_connection_error(&e));
     }
 }

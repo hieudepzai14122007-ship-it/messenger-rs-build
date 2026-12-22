@@ -85,6 +85,10 @@ pub struct AttachmentSummary {
     /// not given.
     #[serde(default)]
     pub source: String,
+    /// Messenger's id of it (its links change each time it is loaded); empty
+    /// when it has none.
+    #[serde(default)]
+    pub id: String,
 }
 
 impl AttachmentSummary {
@@ -100,6 +104,7 @@ impl AttachmentSummary {
             local_path: None,
             description: String::new(),
             source: String::new(),
+            id: String::new(),
         }
     }
 

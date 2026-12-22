@@ -6,6 +6,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use prost::Message;
 use serde::Deserialize;
 use serde_json::json;
@@ -16,6 +18,7 @@ use super::minos::{self, KeyEntry, Stanza};
 use super::{HistoryError, MESSAGE_RANGE, b64, request};
 use crate::e2ee::convert::{self, Content, Incoming, MessageRef};
 use crate::e2ee::pb::common::SubProtocol;
+use crate::e2ee::pb::media as pb_media;
 use crate::model::AttachmentKind;
 use crate::proto::http::HttpClient;
 
@@ -149,10 +152,30 @@ struct EchoDocument {
     epoch_id: Option<String>,
 }
 
+/// Where the server has an attachment now: the path kept inside an older
+/// message may no longer work.
+#[derive(Debug, Clone, Default, Deserialize)]
+struct ArchiveAttachment {
+    #[serde(
+        default,
+        rename = "attachment_cdn_url",
+        deserialize_with = "super::string"
+    )]
+    path: String,
+    #[serde(
+        default,
+        rename = "attachment_object_id",
+        deserialize_with = "super::string"
+    )]
+    object_id: String,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 struct ArchiveMessage {
     #[serde(default, rename = "otid", deserialize_with = "super::string")]
     id: String,
+    #[serde(default, rename = "attachment_data")]
+    attachments: Option<Vec<Option<ArchiveAttachment>>>,
     #[serde(default, rename = "echo_document")]
     echo: Option<EchoDocument>,
     #[serde(default, rename = "protobuf_stanzas")]
@@ -585,8 +608,61 @@ impl MessageRange {
     }
 }
 
+/// The part every media transport starts with.
+#[derive(Clone, PartialEq, prost::Message)]
+struct AnyTransport {
+    #[prost(message, optional, tag = "1")]
+    integral: Option<pb_media::AnyIntegral>,
+}
+
+/// Point a restored attachment at the path the page gives for its object id
+/// (MX `ContextKeyWAMediaPaths`).
+fn use_current_path(item: &mut Item, attachments: &[Option<ArchiveAttachment>]) {
+    let Some(Content::Media { transport, .. }) = &mut item.incoming.content else {
+        return;
+    };
+    let object_id = AnyTransport::decode(transport.as_slice())
+        .ok()
+        .and_then(|t| t.integral?.transport?.ancillary?.object_id)
+        .unwrap_or_default();
+    let Some(current) = attachments
+        .iter()
+        .flatten()
+        .rfind(|a| !object_id.is_empty() && a.object_id == object_id && a.path.starts_with('/'))
+    else {
+        return;
+    };
+    // Appended protobuf fields replace the earlier ones: only the path changes.
+    AnyTransport {
+        integral: Some(pb_media::AnyIntegral {
+            transport: Some(pb_media::MediaTransport {
+                integral: Some(pb_media::MediaIntegral {
+                    direct_path: Some(current.path.clone()),
+                    ..Default::default()
+                }),
+                ancillary: None,
+            }),
+        }),
+    }
+    .encode(transport)
+    .expect("a Vec grows as needed");
+}
+
 impl ArchiveMessage {
     fn decrypt(
+        &self,
+        device: &Device,
+        thread_id: &str,
+        minos: &mut MinosContext<'_>,
+    ) -> Result<Option<Restored>, HistoryError> {
+        let mut restored = self.decrypt_message(device, thread_id, minos)?;
+        if let (Some(r), Some(attachments)) = (&mut restored, &self.attachments) {
+            use_current_path(&mut r.message, attachments);
+        }
+        Ok(restored)
+    }
+
+    fn decrypt_message(
         &self,
         device: &Device,
         thread_id: &str,
@@ -738,6 +814,119 @@ impl EchoFields {
     fn integer(&self, key: &str) -> Option<i64> {
         self.raw(key).parse().ok()
     }
+
+    /// The object id of the attachment, and what its fields start with.
+    fn attachment(&self) -> (String, String) {
+        let objects = self.text("X-Attachment-Object-Ids");
+        if objects.is_empty() {
+            return (self.text("X-Object-Id"), String::new());
+        }
+        let mut ids = objects.split(',').map(str::trim);
+        let first = ids.clone().next().unwrap_or_default();
+        let id = ids
+            .find(|id| {
+                !self.text(&format!("{id}-X-Backup-Status")).is_empty()
+                    || self.text(&format!("{id}-X-Content-Type")) == "full"
+            })
+            .unwrap_or(first);
+        (id.to_string(), format!("{id}-"))
+    }
+
+    /// MX `mediaContent`: the serialized transport of the attachment, `None`
+    /// when the document does not say enough to download it.
+    fn media_transport(&self, kind: AttachmentKind) -> Option<Vec<u8>> {
+        let (object_id, prefix) = self.attachment();
+        let bytes = |key: &str| {
+            let value = self.text(&format!("{prefix}{key}"));
+            URL_SAFE_NO_PAD
+                .decode(value.trim_end_matches('='))
+                .ok()
+                .filter(|b| b.len() == 32)
+        };
+        let media_key = bytes("X-Media-Key")?;
+        let file_sha256 = bytes("X-Plaintext-Hash")?;
+        let file_enc_sha256 = bytes("X-Encrypted-Hash")?;
+        let direct_path = self.text(&format!("{prefix}X-Direct-Path"));
+        if object_id.is_empty() || direct_path.is_empty() {
+            return None;
+        }
+        let number = |key: &str| u32::try_from(self.integer(key).unwrap_or(0)).ok();
+        let file_length = u64::try_from(self.integer("Size").unwrap_or(0)).ok()?;
+        let (width, height) = (number("Width")?, number("Height")?);
+        let duration = number("Playable-Duration")?;
+        let integral = Some(pb_media::AnyIntegral {
+            transport: Some(pb_media::MediaTransport {
+                integral: Some(pb_media::MediaIntegral {
+                    file_sha256: Some(file_sha256),
+                    media_key: Some(media_key),
+                    file_enc_sha256: Some(file_enc_sha256),
+                    direct_path: Some(direct_path),
+                    media_key_timestamp: Some(
+                        self.integer(&format!("{prefix}X-Media-Key-Timestamp"))
+                            .unwrap_or(0),
+                    ),
+                }),
+                ancillary: Some(pb_media::MediaAncillary {
+                    file_length: Some(file_length),
+                    mimetype: Some(self.text("Content-Type")),
+                    thumbnail: None,
+                    object_id: Some(object_id),
+                }),
+            }),
+        });
+        Some(match kind {
+            AttachmentKind::Image => pb_media::ImageTransport {
+                integral: Some(pb_media::ImageIntegral {
+                    transport: integral.and_then(|i| i.transport),
+                }),
+                ancillary: Some(pb_media::ImageAncillary {
+                    height: Some(height),
+                    width: Some(width),
+                }),
+            }
+            .encode_to_vec(),
+            AttachmentKind::Sticker => pb_media::StickerTransport {
+                integral,
+                ancillary: Some(pb_media::StickerAncillary {
+                    height: Some(height),
+                    width: Some(width),
+                }),
+            }
+            .encode_to_vec(),
+            AttachmentKind::Video => pb_media::VideoTransport {
+                integral,
+                ancillary: Some(pb_media::VideoAncillary {
+                    seconds: Some(duration),
+                    gif_playback: Some(self.text("Attachment-Type") == "animated_image"),
+                    height: Some(height),
+                    width: Some(width),
+                    sidecar: None,
+                    is_hd: None,
+                }),
+            }
+            .encode_to_vec(),
+            AttachmentKind::Audio => pb_media::AudioTransport {
+                integral,
+                ancillary: Some(pb_media::AudioAncillary {
+                    // Voice messages come in milliseconds.
+                    seconds: Some(if duration >= 1000 {
+                        duration / 1000
+                    } else {
+                        duration
+                    }),
+                    waveform: None,
+                }),
+            }
+            .encode_to_vec(),
+            AttachmentKind::File | AttachmentKind::Link | AttachmentKind::Other => {
+                pb_media::DocumentTransport {
+                    integral,
+                    ancillary: None,
+                }
+                .encode_to_vec()
+            }
+        })
+    }
 }
 
 /// The Facebook id in an address like `Name <1234@facebook.com>`.
@@ -822,12 +1011,7 @@ fn decode_echo(data: &[u8], id: &str) -> Result<Option<Restored>, HistoryError> 
                 "sticker" => (AttachmentKind::Sticker, false),
                 "video" | "animated_image" => (AttachmentKind::Video, false),
                 "audio" => {
-                    let prefix = f
-                        .text("X-Attachment-Object-Ids")
-                        .split(',')
-                        .next()
-                        .map(|s| format!("{}-", s.trim()))
-                        .unwrap_or_default();
+                    let (_, prefix) = f.attachment();
                     (
                         AttachmentKind::Audio,
                         f.text(&format!("{prefix}X-Attachment-Type")) == "1"
@@ -851,7 +1035,8 @@ fn decode_echo(data: &[u8], id: &str) -> Result<Option<Restored>, HistoryError> 
                     text.clone()
                 },
                 file_name: (!name.is_empty()).then_some(name),
-                transport: Vec::new(),
+                // Without it the attachment shows by name only.
+                transport: f.media_transport(kind).unwrap_or_default(),
             }
         }
         "xma" => {
@@ -1172,6 +1357,105 @@ mod tests {
         assert!(
             matches!(r.message.incoming.content, Some(Content::Media { kind: AttachmentKind::Image, ref caption, .. }) if caption == "hi")
         );
+    }
+
+    fn echo_media(kind: &str, fields: &str) -> Restored {
+        let doc = format!(
+            "Sort-Order: 5\r\nMessage-ID: x\r\nThread-ID: 2\r\nX-Offline-Threading-ID: e1\r\n\
+             From: <2@facebook.com>\r\nMessage-Content-Type: media\r\nAttachment-Type: {kind}\r\n{fields}"
+        );
+        decode_echo(doc.as_bytes(), "e1").unwrap().unwrap()
+    }
+
+    fn incoming_media(item: &Item) -> Option<crate::e2ee::media::IncomingMedia> {
+        let Some(Content::Media {
+            kind, transport, ..
+        }) = &item.incoming.content
+        else {
+            panic!("not media: {:?}", item.incoming.content);
+        };
+        crate::e2ee::media::read_transport(*kind, transport)
+    }
+
+    /// The fields of one attachment, as its backup names them.
+    fn echo_file(prefix: &str) -> String {
+        let b = |n: u8| URL_SAFE_NO_PAD.encode([n; 32]);
+        format!(
+            "{prefix}X-Media-Key: {}=\r\n{prefix}X-Plaintext-Hash: {}\r\n\
+             {prefix}X-Encrypted-Hash: {}\r\n{prefix}X-Direct-Path: \"/v/file?a=1\"\r\n",
+            b(1),
+            b(2),
+            b(3)
+        )
+    }
+
+    #[test]
+    fn echo_media_can_be_downloaded() {
+        let rest = "Content-Type: image/jpeg\r\nSize: 99\r\nWidth: 640\r\nHeight: 480\r\n";
+        for (kind, prefix, ids) in [
+            ("image", "", "X-Object-Id: 7\r\n"),
+            // The full file, not the thumbnail listed first.
+            (
+                "sticker",
+                "8-",
+                "X-Attachment-Object-Ids: \"7, 8\"\r\n8-X-Content-Type: full\r\n",
+            ),
+            ("video", "7-", "X-Attachment-Object-Ids: 7\r\n"),
+            ("audio", "7-", "X-Attachment-Object-Ids: 7\r\n"),
+            ("file", "7-", "X-Attachment-Object-Ids: 7\r\n"),
+        ] {
+            let r = echo_media(
+                kind,
+                &format!(
+                    "{ids}{}{rest}Playable-Duration: 7000\r\n",
+                    echo_file(prefix)
+                ),
+            );
+            let m = incoming_media(&r.message).unwrap_or_else(|| panic!("{kind}: no file"));
+            assert_eq!(m.file.direct_path, "/v/file?a=1", "{kind}");
+            assert_eq!(m.file.media_key, URL_SAFE_NO_PAD.encode([1u8; 32]));
+            assert_eq!(m.file.file_sha256, URL_SAFE_NO_PAD.encode([2u8; 32]));
+            assert_eq!(m.file.file_enc_sha256, URL_SAFE_NO_PAD.encode([3u8; 32]));
+            assert_eq!(m.file.mime, "image/jpeg");
+            if matches!(kind, "image" | "sticker" | "video") {
+                assert_eq!((m.width, m.height), (640, 480), "{kind}");
+            }
+            if kind == "audio" {
+                assert_eq!(m.seconds, 7);
+            }
+        }
+    }
+
+    #[test]
+    fn echo_media_without_its_key_shows_by_name() {
+        let r = echo_media(
+            "file",
+            "File-Name: a.pdf\r\nX-Object-Id: 7\r\nX-Media-Key: AAAA\r\n",
+        );
+        assert!(incoming_media(&r.message).is_none());
+        assert!(
+            matches!(&r.message.incoming.content, Some(Content::Media { file_name: Some(n), .. }) if n == "a.pdf")
+        );
+    }
+
+    #[test]
+    fn restored_media_uses_the_path_the_page_gives() {
+        let mut item = echo_media("image", &format!("X-Object-Id: 7\r\n{}", echo_file(""))).message;
+        let page: ArchiveMessage = serde_json::from_value(json!({
+            "otid": "e1",
+            "attachment_data": [
+                null,
+                {"attachment_object_id": "8", "attachment_cdn_url": "/v/other"},
+                {"attachment_object_id": "7", "attachment_cdn_url": "/v/now?b=2"},
+            ],
+        }))
+        .unwrap();
+        let before = incoming_media(&item).unwrap();
+        use_current_path(&mut item, page.attachments.as_deref().unwrap());
+        let after = incoming_media(&item).unwrap();
+        assert_eq!(after.file.direct_path, "/v/now?b=2");
+        assert_eq!(after.file.media_key, before.file.media_key);
+        assert_eq!(after.file.file_enc_sha256, before.file.file_enc_sha256);
     }
 
     #[test]

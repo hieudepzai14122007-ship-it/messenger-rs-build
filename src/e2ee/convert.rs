@@ -10,7 +10,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use prost::Message;
 use sha2::Sha256;
 
-use super::pb::{application as app, common, consumer, transport};
+use super::pb::{application as app, armadillo, common, consumer, transport};
 use crate::model::AttachmentKind;
 
 /// `enc v="3"`: Messenger's message format (no plaintext padding to strip).
@@ -141,6 +141,25 @@ fn mentioned_of(c: &consumer::ConsumerApplication) -> Vec<String> {
     }
 }
 
+/// The web address a received link opens: `https://` is added when it has no
+/// scheme ("example.com/x"), and any scheme but http and https is refused (the
+/// sender picks the link, and opening `file:` and the like can run things).
+fn web_url(link: &str) -> Option<String> {
+    let link = link.trim();
+    let start = link.split(['/', '?', '#']).next().unwrap_or_default();
+    match start.split_once(':') {
+        Some((scheme, _))
+            if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") =>
+        {
+            Some(link.to_owned())
+        }
+        // "example.com:8080" is a port, not a scheme.
+        Some((_, port)) if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) => None,
+        _ if link.is_empty() => None,
+        _ => Some(format!("https://{link}")),
+    }
+}
+
 fn consumer_content(c: consumer::ConsumerApplication) -> Option<Content> {
     use consumer::{ApplicationContent, ContentKind, PayloadKind};
     let kind = match c.payload?.payload? {
@@ -160,13 +179,15 @@ fn consumer_content(c: consumer::ConsumerApplication) -> Option<Content> {
         ContentKind::MessageText(t) => Content::Text(t.text.unwrap_or_default()),
         ContentKind::ExtendedTextMessage(t) => {
             let text = text_of(t.text.as_ref());
-            match t.canonical_url.or(t.matched_text).filter(|u| !u.is_empty()) {
+            let link = t.canonical_url.or(t.matched_text).unwrap_or_default();
+            match web_url(&link) {
                 Some(url) => Content::Link {
                     text,
                     url,
                     title: t.title.unwrap_or_default(),
                     description: t.description.unwrap_or_default(),
                 },
+                None if text.is_empty() => Content::Text(link),
                 None => Content::Text(text),
             }
         }
@@ -272,9 +293,13 @@ fn application_content(application: app::MessageApplication) -> Result<Incoming,
         }
         // Device housekeeping; nothing to show.
         Some(app::SubProtocolKind::MultiDevice(_)) => None,
-        Some(app::SubProtocolKind::Armadillo(_)) => {
-            Some(Content::Unsupported("Messenger-only message"))
-        }
+        // Also carries what our phone syncs (chats read or archived, backup
+        // secrets), which is no message.
+        Some(app::SubProtocolKind::Armadillo(sub)) => sub
+            .decode::<armadillo::Armadillo>()?
+            .payload
+            .and_then(|p| p.content)
+            .map(|_| Content::Unsupported("Messenger-only message")),
         None => Some(Content::Unsupported("message")),
     };
     Ok(out)
@@ -852,6 +877,71 @@ mod tests {
             let p = random_padding();
             assert!((1..=15).contains(&p.len()));
             assert!(p.iter().all(|&b| usize::from(b) == p.len()));
+        }
+    }
+
+    #[test]
+    fn received_links_are_web_links() {
+        for (link, url) in [
+            ("https://example.org/a:b", Some("https://example.org/a:b")),
+            ("HTTP://example.org", Some("HTTP://example.org")),
+            ("example.com/x", Some("https://example.com/x")),
+            ("example.com:8080/x", Some("https://example.com:8080/x")),
+            ("file:///etc/passwd", None),
+            ("javascript:alert(1)", None),
+            ("ms-settings:", None),
+            ("", None),
+        ] {
+            assert_eq!(web_url(link).as_deref(), url, "{link}");
+        }
+        let message = |link: &str| consumer::ConsumerApplication {
+            payload: Some(consumer::Payload {
+                payload: Some(consumer::PayloadKind::Content(consumer::Content {
+                    content: Some(consumer::ContentKind::ExtendedTextMessage(
+                        consumer::ExtendedTextMessage {
+                            text: Some(common::MessageText {
+                                text: Some("look".into()),
+                                ..Default::default()
+                            }),
+                            matched_text: Some(link.into()),
+                            ..Default::default()
+                        },
+                    )),
+                })),
+            }),
+        };
+        assert_eq!(
+            consumer_content(message("smb://host/share")),
+            Some(Content::Text("look".into()))
+        );
+        assert!(matches!(
+            consumer_content(message("example.com")),
+            Some(Content::Link { url, .. }) if url == "https://example.com"
+        ));
+    }
+
+    /// Only Armadillo content is a message; what our phone syncs is not.
+    #[test]
+    fn synced_chat_actions_are_not_shown() {
+        // Armadillo.payload (1) { content (1) } or { applicationData (2) }.
+        for (bytes, shown) in [
+            (vec![0x0a, 2, 0x0a, 0], true),
+            (vec![0x0a, 2, 0x12, 0], false),
+        ] {
+            let application = app::MessageApplication {
+                payload: Some(app::Payload {
+                    content: Some(app::Content::SubProtocol(app::SubProtocolPayload {
+                        future_proof: None,
+                        sub_protocol: Some(app::SubProtocolKind::Armadillo(common::SubProtocol {
+                            payload: Some(bytes),
+                            version: Some(1),
+                        })),
+                    })),
+                }),
+                metadata: None,
+            };
+            let got = application_content(application).unwrap();
+            assert_eq!(got.content.is_some(), shown);
         }
     }
 

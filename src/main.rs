@@ -75,12 +75,15 @@ fn main() -> eframe::Result {
 
     // One copy at a time: a second one shows the first one's window and quits.
     // The demo has no account to share, so it may run beside the real app.
-    let instance = match mode {
+    let (instance, lock) = match mode {
         Mode::Real => match desktop::instance::claim() {
-            Some(primary) => primary,
+            Some(claimed) => {
+                update::clean_up();
+                (claimed.primary, claimed.lock)
+            }
             None => return Ok(()),
         },
-        Mode::Demo | Mode::DemoLogin => None,
+        Mode::Demo | Mode::DemoLogin => (None, None),
     };
 
     let options = eframe::NativeOptions {
@@ -111,6 +114,8 @@ fn main() -> eframe::Result {
     );
     // Let the backend save the cache and kept messages before the process ends.
     backend::wait_for_shutdown(std::time::Duration::from_secs(5));
+    // Everything is saved: the next copy may use the files.
+    drop(lock);
     update::restart_if_asked();
     result
 }

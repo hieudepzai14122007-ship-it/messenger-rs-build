@@ -388,7 +388,11 @@ impl App {
                     save,
                 });
             }
-            Some(Click::Link(url)) => ui.ctx().open_url(egui::OpenUrl::new_tab(url)),
+            Some(Click::Link(url)) => {
+                if let Some(url) = text::web_url(&url) {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                }
+            }
             Some(Click::MoreMedia) => self.info_media_shown = media_shown + MEDIA_STEP,
         }
     }

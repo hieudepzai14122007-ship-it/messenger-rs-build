@@ -19,8 +19,10 @@ pub fn is_enabled() -> bool {
 /// program that runs now, so call it again after the app moved.
 pub fn set_enabled(on: bool) -> Result<(), String> {
     let result = if on {
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        platform::enable(&exe)
+        // The path from the start: after an update, Linux reports the replaced
+        // program as "(deleted)".
+        let exe = crate::update::exe().map_err(|e| e.to_string())?;
+        platform::enable(exe)
     } else {
         platform::disable()
     };
@@ -37,15 +39,23 @@ mod platform {
     use crate::desktop::winreg;
 
     const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    /// Where Task Manager and Settings keep which of them are switched off.
+    const APPROVED_KEY: &str =
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
     const VALUE: &str = crate::desktop::APP_NAME;
 
     pub fn is_enabled() -> bool {
-        winreg::get_string(RUN_KEY, VALUE).is_some()
+        // An odd first byte means switched off; no value means on.
+        let switched_off =
+            winreg::first_byte(APPROVED_KEY, VALUE).is_some_and(|state| state & 1 == 1);
+        winreg::get_string(RUN_KEY, VALUE).is_some() && !switched_off
     }
 
     pub fn enable(exe: &Path) -> Result<(), String> {
         let command = format!("\"{}\" {BACKGROUND_ARG}", exe.display());
-        winreg::set_string(RUN_KEY, VALUE, &command)
+        winreg::set_string(RUN_KEY, VALUE, &command)?;
+        // Turned on here: undo a switch-off made in Task Manager.
+        winreg::delete_value(APPROVED_KEY, VALUE)
     }
 
     pub fn disable() -> Result<(), String> {

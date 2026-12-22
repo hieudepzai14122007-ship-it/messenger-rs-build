@@ -25,15 +25,18 @@ pub(super) fn has_poll_rows(t: &LsTable) -> bool {
         && t.ls_handle_placeholder_poll_data.is_empty())
 }
 
-/// The messages of a table that say something about a poll, in order
-/// (inserted ones, then those of history pages).
+/// The messages of a table that say something about a poll, in the order they
+/// were sent: history pages come newest first, and votes and new options build
+/// on what came before.
 pub(super) fn poll_messages(t: &LsTable) -> Vec<WrappedMessage> {
     let (upsert, insert) = t.wrap_messages();
-    insert
+    let mut out: Vec<WrappedMessage> = insert
         .into_iter()
         .chain(upsert.into_values().flat_map(|u| u.messages))
         .filter(|w| w.poll_id != 0)
-        .collect()
+        .collect();
+    out.sort_by_key(|w| w.timestamp_ms);
+    out
 }
 
 fn options_of(w: &WrappedMessage) -> Vec<PollOption> {
@@ -281,14 +284,15 @@ impl super::Backend {
     /// Ask for the polls the mapper is missing, each once at a time (MX
     /// `requestPoll`). The answer comes as a table, applied as any other.
     pub(super) fn load_polls(&mut self) {
-        let wanted = self.mapper.take_poll_fetches(now_ms());
+        // Not connected: they wait until we are.
         let Some(client) = self.client().cloned() else {
             return;
         };
-        for (thread, poll) in wanted {
+        for (thread, poll) in self.mapper.take_poll_fetches() {
             if !self.polls_loading.insert(poll) {
                 continue;
             }
+            self.mapper.poll_asked(poll, now_ms());
             let client = client.clone();
             let tx = self.internal_tx.clone();
             tokio::spawn(async move {
@@ -588,6 +592,28 @@ mod tests {
         let mut other = snapshot(&[]);
         other.poll_id = POLL + 1;
         assert!(!apply_snapshot(&mut poll, &other, 500));
+    }
+
+    #[test]
+    fn poll_news_of_a_page_is_read_oldest_first() {
+        let mut t = LsTable::default();
+        for (id, ts) in [("mid.new", 300), ("mid.mid", 200), ("mid.old", 100)] {
+            t.ls_insert_message.push(insert(id, BOB, ts));
+            t.ls_add_poll_vote_v2.push(LsAddPollVote {
+                option_id: 1,
+                poll_id: POLL,
+                contact_id: BOB,
+                thread_key: T,
+                message_id: id.into(),
+                message_event_type: PollEventType::VOTE,
+                ..Default::default()
+            });
+        }
+        let ids: Vec<String> = poll_messages(&t)
+            .iter()
+            .map(|w| w.message_id.clone())
+            .collect();
+        assert_eq!(ids, ["mid.old", "mid.mid", "mid.new"]);
     }
 
     #[test]

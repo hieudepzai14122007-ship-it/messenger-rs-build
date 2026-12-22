@@ -94,7 +94,8 @@ impl Player {
             }
             return;
         }
-        tracing::debug!(?key, "play");
+        // Not which one: an encrypted clip's link holds its key.
+        tracing::debug!("play");
         self.stop();
         let mut track = Track {
             key: key.clone(),

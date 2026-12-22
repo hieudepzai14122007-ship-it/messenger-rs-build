@@ -7,7 +7,7 @@
 //! the per-user data folder, readable only by the user (like the cookies).
 //! Records are kept as the Signal code serializes them; byte fields are base64.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -102,6 +102,9 @@ pub struct DeviceStore {
     /// One-time prekeys not used yet: id -> serialized record.
     #[serde(with = "b64_map")]
     pub pre_keys: BTreeMap<u32, Vec<u8>>,
+    /// The ones handed to a single device in a retry receipt: never uploaded.
+    #[serde(default)]
+    pub given_pre_keys: BTreeSet<u32>,
     /// Signal sessions: "user:device" address -> serialized record.
     #[serde(with = "b64_map")]
     pub sessions: BTreeMap<String, Vec<u8>>,
@@ -146,6 +149,7 @@ impl DeviceStore {
             next_pre_key_id: 1,
             uploaded_pre_key_id: 0,
             pre_keys: BTreeMap::new(),
+            given_pre_keys: BTreeSet::new(),
             sessions: BTreeMap::new(),
             identities: BTreeMap::new(),
             sender_keys: BTreeMap::new(),
@@ -176,14 +180,14 @@ impl DeviceStore {
         self.pre_keys
             .keys()
             .copied()
-            .filter(|&id| id > self.uploaded_pre_key_id)
+            .filter(|&id| id > self.uploaded_pre_key_id && !self.given_pre_keys.contains(&id))
             .collect()
     }
 
     pub fn uploaded_pre_key_count(&self) -> usize {
         self.pre_keys
             .keys()
-            .filter(|&&id| id <= self.uploaded_pre_key_id)
+            .filter(|&&id| id <= self.uploaded_pre_key_id && !self.given_pre_keys.contains(&id))
             .count()
     }
 
@@ -233,6 +237,14 @@ mod tests {
         // Secrets stay out of logs.
         let debug = format!("{s:?}");
         assert!(!debug.contains("AQEB"), "{debug}");
+    }
+
+    #[test]
+    fn reads_files_from_before_given_pre_keys() {
+        let s = DeviceStore::new("1", keys());
+        let old = s.to_json().replace("\"given_pre_keys\":[],", "");
+        assert!(!old.contains("given_pre_keys"));
+        assert_eq!(DeviceStore::from_json(&old).unwrap(), s);
     }
 
     #[test]

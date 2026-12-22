@@ -244,7 +244,31 @@ fn read_sealed(path: &PathBuf, name: &str) -> Result<Option<String>> {
 }
 
 fn write_sealed(path: &PathBuf, name: &str, text: &str) -> Result<()> {
-    write_private(path, &seal(storage_key().as_ref(), name, text.as_bytes()))
+    write_sealed_with(storage_key().as_ref(), path, name, text)
+}
+
+/// A keychain that does not answer this time must not turn a sealed file into
+/// a plain one: the write fails, and the sealed file stays as it is.
+fn write_sealed_with(key: Option<&[u8; 32]>, path: &PathBuf, name: &str, text: &str) -> Result<()> {
+    anyhow::ensure!(
+        key.is_some() || !is_sealed(path)?,
+        "{} is locked with a key in the system keychain, which could not be read",
+        path.display()
+    );
+    write_private(path, &seal(key, name, text.as_bytes()))
+}
+
+fn is_sealed(path: &PathBuf) -> Result<bool> {
+    use std::io::Read;
+    let file = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    let mut start = Vec::new();
+    file.take(SEALED_MAGIC.len() as u64)
+        .read_to_end(&mut start)?;
+    Ok(start == SEALED_MAGIC)
 }
 
 fn history_name(thread: i64) -> String {
@@ -319,6 +343,14 @@ pub fn save_e2ee_device(generation: u64, json: &str) -> Result<()> {
         return Ok(());
     }
     write_sealed(&e2ee_dir()?.join("device.json"), "device", json)
+}
+
+/// Move a damaged device file out of the way (it goes with the others on log out).
+pub fn set_aside_e2ee_device() -> Result<()> {
+    let _current = e2ee_lock();
+    let path = e2ee_dir()?.join("device.json");
+    fs::rename(&path, path.with_extension("damaged"))
+        .with_context(|| format!("moving {} aside", path.display()))
 }
 
 /// This computer's device in the encrypted chat backup (restored with the
@@ -414,6 +446,24 @@ mod tests {
         assert!(unseal(Some(&[8; 32]), "device", sealed.clone()).is_err());
         assert!(unseal(None, "device", sealed.clone()).is_err());
         assert!(unseal(Some(&key), "device", sealed[..sealed.len() - 1].to_vec()).is_err());
+    }
+
+    #[test]
+    fn a_sealed_file_is_never_replaced_by_a_plain_one() {
+        let dir = std::env::temp_dir().join(format!("mn-sealed-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("device.json");
+        // No keychain at all: plain, again and again.
+        write_sealed_with(None, &path, "device", "{}").unwrap();
+        write_sealed_with(None, &path, "device", "{\"a\":1}").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"{\"a\":1}");
+        // Once sealed, a run without the key leaves it alone.
+        let key = [7u8; 32];
+        write_sealed_with(Some(&key), &path, "device", "{\"a\":2}").unwrap();
+        assert!(write_sealed_with(None, &path, "device", "{\"a\":3}").is_err());
+        let kept = unseal(Some(&key), "device", fs::read(&path).unwrap()).unwrap();
+        assert_eq!(kept, "{\"a\":2}");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

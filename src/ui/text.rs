@@ -2,10 +2,17 @@
 
 use chrono::{DateTime, Datelike as _, Local, TimeZone as _};
 
+/// A combining accent: some keyboards (Windows' Vietnamese one) write "ằ" as "ă"
+/// and a separate grave accent.
+pub fn is_combining(c: char) -> bool {
+    matches!(c, '\u{0300}'..='\u{036f}')
+}
+
 /// Lowercase and strip Vietnamese (and common Latin) diacritics, so "hang" finds "Hằng"
 /// and "duc" finds "Đức".
 pub fn fold(s: &str) -> String {
     s.chars()
+        .filter(|c| !is_combining(*c))
         .flat_map(char::to_lowercase)
         .map(base_letter)
         .collect()
@@ -17,13 +24,15 @@ pub fn fold_char(c: char) -> char {
 }
 
 /// Where `query` (already folded, see [`fold_char`]) occurs in `text`, as byte ranges
-/// of `text`, ignoring case and diacritics. Matches do not overlap.
+/// of `text`, ignoring case and diacritics. Matches do not overlap. Combining accents
+/// of `text` are skipped (the query has none).
 pub fn find_folded(text: &str, query: &[char]) -> Vec<std::ops::Range<usize>> {
     if query.is_empty() {
         return Vec::new();
     }
     let chars: Vec<(usize, char)> = text
         .char_indices()
+        .filter(|(_, c)| !is_combining(*c))
         .map(|(i, c)| (i, fold_char(c)))
         .collect();
     let mut out = Vec::new();
@@ -84,13 +93,50 @@ pub fn initials(name: &str) -> String {
     }
 }
 
-/// `http(s)://` links in a message, trailing punctuation trimmed.
+/// `http(s)://` links in a message, the punctuation around them trimmed.
 pub fn find_urls(text: &str) -> Vec<&str> {
     text.split_whitespace()
+        .map(|w| w.trim_start_matches(['(', '[', '<', '"', '\'']))
         .filter(|w| w.starts_with("https://") || w.starts_with("http://"))
-        .map(|w| w.trim_end_matches(['.', ',', ')', '!', '?', ';', ':', '"', '\'']))
+        .map(trim_url_end)
         .filter(|w| w.len() > "https://".len())
         .collect()
+}
+
+/// Cuts the punctuation after a link. A closing bracket stays when the link
+/// opened it, as in ".../wiki/Foo_(bar)".
+fn trim_url_end(mut url: &str) -> &str {
+    while let Some(c) = url.chars().next_back() {
+        let unopened = |open| url.matches(c).count() > url.matches(open).count();
+        let cut = match c {
+            '.' | ',' | '!' | '?' | ';' | ':' | '"' | '\'' | '>' => true,
+            ')' => unopened('('),
+            ']' => unopened('['),
+            _ => false,
+        };
+        if !cut {
+            break;
+        }
+        url = &url[..url.len() - c.len_utf8()];
+    }
+    url
+}
+
+/// The web address to open for a link that came with a message: http and https
+/// only, as the sender chooses it and anything else (a file, a network share,
+/// another app's scheme) could do harm. One without a scheme ("example.com/a")
+/// gets https.
+pub fn web_url(link: &str) -> Option<String> {
+    let link = link.trim();
+    let url = match url::Url::parse(link) {
+        // "example.com:8080/a" reads as a scheme named "example.com".
+        Ok(u) if !u.scheme().contains('.') => u,
+        _ if link.starts_with(['/', '\\', '.']) => return None,
+        _ => url::Url::parse(&format!("https://{link}"))
+            .ok()
+            .filter(|u| u.host_str().is_some_and(|h| h.contains('.')))?,
+    };
+    (matches!(url.scheme(), "http" | "https") && url.host_str().is_some()).then(|| url.into())
 }
 
 /// Short age for the chat list, Messenger style: "now", "5m", "3h", "2d", "1w", "1y".
@@ -170,6 +216,23 @@ mod tests {
     }
 
     #[test]
+    fn folding_skips_combining_accents() {
+        // "Hằng" as Windows' Vietnamese keyboard types it, and fully decomposed.
+        for name in ["H\u{103}\u{300}ng", "Ha\u{306}\u{300}ng"] {
+            assert_eq!(fold(name), "hang");
+            let t = format!("Chị {name} ơi");
+            let q: Vec<char> = "hang".chars().collect();
+            let found = find_folded(&t, &q);
+            assert_eq!(found.len(), 1);
+            assert_eq!(&t[found[0].clone()], name);
+            // An accent on the last letter found belongs to the match.
+            let q: Vec<char> = "ha".chars().collect();
+            let end = find_folded(&t, &q)[0].end;
+            assert!(t[end..].starts_with("ng"));
+        }
+    }
+
+    #[test]
     fn initials_of_names() {
         assert_eq!(initials("Nguyễn Thị Hằng"), "NH");
         assert_eq!(initials("Mẹ"), "M");
@@ -185,6 +248,46 @@ mod tests {
             ["https://example.com/a", "http://x.org"]
         );
         assert!(find_urls("no links https:// here").is_empty());
+        assert_eq!(
+            find_urls(
+                "(https://x.org/a) https://en.wikipedia.org/wiki/Foo_(bar), \"http://y.org\""
+            ),
+            [
+                "https://x.org/a",
+                "https://en.wikipedia.org/wiki/Foo_(bar)",
+                "http://y.org"
+            ]
+        );
+    }
+
+    #[test]
+    fn only_web_links_are_opened() {
+        assert_eq!(
+            web_url("https://example.com/a?b=c").as_deref(),
+            Some("https://example.com/a?b=c")
+        );
+        assert_eq!(
+            web_url(" example.com/a ").as_deref(),
+            Some("https://example.com/a")
+        );
+        assert_eq!(
+            web_url("example.com:8080/a").as_deref(),
+            Some("https://example.com:8080/a")
+        );
+        for bad in [
+            "",
+            "file:///etc/passwd",
+            "file://host/share/x",
+            "smb://host/share",
+            "\\\\host.example\\share",
+            "//host.example/share",
+            "C:\\a.exe",
+            "notepad",
+            "javascript:alert(1)",
+            "ms-settings:about",
+        ] {
+            assert_eq!(web_url(bad), None, "{bad}");
+        }
     }
 
     #[test]

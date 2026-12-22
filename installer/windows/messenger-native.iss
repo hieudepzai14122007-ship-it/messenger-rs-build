@@ -46,7 +46,8 @@ WizardStyle=modern
 UninstallDisplayIcon={app}\{#ExeName}
 UninstallDisplayName={#AppName}
 ; Close a running copy before replacing it (reinstalling over an older build).
-CloseApplications=yes
+; "force": asked nicely, it only hides in the tray.
+CloseApplications=force
 RestartApplications=no
 
 [Languages]
@@ -76,7 +77,15 @@ Root: HKCU; Subkey: "Software\Classes\AppUserModelId\MessengerNative.App"; Value
 [Run]
 Filename: "{app}\{#ExeName}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
 
+[UninstallRun]
+; The app usually still runs in the tray, and Windows can't delete a running
+; program. (Closing its window would only hide it.) The ping is a short wait for
+; the files to be let go.
+Filename: "{cmd}"; Parameters: "/C taskkill /F /IM {#ExeName} & ping -n 2 127.0.0.1 >nul"; Flags: runhidden; RunOnceId: "StopApp"
+
 [UninstallDelete]
 ; What the updater leaves next to the app.
 Type: files; Name: "{app}\messenger-native.old"
 Type: files; Name: "{app}\.messenger-native.update"
+; Where older builds let the login window's web view keep its files.
+Type: filesandordirs; Name: "{app}\{#ExeName}.WebView2"

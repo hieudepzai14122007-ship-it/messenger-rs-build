@@ -1,11 +1,11 @@
-//! A few string values under `HKEY_CURRENT_USER` (Windows only).
+//! A few values under `HKEY_CURRENT_USER` (Windows only).
 
 use std::ptr::null_mut;
 
 use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
-    RegCloseKey, RegCreateKeyExW, RegDeleteKeyValueW, RegGetValueW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_BINARY,
+    RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteKeyValueW, RegGetValueW, RegSetValueExW,
 };
 
 /// `s` as a NUL-terminated UTF-16 string.
@@ -83,6 +83,26 @@ pub fn get_string(key: &str, name: &str) -> Option<String> {
         let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
         Some(String::from_utf16_lossy(&buf[..end]))
     }
+}
+
+/// The first byte of the binary value `HKCU\<key>\<name>`, when it is there.
+pub fn first_byte(key: &str, name: &str) -> Option<u8> {
+    let (key_w, name_w) = (wide(key), wide(name));
+    let mut buf = [0u8; 64];
+    let mut len = buf.len() as u32;
+    // SAFETY: valid NUL-terminated strings, and a buffer of `len` bytes.
+    let r = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key_w.as_ptr(),
+            name_w.as_ptr(),
+            RRF_RT_REG_BINARY,
+            null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut len,
+        )
+    };
+    (r == ERROR_SUCCESS && len > 0).then_some(buf[0])
 }
 
 /// Deletes `HKCU\<key>\<name>`; a value that is not there is fine.

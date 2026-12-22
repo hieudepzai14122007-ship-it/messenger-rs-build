@@ -210,8 +210,7 @@ not yet under Wayland (the windowing library does not support it there): use the
   app itself: everything is Rust, with no ffmpeg or system codecs.
 - The ones you record are kept in a `voice` folder inside the `media` folder until
   you log out, so a failed send can be retried.
-- Voice messages cannot be sent to end-to-end encrypted chats yet.
-  Voice and video *calls* are not supported.
+- Voice and video *calls* are not supported.
 
 The first time you record, your system may ask whether the app can use the microphone:
 
@@ -433,7 +432,9 @@ Things to know:
   macOS, Credential Manager on Windows, the Secret Service such as GNOME Keyring or
   KWallet on Linux); without a keychain they are stored unencrypted. If the keychain
   is locked or its entry is deleted, encrypted chats stop with an error until you
-  unlock it or log out. *Log out*
+  unlock it or log out; files that are already encrypted are never written back
+  unencrypted. A damaged keys file is set aside and new keys are made, and the
+  messages kept so far stay. *Log out*
   deletes that folder: the keys are gone and old encrypted messages can't be read
   here again. Logging in with another account also starts over.
 - **Photos, videos, voice messages and files can be sent** to encrypted one-to-one
@@ -443,6 +444,9 @@ Things to know:
   QuickTime videos go as videos (other video types, and audio files, go as files,
   since Messenger's apps only play those and voice messages). Stickers can't be sent
   yet.
+- Nothing is sent until the keys it used are saved, and a message that arrives is
+  confirmed to the server only once it is saved here. *Click to retry* on a message that
+  failed sends it under the same id, so nobody gets it twice.
 - **Photos, videos, voice messages, stickers and files that people send** in
   encrypted chats are downloaded and decrypted when they are shown or opened: photos
   and stickers appear in the chat, voice messages play in it, videos open in your

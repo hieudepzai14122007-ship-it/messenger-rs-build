@@ -26,7 +26,7 @@ pub const APP_NAME: &str = "Messenger Native";
 
 /// What the tray, a clicked notification or a second copy of the app ask the
 /// window to do.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum DesktopEvent {
     /// Bring the window back (from the tray, or minimized) and focus it.
     Show,
@@ -44,6 +44,23 @@ pub enum DesktopEvent {
     MarkAllRead,
     /// Quit for real, even when closing only hides the window.
     Quit,
+}
+
+/// Events are logged: a reply's text must not be.
+impl std::fmt::Debug for DesktopEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Show => f.write_str("Show"),
+            Self::OpenThread(thread) => f.debug_tuple("OpenThread").field(thread).finish(),
+            Self::Reply { thread, .. } => f
+                .debug_struct("Reply")
+                .field("thread", thread)
+                .finish_non_exhaustive(),
+            Self::ToggleNotifications => f.write_str("ToggleNotifications"),
+            Self::MarkAllRead => f.write_str("MarkAllRead"),
+            Self::Quit => f.write_str("Quit"),
+        }
+    }
 }
 
 /// Sends `DesktopEvent`s to the UI from any thread and wakes it up, even while
@@ -85,5 +102,21 @@ pub fn can_hide_window() -> bool {
     #[cfg(not(all(unix, not(target_os = "macos"))))]
     {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reply_is_logged_without_its_text() {
+        let reply = DesktopEvent::Reply {
+            thread: 7,
+            text: "see you at eight".into(),
+        };
+        let logged = format!("{reply:?}");
+        assert!(logged.contains("Reply") && logged.contains('7'), "{logged}");
+        assert!(!logged.contains("eight"), "{logged}");
     }
 }

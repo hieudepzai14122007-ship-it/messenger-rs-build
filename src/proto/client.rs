@@ -14,7 +14,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use tokio::sync::{mpsc, oneshot};
 
-use super::dgw::{PersistentStream, Socket, StreamInit};
+use super::dgw::{DgwError, PersistentStream, Socket, StreamInit};
 use super::lightspeed::parse_publish_payload;
 use super::socket::{
     AcceptMessageRequestTask, AddParticipantsTask, Counters, CreateGroupTask, CreatePollTask,
@@ -35,6 +35,12 @@ use crate::model::ThreadKey;
 
 /// How long to wait for the answer to a database sync step.
 const SYNC_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// MX `ErrFatalSocketSyncError`: connected, but the inbox did not sync. Trying
+/// again with the same sync state fails the same way until the page is loaded again.
+#[derive(Debug, thiserror::Error)]
+#[error("syncing the inbox (database 1)")]
+pub struct InboxSyncFailed;
 
 /// Values from the messages page that the socket session needs.
 #[derive(Debug, Clone, Default)]
@@ -321,7 +327,7 @@ impl Client {
         for (db, res) in futures_util::future::join_all(jobs).await {
             match res {
                 Ok(()) => tracing::debug!(db, "database synced"),
-                Err(e) if db == 1 => return Err(e.context("syncing the inbox (database 1)")),
+                Err(e) if db == 1 => return Err(e.context(InboxSyncFailed)),
                 Err(e) => tracing::warn!(db, error = %e, "database sync failed"),
             }
         }
@@ -382,7 +388,16 @@ impl Client {
                     .context("sending a sync query")?,
             }
 
-            let resp = match tokio::time::timeout(SYNC_RESPONSE_TIMEOUT, rx).await {
+            let answer = tokio::select! {
+                biased;
+                answer = tokio::time::timeout(SYNC_RESPONSE_TIMEOUT, rx) => answer,
+                // No answer can come any more; the reason may be a refused session.
+                reason = self.inner.socket.closed() => {
+                    self.inner.waiters.lock().unwrap().remove(&request_id);
+                    return Err(anyhow!(reason).context("waiting for the sync response"));
+                }
+            };
+            let resp = match answer {
                 Ok(Ok(r)) => r,
                 Ok(Err(_)) => bail!("sync response not received (connection reset)"),
                 Err(_) => {
@@ -949,8 +964,16 @@ impl Client {
         Ok(true)
     }
 
+    /// Close for good: this client cannot connect again (see [`Self::drop_connection`]).
     pub async fn disconnect(&self) {
         self.inner.socket.disconnect().await;
+    }
+
+    /// Close what a failed `connect` left open, so `connect` can be called
+    /// again. Returns why that connection ended.
+    pub async fn drop_connection(&self) -> DgwError {
+        self.inner.socket.force_reconnect();
+        self.inner.socket.closed().await
     }
 }
 
@@ -1198,12 +1221,20 @@ mod tests {
     }
 
     async fn gateway() -> Gateway {
+        gateway_closing(0).await
+    }
+
+    /// Closes the first `closing` connections before the WebSocket handshake.
+    async fn gateway_closing(closing: usize) -> Gateway {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}/ws/lightspeed", listener.local_addr().unwrap());
         let seen = Arc::new(StdMutex::new(Vec::new()));
         let (push, mut push_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let seen2 = seen.clone();
         tokio::spawn(async move {
+            for _ in 0..closing {
+                drop(listener.accept().await.unwrap());
+            }
             let (tcp, _) = listener.accept().await.unwrap();
             let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
             let mut persistent = std::collections::HashSet::new();
@@ -1303,16 +1334,68 @@ mod tests {
         .expect("no matching table")
     }
 
+    fn config() -> ClientConfig {
+        ClientConfig {
+            app_id: "2220391788200892".into(),
+            version_id: 99,
+            parent_thread_keys: vec![-1],
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_connects_after_a_failed_connect() {
+        let gw = gateway_closing(2).await;
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let client = Client::new(
+            Socket::new(options(&gw.url)),
+            config(),
+            SyncState::new(),
+            tx,
+        );
+        for _ in 0..2 {
+            assert!(timeout(WAIT, client.connect()).await.unwrap().is_err());
+            let reason = timeout(WAIT, client.drop_connection()).await.unwrap();
+            assert!(!matches!(reason, DgwError::Stopped), "{reason}");
+        }
+        timeout(WAIT, client.connect())
+            .await
+            .expect("connect timed out")
+            .expect("connect failed");
+        client.disconnect().await;
+    }
+
+    #[tokio::test]
+    async fn a_session_refused_while_connecting_is_told_apart() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/ws/lightspeed", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let _ = ws
+                .close(Some(tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                    code: 4003.into(),
+                    reason: "".into(),
+                }))
+                .await;
+            while ws.next().await.is_some() {}
+        });
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let client = Client::new(Socket::new(options(&url)), config(), SyncState::new(), tx);
+        assert!(timeout(WAIT, client.connect()).await.unwrap().is_err());
+        let reason = timeout(WAIT, client.drop_connection()).await.unwrap();
+        assert!(reason.is_unauthorized(), "{reason}");
+    }
+
     #[tokio::test]
     async fn full_session_against_a_fake_gateway() {
         let gw = gateway().await;
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let cfg = ClientConfig {
-            app_id: "2220391788200892".into(),
-            version_id: 99,
-            parent_thread_keys: vec![-1],
-        };
-        let client = Client::new(Socket::new(options(&gw.url)), cfg, SyncState::new(), tx);
+        let client = Client::new(
+            Socket::new(options(&gw.url)),
+            config(),
+            SyncState::new(),
+            tx,
+        );
         timeout(WAIT, client.connect())
             .await
             .expect("connect timed out")
