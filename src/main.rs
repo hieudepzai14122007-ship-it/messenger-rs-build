@@ -15,6 +15,7 @@ mod login_window;
 mod mentions;
 mod model;
 mod proto;
+mod report;
 mod spell;
 mod ui;
 mod update;
@@ -65,6 +66,7 @@ fn main() -> eframe::Result {
     }
 
     init_logging();
+    log_panics();
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         build = update::current_build(),
@@ -171,6 +173,19 @@ fn init_logging() {
             }
         }
     }
+}
+
+/// A crash leaves a trace in the log: where it was, never the panic's text,
+/// which can quote a message.
+fn log_panics() {
+    let usual = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Some(at) = info.location() {
+            let file = at.file().rsplit(['/', '\\']).next().unwrap_or_default();
+            tracing::error!(at = file, line = at.line(), "the app panicked");
+        }
+        usual(info);
+    }));
 }
 
 /// Opens the log file for appending; keeps one previous file when it grows past 5 MB.

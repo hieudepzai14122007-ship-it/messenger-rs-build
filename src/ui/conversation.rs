@@ -453,10 +453,9 @@ fn insert_at_cursor(ctx: &egui::Context, id: Id, text: &mut String, insert: &str
 
 /// Can this message be sent again elsewhere? Not before it is sent, not once
 /// unsent, and not when it is only a sticker or something else we cannot send.
-/// "Remove for you": a message Messenger has (not one still sending), in a
-/// chat that is not encrypted.
-fn can_remove_for_me(m: &ChatMessage, encrypted: bool) -> bool {
-    !encrypted && !m.pending && !m.failed
+/// "Remove for you": a message Messenger has (not one still sending).
+fn can_remove_for_me(m: &ChatMessage) -> bool {
+    !m.pending && !m.failed
 }
 
 fn can_forward(m: &ChatMessage) -> bool {
@@ -982,7 +981,9 @@ impl App {
         let key = thread.key;
         let members = if thread.is_group {
             // Who is an admin makes no difference here.
-            super::info::members(self.store.receipts(key), &[], 0)
+            super::info::members(self.store.receipts(key), &[], 0, |id| {
+                self.store.nickname(key, id)
+            })
         } else {
             Vec::new()
         };
@@ -1310,8 +1311,14 @@ impl App {
     }
 
     /// Ctrl+V with a picture (a screenshot, "Copy image" in a browser) sends it; so
-    /// does pasting copied files (as file:// links, or paths of photos/videos).
+    /// does pasting copied files (as file:// links, or paths of photos/videos, or
+    /// from Windows Explorer).
     fn paste_ui(&mut self, ui: &egui::Ui, key: ThreadKey) {
+        let empty_paste = ui.ctx().input(|i| {
+            let held = i.modifiers.command || i.modifiers.shift;
+            self.paste_watch
+                .empty_paste(&i.events, held, Instant::now())
+        });
         if self.voice.recording_in(key) || self.view(key).editing.is_some() {
             return;
         }
@@ -1341,6 +1348,9 @@ impl App {
                 _ => true,
             });
         });
+        if empty_paste {
+            files.extend(crate::desktop::clipboard::copied_files());
+        }
         for img in images {
             let [w, h] = img.resolution();
             let rgba: Vec<u8> = img
@@ -1379,6 +1389,12 @@ impl App {
                 "Unsend this message?",
                 "It will be removed for everyone in the chat. They may have seen it already.",
                 "Unsend",
+            ),
+            Removal::ForMe(_) if self.store.thread(key).is_some_and(|t| t.encrypted) => (
+                "Remove for you?",
+                "It will be removed on this computer only: this chat is end-to-end encrypted, \
+                 so your phone and the others in the chat still show it.",
+                "Remove",
             ),
             Removal::ForMe(_) => (
                 "Remove for you?",
@@ -1875,7 +1891,6 @@ impl App {
                 let row = MessageRow {
                     msg: m,
                     is_group: thread.is_group,
-                    encrypted: thread.encrypted,
                     first_in_group,
                     last_in_group,
                     now,
@@ -1892,6 +1907,7 @@ impl App {
                     my_reaction: my_reaction(m),
                     sender_picture: store.picture_of(thread.key, m.sender_id),
                     people: store.receipts(thread.key),
+                    nicknames: store.nicknames(thread.key),
                 };
                 let top = ui.cursor().top();
                 // Far outside the view and unchanged since it was last laid out: only
@@ -1941,7 +1957,8 @@ impl App {
                 ui.add_space(if last_in_group { 10.0 } else { 2.0 });
             }
             if let Some(last) = msgs.last() {
-                seen_line(ui, &p, last, store.receipts(key), thread.is_group);
+                let nickname = |id| store.nickname(key, id);
+                seen_line(ui, &p, last, store.receipts(key), nickname, thread.is_group);
             }
             if !typists.is_empty() {
                 typing_bubble(ui, &p, &typists, thread.is_group);
@@ -2248,8 +2265,6 @@ type Icon = fn(&egui::Painter, egui::Pos2, f32, Color32);
 struct MessageRow<'a> {
     msg: &'a ChatMessage,
     is_group: bool,
-    /// An encrypted chat: no "remove for you" there.
-    encrypted: bool,
     first_in_group: bool,
     last_in_group: bool,
     now: i64,
@@ -2270,6 +2285,7 @@ struct MessageRow<'a> {
     sender_picture: Option<&'a str>,
     /// The people of the chat, for the names of who voted in a poll.
     people: &'a [crate::model::ReadReceipt],
+    nicknames: Option<&'a std::collections::HashMap<i64, String>>,
 }
 
 impl MessageRow<'_> {
@@ -2515,7 +2531,7 @@ impl MessageRow<'_> {
                 ui.close();
             }
         }
-        if can_remove_for_me(m, self.encrypted) && ui.button("Remove for you").clicked() {
+        if can_remove_for_me(m) && ui.button("Remove for you").clicked() {
             action = Some(Action::AskRemoveForMe(m.id.clone()));
             ui.close();
         }
@@ -2949,10 +2965,11 @@ impl MessageRow<'_> {
             }
             if let (Some(poll), Some(card), Some(r)) = (&m.poll, &poll_card, tile_rects.last()) {
                 let name_of = |id: i64| {
-                    self.people
-                        .iter()
-                        .find(|p| p.user_id == id)
-                        .map_or_else(|| "Someone".to_string(), |p| p.name.clone())
+                    let person = || self.people.iter().find(|p| p.user_id == id);
+                    self.nicknames
+                        .and_then(|n| n.get(&id))
+                        .or_else(|| person().map(|p| &p.name))
+                        .map_or_else(|| "Someone".to_string(), Clone::clone)
                 };
                 let look = super::poll::Look {
                     me: self.me,
@@ -3170,11 +3187,12 @@ impl MessageRow<'_> {
 }
 
 /// "Seen" / "Seen by Ann, Bob" / "Sent" under our message when it is the last one.
-fn seen_line(
+fn seen_line<'a>(
     ui: &mut egui::Ui,
     p: &theme::Palette,
     last: &ChatMessage,
-    receipts: &[ReadReceipt],
+    receipts: &'a [ReadReceipt],
+    nickname: impl Fn(i64) -> Option<&'a str>,
     is_group: bool,
 ) {
     if !last.outgoing || last.pending || last.failed || last.unsent {
@@ -3184,12 +3202,14 @@ fn seen_line(
         .iter()
         .filter(|r| r.watermark_ms >= last.timestamp_ms)
         .collect();
-    let first_name = |r: &ReadReceipt| {
-        r.name
+    let first_name = |r: &ReadReceipt| match nickname(r.user_id) {
+        Some(nickname) => nickname.to_string(),
+        None => r
+            .name
             .split_whitespace()
             .last()
             .unwrap_or("Someone")
-            .to_string()
+            .to_string(),
     };
     let label = match seers.len() {
         0 => "Sent".to_string(),
@@ -3233,7 +3253,10 @@ fn seen_line(
         p.text_weak,
     );
     if !seers.is_empty() && is_group {
-        let all: Vec<String> = seers.iter().map(|r| r.name.clone()).collect();
+        let all: Vec<&str> = seers
+            .iter()
+            .map(|r| nickname(r.user_id).unwrap_or(&r.name))
+            .collect();
         resp.on_hover_text(format!("Seen by {}", all.join(", ")));
     }
     ui.add_space(4.0);
@@ -3269,9 +3292,14 @@ fn mention_popup(ui: &egui::Ui, field: Rect, list: &[Member], selected: usize) -
                     }
                     let c = pos2(rect.left() + 18.0, rect.center().y);
                     widgets::avatar(ui.painter(), c, 13.0, &m.name, m.id, m.picture.as_deref());
+                    // The mention is written with the real name.
+                    let name = match &m.nickname {
+                        Some(nickname) => format!("{} ({nickname})", m.name),
+                        None => m.name.clone(),
+                    };
                     let g = widgets::one_line(
                         ui,
-                        &m.name,
+                        &name,
                         FontId::proportional(14.0),
                         p.text,
                         width - 50.0,
@@ -3391,23 +3419,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn remove_for_you_is_for_sent_messages_in_chats_that_are_not_encrypted() {
+    fn remove_for_you_is_for_sent_messages() {
         let sent = ChatMessage {
             id: "mid.1".into(),
             ..Default::default()
         };
-        assert!(can_remove_for_me(&sent, false));
-        assert!(!can_remove_for_me(&sent, true));
+        assert!(can_remove_for_me(&sent));
         let pending = ChatMessage {
             pending: true,
             ..sent.clone()
         };
-        assert!(!can_remove_for_me(&pending, false));
+        assert!(!can_remove_for_me(&pending));
         let failed = ChatMessage {
             failed: true,
             ..sent.clone()
         };
-        assert!(!can_remove_for_me(&failed, false));
+        assert!(!can_remove_for_me(&failed));
         assert_eq!(Removal::ForMe("a".into()).id(), "a");
         assert_eq!(Removal::Everyone("b".into()).id(), "b");
     }

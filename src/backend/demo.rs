@@ -39,6 +39,11 @@ use crate::model::{
 const VOICE_CHAT: &str = "Nguyễn Thị Hằng";
 /// The chat that is a message request (someone who is not a friend).
 const REQUEST_CHAT: &str = "Kevin Tran";
+/// Nicknames: the chat, whose, and what they are called there.
+const NICKNAMES: &[(&str, &str, &str)] = &[
+    ("Sarah Johnson", "Sarah Johnson", "Sunny Sarah"),
+    ("Team Rust Hà Nội", "Đỗ Minh Tuấn", "Sếp Tuấn"),
+];
 /// The group with a poll in it.
 const POLL_CHAT: &str = "Team Rust Hà Nội";
 
@@ -896,6 +901,24 @@ impl Demo {
                         admins: t.admins.clone(),
                     });
                 }
+                for (chat, person, nickname) in NICKNAMES {
+                    let Some(t) = self.threads.iter().find(|t| t.summary.name == *chat) else {
+                        continue;
+                    };
+                    let member = t.people.iter().find(|(_, name)| name == person);
+                    let mut nicknames =
+                        vec![(member.map_or(MY_ID, |(id, _)| *id), nickname.to_string())];
+                    if t.summary.is_group {
+                        nicknames.push((MY_ID, "Newbie".into()));
+                    } else {
+                        // A real one-to-one chat goes by the person's id.
+                        nicknames.push((t.summary.key, nickname.to_string()));
+                    }
+                    self.emit(UiEvent::Nicknames {
+                        thread: t.summary.key,
+                        nicknames,
+                    });
+                }
                 self.emit(UiEvent::State(ConnState::Connecting));
                 self.after(Duration::from_millis(900), Action::Connected);
             }
@@ -1342,6 +1365,7 @@ impl Demo {
                 request: false,
                 read_watermark_ms: 0,
                 blocked: false,
+                real_name: None,
             },
             lang: Lang::En,
             people: vec![(person.id, person.name)],
@@ -1389,6 +1413,7 @@ impl Demo {
                 request: false,
                 read_watermark_ms: 0,
                 blocked: false,
+                real_name: None,
             },
             lang: Lang::En,
             people: people.into_iter().map(|p| (p.id, p.name)).collect(),
@@ -1449,6 +1474,7 @@ impl Demo {
                     request: false,
                     read_watermark_ms: 0,
                     blocked: false,
+                    real_name: None,
                 },
                 lang: spec.lang,
                 people,

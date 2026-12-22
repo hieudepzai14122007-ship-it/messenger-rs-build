@@ -73,6 +73,8 @@ fn add_link(links: &mut Vec<(String, String)>, title: &str, url: &str) {
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Member {
     pub name: String,
+    /// What they are called in this chat, when that is not their name.
+    pub nickname: Option<String>,
     pub id: i64,
     pub picture: Option<String>,
     pub admin: bool,
@@ -80,7 +82,12 @@ pub(super) struct Member {
 
 /// The people in a chat: us first (id 0), then the others by name. `admins`
 /// are user ids, and `me` is ours.
-pub(super) fn members(receipts: &[ReadReceipt], admins: &[i64], me: i64) -> Vec<Member> {
+pub(super) fn members<'a>(
+    receipts: &[ReadReceipt],
+    admins: &[i64],
+    me: i64,
+    nickname: impl Fn(i64) -> Option<&'a str>,
+) -> Vec<Member> {
     let mut people: Vec<Member> = receipts
         .iter()
         .map(|r| {
@@ -91,17 +98,19 @@ pub(super) fn members(receipts: &[ReadReceipt], admins: &[i64], me: i64) -> Vec<
             };
             Member {
                 name,
+                nickname: nickname(r.user_id).map(Into::into),
                 id: r.user_id,
                 picture: r.picture_url.clone(),
                 admin: admins.contains(&r.user_id),
             }
         })
         .collect();
-    people.sort_by_key(|m| text::fold(&m.name));
+    people.sort_by_key(|m| text::fold(m.nickname.as_ref().unwrap_or(&m.name)));
     people.insert(
         0,
         Member {
             name: "You".to_string(),
+            nickname: nickname(me).filter(|_| me != 0).map(Into::into),
             id: 0,
             picture: None,
             admin: me != 0 && admins.contains(&me),
@@ -160,7 +169,15 @@ impl App {
         let me = self.store.me.as_ref().map_or(0, |(id, _)| *id);
         let members = thread
             .is_group
-            .then(|| members(self.store.receipts(key), self.store.admins(key), me))
+            .then(|| {
+                let nickname = |id| self.store.nickname(key, id);
+                members(
+                    self.store.receipts(key),
+                    self.store.admins(key),
+                    me,
+                    nickname,
+                )
+            })
             .filter(|m| m.len() > 1 || manage);
         // Only admins may add or remove others.
         let admin = manage && members.as_ref().is_some_and(|m| m[0].admin);
@@ -248,6 +265,9 @@ impl App {
                                 {
                                     click = Some(Click::StartRename);
                                 }
+                            }
+                            if let Some(name) = &thread.real_name {
+                                ui.label(RichText::new(name).color(p.text_weak));
                             }
                             let kind = if thread.encrypted {
                                 "End-to-end encrypted"
@@ -790,9 +810,21 @@ fn member_row(
     let c = pos2(rect.left() + 14.0, rect.center().y);
     widgets::avatar(ui.painter(), c, 14.0, name, seed, member.picture.as_deref());
     let left = c.x + 22.0;
-    let galley = widgets::one_line(ui, name, FontId::proportional(14.0), p.text, right - left);
-    let y = rect.center().y - galley.size().y / 2.0;
+    let title = member.nickname.as_deref().unwrap_or(name);
+    let galley = widgets::one_line(ui, title, FontId::proportional(14.0), p.text, right - left);
+    let height = galley.size().y;
+    // Their own name under a nickname.
+    let under = member.nickname.is_some().then(|| {
+        let font = FontId::proportional(11.5);
+        widgets::one_line(ui, name, font, p.text_weak, right - left)
+    });
+    let total = height + under.as_ref().map_or(0.0, |g| g.size().y);
+    let y = rect.center().y - total / 2.0;
     ui.painter().galley(pos2(left, y), galley, p.text);
+    if let Some(under) = under {
+        ui.painter()
+            .galley(pos2(left, y + height), under, p.text_weak);
+    }
     click
 }
 
@@ -890,14 +922,17 @@ mod tests {
             picture_url: None,
         };
         let names = |rs: &[ReadReceipt]| -> Vec<String> {
-            members(rs, &[], 100).into_iter().map(|m| m.name).collect()
+            members(rs, &[], 100, |_| None)
+                .into_iter()
+                .map(|m| m.name)
+                .collect()
         };
         assert_eq!(
             names(&[r(1, "Zoe"), r(2, "Ánh"), r(3, "")]),
             ["You", "Ánh", "Someone", "Zoe"]
         );
         assert_eq!(
-            members(&[r(7, "Zoe")], &[], 100)
+            members(&[r(7, "Zoe")], &[], 100, |_| None)
                 .iter()
                 .map(|m| (m.name.as_str(), m.id))
                 .collect::<Vec<_>>(),
@@ -905,8 +940,26 @@ mod tests {
         );
         assert_eq!(names(&[]), ["You"]);
 
+        // Listed by nickname, with their own name kept.
+        let nickname = |id| [(1, "Boss"), (100, "Chief")].iter().find(|x| x.0 == id);
+        let shown: Vec<(String, Option<String>)> =
+            members(&[r(2, "Cat"), r(1, "Zoe")], &[], 100, |id| {
+                nickname(id).map(|x| x.1)
+            })
+            .into_iter()
+            .map(|m| (m.name, m.nickname))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("You".into(), Some("Chief".into())),
+                ("Zoe".into(), Some("Boss".into())),
+                ("Cat".into(), None),
+            ]
+        );
+
         let admins = |admins: &[i64], me| -> Vec<bool> {
-            members(&[r(7, "Zoe"), r(8, "Ann")], admins, me)
+            members(&[r(7, "Zoe"), r(8, "Ann")], admins, me, |_| None)
                 .iter()
                 .map(|m| m.admin)
                 .collect()

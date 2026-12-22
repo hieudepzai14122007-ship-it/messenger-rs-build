@@ -93,7 +93,7 @@ pub(super) enum Update {
     /// The kept messages of every encrypted chat, read from disk; `generation`
     /// is the files' generation at that time (see `store::e2ee_generation`).
     History {
-        chats: Vec<(ThreadKey, Vec<ChatMessage>)>,
+        chats: Vec<(ThreadKey, KeptChat)>,
         generation: u64,
     },
     Event(Box<Event>),
@@ -263,6 +263,39 @@ impl Drop for CloseOnDrop {
     }
 }
 
+/// What is kept on disk of an encrypted chat.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(super) struct KeptChat {
+    messages: Vec<ChatMessage>,
+    /// Ids of the messages removed for us only.
+    #[serde(default)]
+    removed: Vec<String>,
+}
+
+impl KeptChat {
+    /// Only the list of messages unless some were removed: that is what every
+    /// build reads.
+    fn to_json(&self) -> serde_json::Result<String> {
+        if self.removed.is_empty() {
+            serde_json::to_string(&self.messages)
+        } else {
+            serde_json::to_string(self)
+        }
+    }
+
+    fn from_json(json: &str) -> serde_json::Result<Self> {
+        if json.trim_start().starts_with('[') {
+            let messages = serde_json::from_str(json)?;
+            Ok(Self {
+                messages,
+                removed: Vec::new(),
+            })
+        } else {
+            serde_json::from_str(json)
+        }
+    }
+}
+
 /// Encrypted chats changed in memory and not yet written to disk.
 #[derive(Default)]
 pub(super) struct Kept {
@@ -327,17 +360,18 @@ impl Kept {
 fn write_chats(
     unwritten: &Mutex<Unwritten>,
     number: u64,
-    chats: Vec<(ThreadKey, Vec<ChatMessage>)>,
+    chats: Vec<(ThreadKey, KeptChat)>,
     save: impl Fn(ThreadKey, &str) -> anyhow::Result<()>,
     delete: impl Fn(ThreadKey) -> anyhow::Result<()>,
 ) -> bool {
     let lock = || unwritten.lock().expect("unwritten chats lock");
-    for (thread, messages) in chats {
+    for (thread, chat) in chats {
         // Deleted since.
         if !lock().chats.contains_key(&thread) {
             continue;
         }
-        let saved = serde_json::to_string(&messages)
+        let saved = chat
+            .to_json()
             .map_err(anyhow::Error::from)
             .and_then(|json| save(thread, &json));
         let result = saved.and_then(|()| {
@@ -437,7 +471,7 @@ fn read_device(json: &str, fbid: &str) -> Result<Stored, StoreError> {
 /// The device store for `fbid` (new keys if there is none, it is damaged, or
 /// it belongs to another account) and the kept messages. Returns the files' generation too.
 #[allow(clippy::type_complexity)]
-fn open(fbid: &str) -> anyhow::Result<(DeviceStore, Vec<(ThreadKey, Vec<ChatMessage>)>, u64)> {
+fn open(fbid: &str) -> anyhow::Result<(DeviceStore, Vec<(ThreadKey, KeptChat)>, u64)> {
     let stored = store::load_e2ee_device()?
         .map(|json| read_device(&json, fbid))
         .transpose()?;
@@ -462,8 +496,8 @@ fn open(fbid: &str) -> anyhow::Result<(DeviceStore, Vec<(ThreadKey, Vec<ChatMess
     let generation = store::e2ee_generation();
     let mut history = Vec::new();
     for (thread, json) in store::load_e2ee_history()? {
-        match serde_json::from_str::<Vec<ChatMessage>>(&json) {
-            Ok(msgs) => history.push((thread, msgs)),
+        match KeptChat::from_json(&json) {
+            Ok(chat) => history.push((thread, chat)),
             Err(e) => tracing::warn!(thread, error = %e, "unreadable kept messages"),
         }
     }
@@ -1263,8 +1297,17 @@ impl Backend {
             }
             Update::History { chats, generation } => {
                 let mut events = Vec::new();
-                for (thread, msgs) in chats {
-                    let added = self.mapper.add_kept(thread, msgs);
+                for (thread, chat) in chats {
+                    // Removed before the kept messages were loaded.
+                    if chat.messages.iter().any(|m| {
+                        self.mapper.is_removed(thread, &m.id) && !chat.removed.contains(&m.id)
+                    }) {
+                        self.kept.dirty.insert(thread);
+                    }
+                    for id in self.mapper.add_removed(thread, chat.removed) {
+                        events.push(UiEvent::MessageRemoved { thread, id });
+                    }
+                    let added = self.mapper.add_kept(thread, chat.messages);
                     if !added.is_empty() {
                         events.push(UiEvent::MessagesUpserted {
                             thread,
@@ -1482,9 +1525,15 @@ impl Backend {
         }
         // Copy the messages here; turning them into JSON (whole chats, which can be
         // long) happens off the backend loop.
-        let chats: Vec<(ThreadKey, Vec<ChatMessage>)> = chats
+        let chats: Vec<(ThreadKey, KeptChat)> = chats
             .into_iter()
-            .map(|thread| (thread, self.mapper.messages_of(thread)))
+            .map(|thread| {
+                let chat = KeptChat {
+                    messages: self.mapper.messages_of(thread),
+                    removed: self.mapper.removed_of(thread),
+                };
+                (thread, chat)
+            })
             .collect();
         let unwritten = self.kept.unwritten.clone();
         let previous = self.kept.last_write.take();
@@ -2142,6 +2191,25 @@ mod tests {
         assert_eq!(old[0].text, "t");
     }
 
+    #[test]
+    fn removed_messages_are_kept_with_the_chat() {
+        let mut chat = KeptChat {
+            messages: vec![ChatMessage {
+                id: "a".into(),
+                ..Default::default()
+            }],
+            removed: Vec::new(),
+        };
+        // Without removals: the plain list older builds wrote and read.
+        let json = chat.to_json().unwrap();
+        assert!(json.starts_with('['));
+        assert_eq!(KeptChat::from_json(&json).unwrap(), chat);
+        chat.removed = vec!["b".into()];
+        let json = chat.to_json().unwrap();
+        assert_eq!(KeptChat::from_json(&json).unwrap(), chat);
+        assert!(KeptChat::from_json("[{").is_err());
+    }
+
     fn device_file() -> Arc<DeviceFile> {
         let store = DeviceStore::new("1", DeviceKeys::generate());
         Arc::new(DeviceFile::new(Arc::new(Mutex::new(store)), 0))
@@ -2178,7 +2246,10 @@ mod tests {
     fn a_chat_that_could_not_be_written_is_written_again() {
         let mut kept = Kept::default();
         let none = |_| -> anyhow::Result<()> { panic!("nothing was deleted") };
-        let with = |chats: Vec<ThreadKey>| chats.into_iter().map(|t| (t, Vec::new())).collect();
+        let with = |chats: Vec<ThreadKey>| {
+            let empty = |t| (t, KeptChat::default());
+            chats.into_iter().map(empty).collect()
+        };
         kept.dirty.extend([1, 2]);
         let (n, chats) = kept.start_write();
         let ok = write_chats(
@@ -2219,7 +2290,7 @@ mod tests {
         kept.dirty.extend([1]);
         let (n, _) = kept.start_write();
         kept.forget(1);
-        let chats = vec![(1, Vec::new())];
+        let chats = vec![(1, KeptChat::default())];
         let refuse = |_, _: &str| -> anyhow::Result<()> { panic!("it was deleted") };
         assert!(write_chats(
             &kept.unwritten,

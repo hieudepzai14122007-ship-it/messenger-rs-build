@@ -29,6 +29,14 @@ pub fn matches(t: &ThreadSummary, filter: ChatFilter) -> bool {
     }
 }
 
+/// Whether the name shown or the person's own name contains `query` (folded).
+pub fn name_matches(t: &ThreadSummary, query: &str) -> bool {
+    [Some(&t.name), t.real_name.as_ref()]
+        .into_iter()
+        .flatten()
+        .any(|n| super::text::fold(n).contains(query))
+}
+
 /// The chats to list: `sorted` (newest first) filtered, with the pinned ones on top
 /// in pin order (not among requests).
 pub fn visible<'a>(
@@ -39,7 +47,7 @@ pub fn visible<'a>(
     let shown = |k: ThreadKey| {
         thread(k).is_some_and(|t| {
             (matches(t, want.filter) || (want.keep == Some(k) && !t.request))
-                && (want.query.is_empty() || super::text::fold(&t.name).contains(want.query))
+                && (want.query.is_empty() || name_matches(t, want.query))
         })
     };
     let pins: &[ThreadKey] = if want.filter == ChatFilter::Requests {
@@ -95,6 +103,7 @@ mod tests {
             request,
             read_watermark_ms: 0,
             blocked: false,
+            real_name: None,
         }
     }
 

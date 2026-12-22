@@ -171,7 +171,7 @@ impl App {
                 .filter(|k| {
                     self.store
                         .thread(*k)
-                        .is_some_and(|t| text::fold(&t.name).contains(&query))
+                        .is_some_and(|t| super::list_filter::name_matches(t, &query))
                 })
                 .take(MAX_CHATS)
                 .collect()

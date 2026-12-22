@@ -111,6 +111,8 @@ impl App {
                         self.background_section(ui, &p);
                         ui.add_space(14.0);
                         self.updates_section(ui, &p);
+                        ui.add_space(14.0);
+                        self.help_section(ui, &p);
                     });
                 ui.add_space(16.0);
                 // One button high: it would take all the height the dialog had before,
@@ -220,7 +222,7 @@ impl App {
     }
 
     /// The connection's colour and words, as the status bar used to show them.
-    fn connection_label(&self, p: &theme::Palette) -> (Color32, String) {
+    pub(super) fn connection_label(&self, p: &theme::Palette) -> (Color32, String) {
         if self.backend_gone {
             return (p.error, "The app stopped working: see the log file".into());
         }
@@ -384,6 +386,18 @@ impl App {
             },
             p.text_weak,
         );
+    }
+
+    fn help_section(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
+        section(ui, "Help", p.text);
+        if ui
+            .button("Report a problem…")
+            .on_hover_text("See recent errors and app details, to copy or save.")
+            .clicked()
+        {
+            self.desktop.settings_open = false;
+            self.open_report(ui.ctx());
+        }
     }
 
     /// Which build runs; checking for, downloading and installing a newer one.

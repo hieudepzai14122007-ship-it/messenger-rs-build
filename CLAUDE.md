@@ -53,6 +53,9 @@ Most files open with a `//!` comment that says what they do, so
   steps that fill them, and `dgw/` is the realtime socket.
 - `src/e2ee/client.rs`: sending, receiving, group sends and retry receipts.
   `signal/` holds the ratchet and sender keys, `binary/` the node codec and `Jid`.
+- `src/report.rs`: the text of "Report a problem". It keeps only what it knows to be
+  harmless: a new log field shows as `<…>` there until it is added to `FIELDS`. Add one
+  only if it can never hold a name, a message, an id, a link or a path.
 - `src/ui/desktop.rs`: notifications, tray and badge, run from `App::logic`, which eframe
   calls even while the window is hidden. The platform code is in `src/desktop/`.
 - `docs/DGW.md` and `docs/HTTP.md`: protocol notes. `docs/INTERFACES.md` is the plan for

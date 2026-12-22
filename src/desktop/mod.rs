@@ -9,6 +9,7 @@
 
 pub mod autostart;
 pub mod badge;
+pub mod clipboard;
 pub mod icon;
 pub mod instance;
 pub mod notify;

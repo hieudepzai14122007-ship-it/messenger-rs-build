@@ -229,6 +229,12 @@ pub struct Mapper {
     receipts: HashMap<ThreadKey, HashMap<i64, i64>>,
     /// The admins of each group, us included.
     admins: HashMap<ThreadKey, HashSet<i64>>,
+    /// The nicknames people have in each chat, us included.
+    nicknames: HashMap<ThreadKey, HashMap<i64, String>>,
+    /// Messages of encrypted chats removed for us only, by id. Messenger has no
+    /// such request for them in what is ported, so this computer remembers:
+    /// the backup or a message sent again must not bring them back.
+    removed: HashMap<ThreadKey, HashSet<String>>,
     /// People whose name was already asked for (asked once per session).
     asked_contacts: HashSet<i64>,
     /// "Hybrid" chats: an encrypted chat that the chat list also names by a
@@ -290,6 +296,10 @@ pub struct Snapshot {
     drafts: HashMap<ThreadKey, String>,
     #[serde(default)]
     admins: HashMap<ThreadKey, HashSet<i64>>,
+    #[serde(default)]
+    nicknames: HashMap<ThreadKey, HashMap<i64, String>>,
+    #[serde(default)]
+    removed: HashMap<ThreadKey, HashSet<String>>,
 }
 
 impl Snapshot {
@@ -382,6 +392,13 @@ impl Mapper {
                 .filter(|(k, a)| keys.contains(k) && !a.is_empty())
                 .map(|(k, a)| (*k, a.clone()))
                 .collect(),
+            nicknames: self
+                .nicknames
+                .iter()
+                .filter(|(k, n)| keys.contains(k) && !n.is_empty())
+                .map(|(k, n)| (*k, n.clone()))
+                .collect(),
+            removed: self.removed.clone(),
         }
     }
 
@@ -395,6 +412,8 @@ impl Mapper {
         m.contacts = s.contacts;
         m.receipts = s.receipts;
         m.admins = s.admins;
+        m.nicknames = s.nicknames;
+        m.removed = s.removed;
         m.hybrid = s.hybrid;
         m.wa_types = s.wa_types;
         m.has_more_before = s.has_more_before;
@@ -447,6 +466,9 @@ impl Mapper {
         let mut keys: Vec<ThreadKey> = m.admins.keys().copied().collect();
         keys.sort_unstable();
         events.extend(keys.into_iter().map(|thread| m.admins_of(thread)));
+        let mut keys: Vec<ThreadKey> = m.nicknames.keys().copied().collect();
+        keys.sort_unstable();
+        events.extend(keys.into_iter().map(|thread| m.nicknames_of(thread)));
         Some((m, events))
     }
 
@@ -802,6 +824,9 @@ impl Mapper {
                 into.entry(id).or_insert(m);
             }
         }
+        if let Some(ids) = self.removed.remove(&fb) {
+            self.removed.entry(own).or_default().extend(ids);
+        }
         if let Some(draft) = self.drafts.remove(&fb) {
             self.drafts.entry(own).or_insert(draft);
         }
@@ -883,6 +908,7 @@ impl Mapper {
             request: t.folder == FOLDER_PENDING,
             read_watermark_ms,
             blocked: one_to_one && t.blocked.unwrap_or(was_blocked),
+            real_name: None,
         };
         self.threads.insert(
             key,
@@ -988,6 +1014,7 @@ impl Mapper {
         let mut gone: HashSet<ThreadKey> = HashSet::new();
         let mut changed_receipts: HashSet<ThreadKey> = HashSet::new();
         let mut changed_admins: HashSet<ThreadKey> = HashSet::new();
+        let mut changed_nicknames: HashSet<ThreadKey> = HashSet::new();
 
         // 1. Contacts first: threads and messages below use their names.
         let mut new_contacts = Vec::new();
@@ -1261,6 +1288,9 @@ impl Mapper {
         for p in &t.ls_add_participant_id_to_group_thread {
             if self.set_admin(p.thread_key, p.contact_id, p.is_admin) {
                 changed_admins.insert(p.thread_key);
+            }
+            if self.set_nickname(p.thread_key, p.contact_id, &p.nickname) {
+                changed_nicknames.insert(p.thread_key);
             }
             if p.contact_id == self.me {
                 continue;
@@ -1800,6 +1830,10 @@ impl Mapper {
         for thread in changed_admins {
             events.push(self.admins_of(thread));
         }
+        changed_nicknames.retain(|key| self.threads.contains_key(key));
+        for thread in changed_nicknames {
+            events.push(self.nicknames_of(thread));
+        }
         self.drop_spam(&mut events);
         self.trim();
         events
@@ -1818,9 +1852,13 @@ impl Mapper {
             self.wa_types.insert(thread, ty);
         }
         let kept = encrypted.and_then(|_| self.messages.remove(&thread));
+        let removed = self.removed.remove(&thread);
         let ev = self.remove_thread(thread);
         if let Some(kept) = kept {
             self.messages.insert(thread, kept);
+        }
+        if let Some(removed) = removed {
+            self.removed.insert(thread, removed);
         }
         ev
     }
@@ -1903,6 +1941,7 @@ impl Mapper {
             }
             self.receipts.remove(key);
             self.admins.remove(key);
+            self.nicknames.remove(key);
         }
         let spam = &self.spam;
         events.retain_mut(|e| match e {
@@ -1911,6 +1950,7 @@ impl Mapper {
             | UiEvent::OlderLoaded { thread, .. }
             | UiEvent::Typing { thread, .. }
             | UiEvent::GroupAdmins { thread, .. }
+            | UiEvent::Nicknames { thread, .. }
             | UiEvent::ReadReceipts { thread, .. } => !spam.contains(thread),
             UiEvent::ThreadsUpserted(list) => {
                 list.retain(|t| !spam.contains(&t.key));
@@ -1941,6 +1981,33 @@ impl Mapper {
             .collect();
         admins.sort_unstable();
         UiEvent::GroupAdmins { thread, admins }
+    }
+
+    /// What someone is called in a chat (MX `wrapChatMember`: the member row
+    /// says, an empty one means none). True if it changed.
+    fn set_nickname(&mut self, thread: ThreadKey, user: i64, nickname: &str) -> bool {
+        let nickname = nickname.trim();
+        if nickname.is_empty() {
+            return self
+                .nicknames
+                .get_mut(&thread)
+                .is_some_and(|n| n.remove(&user).is_some());
+        }
+        let names = self.nicknames.entry(thread).or_default();
+        names.insert(user, nickname.to_string()).as_deref() != Some(nickname)
+    }
+
+    /// The nicknames of a chat, for the UI.
+    fn nicknames_of(&self, thread: ThreadKey) -> UiEvent {
+        let mut nicknames: Vec<(i64, String)> = self
+            .nicknames
+            .get(&thread)
+            .into_iter()
+            .flatten()
+            .map(|(id, n)| (*id, n.clone()))
+            .collect();
+        nicknames.sort_unstable();
+        UiEvent::Nicknames { thread, nicknames }
     }
 
     /// The other people of a chat, with their names and read positions (0 for
@@ -2085,13 +2152,46 @@ impl Mapper {
         out
     }
 
+    /// Whether this message of an encrypted chat was removed for us.
+    pub fn is_removed(&self, thread: ThreadKey, id: &str) -> bool {
+        self.removed.get(&thread).is_some_and(|r| r.contains(id))
+    }
+
+    /// The messages of an encrypted chat removed for us, sorted (to keep on disk).
+    pub fn removed_of(&self, thread: ThreadKey) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .removed
+            .get(&thread)
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Remember that these messages were removed for us, and drop the ones we
+    /// have (an older cache can still hold them). Returns those dropped.
+    pub fn add_removed(&mut self, thread: ThreadKey, ids: Vec<String>) -> Vec<String> {
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let mut dropped = Vec::new();
+        if let Some(msgs) = self.messages.get_mut(&thread) {
+            dropped.extend(ids.iter().filter(|id| msgs.remove(*id).is_some()).cloned());
+        }
+        self.removed.entry(thread).or_default().extend(ids);
+        dropped
+    }
+
     /// Add messages kept on disk, without replacing copies that arrived since.
     /// Returns the ones added.
     pub fn add_kept(&mut self, thread: ThreadKey, kept: Vec<ChatMessage>) -> Vec<ChatMessage> {
         let msgs = self.messages.entry(thread).or_default();
+        let removed = self.removed.get(&thread);
         let mut added = Vec::new();
         for mut m in kept {
-            if msgs.contains_key(&m.id) {
+            if msgs.contains_key(&m.id) || removed.is_some_and(|r| r.contains(&m.id)) {
                 continue;
             }
             m.thread = thread;
@@ -2114,6 +2214,9 @@ impl Mapper {
     /// chat up to date (creating it if the chat list does not have it yet).
     pub fn put_encrypted(&mut self, mut msg: ChatMessage, is_group: bool) -> Vec<UiEvent> {
         let thread = msg.thread;
+        if self.is_removed(thread, &msg.id) {
+            return Vec::new();
+        }
         msg.sender_name = self.person_name(msg.sender_id);
         // People @mentioned arrive as "@<id>": write their names.
         crate::mentions::name(&mut msg.text, &mut msg.mentions, |id| {
@@ -2160,6 +2263,7 @@ impl Mapper {
                 request: false,
                 read_watermark_ms: 0,
                 blocked: false,
+                real_name: None,
             },
             own_name: String::new(),
             read_watermark_ms: 0,
@@ -2522,8 +2626,10 @@ impl Mapper {
     /// key is still this encrypted chat.)
     pub fn remove_thread(&mut self, thread: ThreadKey) -> Option<UiEvent> {
         self.messages.remove(&thread);
+        self.removed.remove(&thread);
         self.receipts.remove(&thread);
         self.admins.remove(&thread);
+        self.nicknames.remove(&thread);
         self.drafts.remove(&thread);
         self.stale.remove(&thread);
         self.refreshing.remove(&thread);
@@ -2555,6 +2661,7 @@ impl Mapper {
                 request: false,
                 read_watermark_ms: 0,
                 blocked: false,
+                real_name: None,
             },
             own_name: String::new(),
             read_watermark_ms: now_ms,
@@ -2604,6 +2711,7 @@ impl Mapper {
                 request: false,
                 read_watermark_ms: 0,
                 blocked: false,
+                real_name: None,
             },
             own_name: name,
             read_watermark_ms: now_ms,
@@ -2898,6 +3006,40 @@ mod tests {
         t.ls_upsert_message.clear();
         m.apply(&t);
         assert_eq!(m.message(GROUP, "mid.1").unwrap().attachments.len(), 2);
+    }
+
+    #[test]
+    fn a_message_removed_here_never_comes_back() {
+        let mut m = Mapper::new(ME);
+        m.put_encrypted(encrypted("a", BOB, "one", 10), false);
+        m.put_encrypted(encrypted("b", BOB, "two", 20), false);
+        m.remove_for_me(BOB, "b").unwrap();
+        assert!(m.add_removed(BOB, vec!["b".into()]).is_empty());
+        assert_eq!(m.thread(BOB).unwrap().snippet, "one");
+
+        // Sent again, in the kept messages, or changed later.
+        assert!(
+            m.put_encrypted(encrypted("b", BOB, "two", 20), false)
+                .is_empty()
+        );
+        let kept = vec![encrypted("b", BOB, "two", 20), encrypted("c", BOB, "0", 5)];
+        let added = m.add_kept(BOB, kept);
+        assert_eq!(added.len(), 1);
+        assert!(m.set_reaction_of(BOB, "b", BOB, "👍").is_none());
+        assert_eq!(m.removed_of(BOB), ["b"]);
+
+        // The cache remembers it, and an older cache that has the message
+        // loses it once the kept messages are read.
+        let (back, _) = Mapper::from_snapshot(m.snapshot()).unwrap();
+        assert!(back.is_removed(BOB, "b") && back.message(BOB, "b").is_none());
+        let mut old = Mapper::new(ME);
+        old.put_encrypted(encrypted("b", BOB, "two", 20), false);
+        assert_eq!(old.add_removed(BOB, vec!["b".into(), "x".into()]), ["b"]);
+        assert!(old.message(BOB, "b").is_none());
+
+        // A deleted chat starts over.
+        m.remove_thread(BOB);
+        assert!(!m.is_removed(BOB, "b"));
     }
 
     #[test]
@@ -4217,6 +4359,43 @@ mod tests {
         // A new message makes it unread again.
         m.apply(&row(300));
         assert!(m.thread(BOB).unwrap().unread);
+    }
+
+    #[test]
+    fn nicknames_follow_the_server_and_survive_a_restart() {
+        fn nicknames(events: &[UiEvent]) -> Option<Vec<(i64, String)>> {
+            events.iter().rev().find_map(|e| match e {
+                UiEvent::Nicknames {
+                    thread: GROUP,
+                    nicknames,
+                } => Some(nicknames.clone()),
+                _ => None,
+            })
+        }
+        let member = |user, nickname: &str| LsAddParticipantIdToGroupThread {
+            thread_key: GROUP,
+            contact_id: user,
+            nickname: nickname.into(),
+            ..Default::default()
+        };
+        let mut m = Mapper::new(ME);
+        let mut t = thread(GROUP, ThreadType::GROUP_THREAD, "Team", 10, 10);
+        t.ls_add_participant_id_to_group_thread
+            .extend([member(ME, "Chief"), member(BOB, "Bobby")]);
+        let both = vec![(ME, "Chief".to_string()), (BOB, "Bobby".to_string())];
+        let mut both_sorted = both.clone();
+        both_sorted.sort_unstable();
+        assert_eq!(nicknames(&m.apply(&t)), Some(both_sorted.clone()));
+        assert_eq!(nicknames(&m.apply(&t)), None, "nothing new");
+
+        let (mut m, events) = Mapper::from_snapshot(m.snapshot()).unwrap();
+        assert_eq!(nicknames(&events), Some(both_sorted));
+
+        // An empty one takes it away.
+        let mut t = LsTable::default();
+        t.ls_add_participant_id_to_group_thread
+            .push(member(BOB, ""));
+        assert_eq!(nicknames(&m.apply(&t)), Some(vec![(ME, "Chief".into())]));
     }
 
     #[test]

@@ -36,6 +36,10 @@ pub struct ThreadSummary {
     /// other.
     #[serde(default)]
     pub blocked: bool,
+    /// One-to-one chats: the other person's own name when `name` is the
+    /// nickname they have in this chat (set by the UI only).
+    #[serde(skip)]
+    pub real_name: Option<String>,
 }
 
 impl ThreadSummary {
@@ -689,6 +693,13 @@ pub enum UiEvent {
     GroupAdmins {
         thread: ThreadKey,
         admins: Vec<i64>,
+    },
+    /// The nicknames people have in a chat, ours included: user id and
+    /// nickname (all of them, replacing what the UI had). Every other event
+    /// gives people's own names.
+    Nicknames {
+        thread: ThreadKey,
+        nicknames: Vec<(i64, String)>,
     },
     /// Encrypted chats started, stopped or failed.
     Encryption(EncryptionState),

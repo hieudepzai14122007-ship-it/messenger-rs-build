@@ -304,6 +304,11 @@ allowed for the app.
 - **Text size:** *Settings → Appearance* has sizes from 90% to 150%, for the text
   and everything around it. Ctrl + and Ctrl - (⌘ on macOS) change it too, and
   Ctrl 0 goes back to 100%. The app remembers it.
+- **Nicknames:** the nicknames set in a chat show on its messages, replies,
+  reactions, *Seen by* and notifications, and as the title of a one-to-one chat.
+  Everyone's own name is under the nickname in the chat details, and the search
+  finds both. A mention (`@`) is written with the own name. Setting or changing a
+  nickname is not possible from the app yet: do it on your phone.
 
 ### Keyboard shortcuts
 
@@ -334,8 +339,8 @@ Hover over a message to see three buttons next to it: **react**, **reply** and
 - **Paste images:** Ctrl+V (⌘V on macOS) in a chat sends a copied picture, such as
   a screenshot or *Copy image* from a browser, as a photo (saved as PNG first).
   Copied files from a file manager are sent too when the clipboard has them as
-  file links or paths (most Linux file managers do). Windows Explorer copies files
-  in a way the app cannot read yet: drag them onto the chat instead.
+  file links or paths (most Linux file managers do), and so are files copied in
+  Windows Explorer.
 - **Seen and typing:** under your last message the app shows *Sent*, *Seen*, or in
   a group *Seen by …* with the readers' avatars. The others see that you read a
   message as soon as it shows in the chat you are looking at; not while the window
@@ -354,7 +359,9 @@ Hover over a message to see three buttons next to it: **react**, **reply** and
 - **Unsend:** *More → Unsend* removes your message for everyone after you confirm.
   The chat shows *You unsent a message* in its place.
 - **Remove for you:** *More → Remove for you*, on anyone's message, removes it
-  from your chat after you confirm; the others still see it. Not offered in encrypted chats yet.
+  from your chat after you confirm; the others still see it. In an encrypted chat
+  it goes from this computer only, and stays away when older messages are restored
+  or the app restarts: your phone still shows it.
 - **Polls:** in a group, the chart button next to the microphone opens *Create a
   poll*: a question and two options or more (Enter moves to the next field). A
   poll shows as a card with each option's votes; click an option to vote for it,
@@ -482,6 +489,13 @@ Things to know:
   app retries in the background (*Retry now* in *Settings* also retries it).
 
 ## Logs
+
+If something goes wrong, *Settings → Help → Report a problem…* shows a report made
+from the log: the version, your system, the connection, the settings, and the latest
+warnings and errors. *Copy* puts it on the clipboard, *Save to Downloads* saves it as
+a text file. Messages, names, links, ids and file paths are left out of it, and the
+app sends it nowhere: read it, then send it yourself. Share this report rather than
+the log, which has more in it.
 
 `messenger-native.log` is in the same folder. It never contains cookies, tokens
 or message text at the default level. Set `MESSENGER_LOG=trace` to log protocol

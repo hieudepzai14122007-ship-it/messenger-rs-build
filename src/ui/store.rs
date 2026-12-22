@@ -27,6 +27,22 @@ pub struct Typist {
     until: Instant,
 }
 
+/// The names a message shows: who wrote it, whom it quotes and who reacted.
+fn names_in(m: &mut ChatMessage) -> impl Iterator<Item = (i64, &mut String)> {
+    let quoted = m
+        .reply_to
+        .as_mut()
+        .map(|r| (r.sender_id, &mut r.sender_name));
+    let reacted = m
+        .reactions
+        .iter_mut()
+        .map(|r| (r.actor_id, &mut r.actor_name));
+    [(m.sender_id, &mut m.sender_name)]
+        .into_iter()
+        .chain(quoted)
+        .chain(reacted)
+}
+
 #[derive(Default)]
 pub struct Store {
     pub me: Option<(i64, String)>,
@@ -46,6 +62,11 @@ pub struct Store {
     receipts: HashMap<ThreadKey, Vec<ReadReceipt>>,
     /// The admins of each group, us included.
     admins: HashMap<ThreadKey, Vec<i64>>,
+    /// The nicknames people have in each chat, by user id.
+    nicknames: HashMap<ThreadKey, HashMap<i64, String>>,
+    /// The own names of people shown by a nickname, to put back when it is
+    /// removed.
+    real_names: HashMap<i64, String>,
     typing: HashMap<ThreadKey, Vec<Typist>>,
     /// When people were last on Messenger, by user id.
     presence: HashMap<i64, Presence>,
@@ -98,7 +119,8 @@ impl Store {
     }
 
     pub fn upsert_threads(&mut self, threads: Vec<ThreadSummary>) {
-        for t in threads {
+        for mut t in threads {
+            self.name_thread(&mut t);
             self.threads.insert(t.key, t);
         }
         self.order_dirty = true;
@@ -107,7 +129,80 @@ impl Store {
     pub fn remove_thread(&mut self, key: ThreadKey) {
         self.threads.remove(&key);
         self.messages.remove(&key);
+        self.nicknames.remove(&key);
         self.order_dirty = true;
+    }
+
+    /// What someone is called in this chat, when that is not their name.
+    pub fn nickname(&self, thread: ThreadKey, user: i64) -> Option<&str> {
+        self.nicknames.get(&thread)?.get(&user).map(String::as_str)
+    }
+
+    /// The names and nicknames of everyone in the chats, and ours.
+    pub fn people_names(&self) -> impl Iterator<Item = &String> {
+        let members = self.receipts.values().flatten().map(|r| &r.name);
+        let nicknames = self.nicknames.values().flat_map(HashMap::values);
+        let me = self.me.as_ref().map(|(_, name)| name);
+        members.chain(nicknames).chain(me)
+    }
+
+    pub fn nicknames(&self, thread: ThreadKey) -> Option<&HashMap<i64, String>> {
+        self.nicknames.get(&thread)
+    }
+
+    /// A one-to-one chat goes by the other person's nickname.
+    fn name_thread(&self, t: &mut ThreadSummary) {
+        if let Some(real) = t.real_name.take() {
+            t.name = real;
+        }
+        if !t.is_group
+            && let Some(nickname) = self.nickname(t.key, t.key)
+        {
+            t.real_name = Some(std::mem::replace(&mut t.name, nickname.to_string()));
+        }
+    }
+
+    /// Put the nicknames of this chat in messages as the backend gives them
+    /// (with people's own names).
+    pub fn name_messages(&mut self, thread: ThreadKey, messages: &mut [ChatMessage]) {
+        let Some(nicknames) = self.nicknames.get(&thread) else {
+            return;
+        };
+        let me = self.me.as_ref().map(|(id, _)| *id);
+        for (id, name) in messages.iter_mut().flat_map(names_in) {
+            if Some(id) == me {
+                continue;
+            }
+            if let Some(nickname) = nicknames.get(&id)
+                && name != nickname
+            {
+                let real = std::mem::replace(name, nickname.clone());
+                self.real_names.insert(id, real);
+            }
+        }
+    }
+
+    pub fn set_nicknames(&mut self, thread: ThreadKey, nicknames: Vec<(i64, String)>) {
+        let old = self.nicknames.remove(&thread).unwrap_or_default();
+        let mut messages = self.messages.remove(&thread);
+        // Back to their own names, then the new nicknames.
+        for (id, name) in messages.iter_mut().flatten().flat_map(names_in) {
+            if old.get(&id).is_some_and(|n| n == name) {
+                *name = self.real_names.get(&id).cloned().unwrap_or_default();
+            }
+        }
+        if !nicknames.is_empty() {
+            self.nicknames
+                .insert(thread, nicknames.into_iter().collect());
+        }
+        if let Some(mut messages) = messages {
+            self.name_messages(thread, &mut messages);
+            self.messages.insert(thread, messages);
+        }
+        if let Some(mut t) = self.threads.remove(&thread) {
+            self.name_thread(&mut t);
+            self.threads.insert(thread, t);
+        }
     }
 
     /// Every chat whose messages are here (in no particular order).
@@ -402,6 +497,64 @@ mod tests {
         }
     }
 
+    #[test]
+    fn nicknames_replace_names_and_give_them_back() {
+        let mut s = Store {
+            me: Some((1, "Me".into())),
+            ..Default::default()
+        };
+        let mut t = thread(7, 10);
+        t.name = "Sarah Johnson".into();
+        s.upsert_threads(vec![t.clone()]);
+        let from = |id: &str, sender, name: &str| ChatMessage {
+            sender_id: sender,
+            sender_name: name.into(),
+            reply_to: Some(crate::model::ReplyTo {
+                message_id: "x".into(),
+                sender_id: 7,
+                sender_name: "Sarah Johnson".into(),
+                text: String::new(),
+            }),
+            reactions: vec![crate::model::Reaction {
+                actor_id: 1,
+                actor_name: "You".into(),
+                emoji: "👍".into(),
+            }],
+            ..msg(id, None, 1, false)
+        };
+        s.upsert_messages(7, vec![from("a", 7, "Sarah Johnson")]);
+        let shown = |s: &Store| {
+            let m = &s.messages(7)[0];
+            let quoted = m.reply_to.as_ref().unwrap().sender_name.clone();
+            let t = s.thread(7).unwrap();
+            assert_eq!(m.reactions[0].actor_name, "You");
+            [
+                m.sender_name.clone(),
+                quoted,
+                t.name.clone(),
+                t.real_name.clone().unwrap_or_default(),
+            ]
+        };
+        let real = ["Sarah Johnson", "Sarah Johnson", "Sarah Johnson", ""];
+        assert_eq!(shown(&s), real);
+        for nickname in ["Boss", "Chief"] {
+            s.set_nicknames(7, vec![(1, "Mine".into()), (7, nickname.into())]);
+            assert_eq!(
+                shown(&s),
+                [nickname, nickname, nickname, "Sarah Johnson"],
+                "{nickname}"
+            );
+        }
+        // The backend sends people's own names again.
+        s.upsert_threads(vec![t]);
+        let mut again = vec![from("a", 7, "Sarah Johnson")];
+        s.name_messages(7, &mut again);
+        s.upsert_messages(7, again);
+        assert_eq!(shown(&s), ["Chief", "Chief", "Chief", "Sarah Johnson"]);
+        s.set_nicknames(7, Vec::new());
+        assert_eq!(shown(&s), real);
+    }
+
     fn thread(key: ThreadKey, last: i64) -> ThreadSummary {
         ThreadSummary {
             key,
@@ -416,6 +569,7 @@ mod tests {
             request: false,
             read_watermark_ms: 0,
             blocked: false,
+            real_name: None,
         }
     }
 

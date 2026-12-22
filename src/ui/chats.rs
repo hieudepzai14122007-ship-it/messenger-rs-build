@@ -360,6 +360,7 @@ mod tests {
             request: false,
             read_watermark_ms: 0,
             blocked: false,
+            real_name: None,
         };
         assert!(summary.is_muted(1_000));
         assert!(!summary.is_muted(1_000 + MINUTE_MS));

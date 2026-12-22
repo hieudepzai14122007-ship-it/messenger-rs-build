@@ -44,8 +44,12 @@ pub fn candidates<'a>(members: &'a [Member], query: &str) -> Vec<&'a Member> {
         .iter()
         .filter(|m| m.id != 0)
         .filter(|m| {
-            let name = text::fold(&m.name);
-            q.is_empty() || name.starts_with(&q) || name.split(' ').any(|w| w.starts_with(&q))
+            q.is_empty()
+                || [Some(&m.name), m.nickname.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .map(|n| text::fold(n))
+                    .any(|n| n.starts_with(&q) || n.split(' ').any(|w| w.starts_with(&q)))
         })
         .take(MAX_SHOWN)
         .collect()
@@ -95,6 +99,7 @@ mod tests {
             id,
             picture: None,
             admin: false,
+            nickname: None,
         }
     }
 
@@ -127,6 +132,13 @@ mod tests {
         assert_eq!(names("van"), [1]);
         assert_eq!(names("smi"), [2]);
         assert_eq!(names("zz"), Vec::<i64>::new());
+
+        // By nickname too.
+        let bob = Member {
+            nickname: Some("Sếp".into()),
+            ..member("Bob", 3)
+        };
+        assert_eq!(candidates(&[bob], "sep").len(), 1);
     }
 
     #[test]

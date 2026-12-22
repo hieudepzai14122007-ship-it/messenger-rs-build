@@ -650,14 +650,17 @@ impl Backend {
         let was_unread = self.mapper.thread(thread).is_some_and(|t| t.unread);
         let me = self.mapper.me();
         for r in messages {
+            // One removed for us stays removed.
             // A message this computer already has stays as it is, with its
             // reactions and edits: those arrived live too, and the backup can
             // be behind them. A placeholder for one it could not decrypt is
             // replaced.
             let known = |id: &str| {
-                self.mapper
-                    .message(thread, id)
-                    .is_some_and(|m| m.text != UNDECRYPTABLE_TEXT)
+                self.mapper.is_removed(thread, id)
+                    || self
+                        .mapper
+                        .message(thread, id)
+                        .is_some_and(|m| m.text != UNDECRYPTABLE_TEXT)
             };
             if known(&r.message.message_id) || r.message.other_id.as_deref().is_some_and(known) {
                 continue;

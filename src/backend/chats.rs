@@ -274,6 +274,23 @@ impl Backend {
         });
     }
 
+    /// Remove a message of an encrypted chat from this computer. WhatsApp says
+    /// so to its other devices with an app state change; whatsmeow only reads
+    /// those (`events.DeleteForMe`) and mautrix-meta uses none, so there is
+    /// nothing to port: our other devices keep the message.
+    pub(super) fn remove_here(&mut self, thread: ThreadKey, message_id: String) {
+        let Some((_, _, events)) = self.mapper.remove_for_me(thread, &message_id) else {
+            return;
+        };
+        self.mapper.add_removed(thread, vec![message_id.clone()]);
+        self.emit(UiEvent::MessageRemoved {
+            thread,
+            id: message_id,
+        });
+        self.emit_all(events);
+        self.keep(thread);
+    }
+
     /// Accept a message request (MX `HandleMatrixAcceptMessageRequest`: an
     /// encrypted chat goes by its Facebook key, in sync group 95).
     pub(super) fn accept_request(&mut self, thread: ThreadKey) {

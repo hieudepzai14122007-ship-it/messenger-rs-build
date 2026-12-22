@@ -511,6 +511,7 @@ mod tests {
             request: false,
             read_watermark_ms: 0,
             blocked: false,
+            real_name: None,
         }
     }
 

@@ -20,6 +20,7 @@ mod new_chat;
 mod pictures;
 mod poll;
 mod reactions;
+mod report;
 mod search;
 mod search_all;
 mod seen;
@@ -92,6 +93,10 @@ pub struct App {
     window_min_for: u32,
     /// The "Export chat" dialog, while open.
     export: Option<export::Export>,
+    /// The open "Report a problem" dialog.
+    report: Option<report::Report>,
+    /// Notices files pasted from Windows Explorer.
+    paste_watch: crate::desktop::clipboard::PasteWatch,
     /// The chat last marked read while open, and its last activity then.
     seen_told: Option<(ThreadKey, i64)>,
     /// Scroll the chat list to this chat (opened from the keyboard).
@@ -165,6 +170,8 @@ impl App {
             forward: None,
             window_min_for: 100,
             export: None,
+            report: None,
+            paste_watch: Default::default(),
             info_open: false,
             info_media_shown: 0,
         }
@@ -328,7 +335,11 @@ impl App {
                 self.store.remove_thread(key);
                 self.views.remove(&key);
             }
-            UiEvent::MessagesUpserted { thread, messages } => {
+            UiEvent::MessagesUpserted {
+                thread,
+                mut messages,
+            } => {
+                self.store.name_messages(thread, &mut messages);
                 self.notify_new_messages(thread, &messages);
                 if self.selected == Some(thread)
                     && messages.iter().any(|m| !m.outgoing)
@@ -369,7 +380,14 @@ impl App {
                 user_id,
                 name,
                 typing,
-            } => self.store.set_typing(thread, user_id, name, typing),
+            } => {
+                let nickname = self.store.nickname(thread, user_id);
+                let name = nickname.map_or(name, str::to_string);
+                self.store.set_typing(thread, user_id, name, typing);
+            }
+            UiEvent::Nicknames { thread, nicknames } => {
+                self.store.set_nicknames(thread, nicknames);
+            }
             UiEvent::StickerPacks(packs) => self.stickers.packs_loaded(packs),
             UiEvent::StickerPackLoaded { id, stickers } => {
                 self.stickers.pack_loaded(id, stickers);
@@ -526,6 +544,7 @@ impl eframe::App for App {
                     self.new_chat_dialog(&ctx);
                     self.forward_dialog(&ctx);
                     self.export_dialog(&ctx);
+                    self.report_dialog(&ctx);
                     self.sync_drafts();
                     self.mark_seen(&ctx);
                     if esc_closes_chat {

@@ -60,7 +60,12 @@ impl App {
         let keys = self.store.sorted_keys().to_vec();
         let chats = offered(
             &keys,
-            |k| self.store.thread(k).map(|t| t.name.clone()),
+            |k| {
+                // Found by nickname and by own name.
+                let t = self.store.thread(k)?;
+                let real = t.real_name.as_deref().unwrap_or_default();
+                Some(format!("{}\n{real}", t.name))
+            },
             &query,
         );
 

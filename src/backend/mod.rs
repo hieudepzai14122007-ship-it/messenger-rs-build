@@ -543,6 +543,7 @@ impl Backend {
                 | UiEvent::MessageRemoved { .. }
                 | UiEvent::ReadReceipts { .. }
                 | UiEvent::GroupAdmins { .. }
+                | UiEvent::Nicknames { .. }
         ) {
             self.cache_dirty.set(true);
         }
@@ -1237,10 +1238,8 @@ impl Backend {
                 message_id,
                 options,
             } => self.vote_poll(thread, message_id, options),
-            UiCommand::DeleteForMe { thread, .. } if self.is_encrypted(thread) => {
-                // The UI does not offer it: there is no such request for
-                // encrypted chats in what is ported.
-                tracing::warn!(thread, "delete for me asked in an encrypted chat");
+            UiCommand::DeleteForMe { thread, message_id } if self.is_encrypted(thread) => {
+                self.remove_here(thread, message_id)
             }
             UiCommand::DeleteForMe { thread, message_id } => self.delete_for_me(thread, message_id),
             UiCommand::Edit {
