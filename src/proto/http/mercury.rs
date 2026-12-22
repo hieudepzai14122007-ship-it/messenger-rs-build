@@ -13,7 +13,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use reqwest::header::{self, HeaderValue};
 use serde_json::Value;
 
-use super::client::HttpClient;
+use super::client::{HttpClient, check_redirect, describe_reqwest_error};
 use super::error::{ERROR_CODE_PLEASE_RELOAD_PAGE, HttpError};
 use super::graphql::ANTI_JS_PREFIX;
 
@@ -326,13 +326,16 @@ impl HttpClient {
             .body(progress_body(body, progress))
             .send()
             .await
-            .map_err(|e| HttpError::RequestFailed(e.to_string()))?;
+            .map_err(|e| HttpError::RequestFailed(describe_reqwest_error(e)))?;
         self.update_cookies(resp.headers());
         let status = resp.status().as_u16();
+        if (300..400).contains(&status) {
+            return Err(redirect_error(resp.url(), status, resp.headers()).into());
+        }
         let bytes = resp
             .bytes()
             .await
-            .map_err(|e| HttpError::ResponseReadFailed(e.to_string()))?;
+            .map_err(|e| HttpError::ResponseReadFailed(describe_reqwest_error(e)))?;
         match status {
             429 => return Err(HttpError::RateLimited.into()),
             s if s >= 400 => return Err(HttpError::UnexpectedStatus(s).into()),
@@ -344,9 +347,53 @@ impl HttpClient {
     }
 }
 
+/// Why an upload was answered with a redirect: usually the login page or a
+/// checkpoint. The file is not sent on to another address.
+fn redirect_error(from: &reqwest::Url, status: u16, headers: &header::HeaderMap) -> HttpError {
+    headers
+        .get(header::LOCATION)
+        .and_then(|l| l.to_str().ok())
+        .and_then(|l| from.join(l).ok())
+        .and_then(|next| check_redirect(&next, 1, headers).err())
+        .unwrap_or(HttpError::UnexpectedStatus(status))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_network_error_does_not_show_the_tokens_in_the_address() {
+        let e = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get("http://127.0.0.1:1/upload?fb_dtsg=secret")
+            .send()
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("secret"), "reqwest adds the address");
+        assert!(!describe_reqwest_error(e).contains("secret"));
+    }
+
+    #[test]
+    fn a_redirected_upload_says_why() {
+        let from = reqwest::Url::parse("https://www.facebook.com/ajax/mercury/upload.php").unwrap();
+        let to = |l: &str| {
+            let mut h = header::HeaderMap::new();
+            h.insert(header::LOCATION, HeaderValue::from_str(l).unwrap());
+            redirect_error(&from, 302, &h)
+        };
+        assert!(matches!(
+            to("/checkpoint/1"),
+            HttpError::CheckpointRequired { .. }
+        ));
+        assert!(matches!(to("/elsewhere"), HttpError::UnexpectedStatus(302)));
+        assert!(matches!(
+            redirect_error(&from, 302, &header::HeaderMap::new()),
+            HttpError::UnexpectedStatus(302)
+        ));
+    }
 
     #[test]
     fn image_response_is_an_array() {

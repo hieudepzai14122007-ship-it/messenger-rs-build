@@ -3,13 +3,14 @@
 // Ported from mautrix-meta's pkg/messagix/dgw (conn.go, socket.go), Copyright (C) 2026 Tulir Asokan.
 // Licensed under the GNU Affero General Public License v3.0 or later, like the original.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use futures_util::SinkExt;
-use futures_util::stream::SplitSink;
+use futures_util::stream::{FuturesUnordered, SplitSink};
+use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -40,6 +41,11 @@ pub const PONG_TIMEOUT: Duration = Duration::from_secs(30);
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(20);
 /// MX httpclient `WebsocketHandshakeTimeout` (global timeout of the dialer's HTTP client).
 pub const DIAL_TIMEOUT: Duration = Duration::from_secs(20);
+/// Head start of one address over the next when a host has several (Go
+/// `net.Dialer.FallbackDelay`).
+const FALLBACK_DELAY: Duration = Duration::from_millis(300);
+/// The largest WebSocket message taken: far above any real one.
+const MAX_WS_MESSAGE: usize = 256 << 20;
 /// How long `Socket::disconnect` waits for the close handshake (MX `Disconnect`).
 pub const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -449,6 +455,60 @@ pub(super) fn base64_encode(input: &[u8]) -> String {
 }
 
 /// Open a TCP tunnel to `host:port` through an HTTP proxy with `CONNECT`.
+/// The addresses to try, in order: IPv6 and IPv4 take turns, starting with the
+/// family the system prefers.
+fn alternate_families(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let first_v6 = addrs.first().is_some_and(SocketAddr::is_ipv6);
+    let (a, b): (Vec<_>, Vec<_>) = addrs.into_iter().partition(|x| x.is_ipv6() == first_v6);
+    let (mut a, mut b) = (a.into_iter(), b.into_iter());
+    let mut out = Vec::new();
+    loop {
+        let (x, y) = (a.next(), b.next());
+        if x.is_none() && y.is_none() {
+            return out;
+        }
+        out.extend(x);
+        out.extend(y);
+    }
+}
+
+/// Connect to the first address of `host` that answers. A broken IPv6 path
+/// must not keep IPv4 from being tried (as Go's `net.Dialer` does).
+async fn connect_tcp(host: &str, port: u16) -> std::io::Result<TcpStream> {
+    let addrs = alternate_families(tokio::net::lookup_host((host, port)).await?.collect());
+    connect_first(addrs).await
+}
+
+async fn connect_first(addrs: Vec<SocketAddr>) -> std::io::Result<TcpStream> {
+    let mut waiting = addrs.into_iter();
+    let mut running = FuturesUnordered::new();
+    let mut last = std::io::Error::new(std::io::ErrorKind::NotFound, "the host has no address");
+    if let Some(addr) = waiting.next() {
+        running.push(TcpStream::connect(addr));
+    }
+    loop {
+        let more = !waiting.as_slice().is_empty();
+        tokio::select! {
+            done = running.next() => match done {
+                Some(Ok(tcp)) => return Ok(tcp),
+                Some(Err(e)) => {
+                    last = e;
+                    // Refused: the next one needn't wait.
+                    if let Some(addr) = waiting.next() {
+                        running.push(TcpStream::connect(addr));
+                    }
+                }
+                None => return Err(last),
+            },
+            _ = tokio::time::sleep(FALLBACK_DELAY), if more => {
+                if let Some(addr) = waiting.next() {
+                    running.push(TcpStream::connect(addr));
+                }
+            }
+        }
+    }
+}
+
 async fn connect_tunnel(proxy: &str, host: &str, port: u16) -> Result<TcpStream, DgwError> {
     let proxy_url = if proxy.contains("://") {
         Url::parse(proxy)
@@ -464,7 +524,7 @@ async fn connect_tunnel(proxy: &str, host: &str, port: u16) -> Result<TcpStream,
     }
     let proxy_host = host_of(&proxy_url)?;
     let proxy_port = proxy_url.port_or_known_default().unwrap_or(80);
-    let mut tcp = TcpStream::connect((proxy_host.as_str(), proxy_port))
+    let mut tcp = connect_tcp(&proxy_host, proxy_port)
         .await
         .map_err(|e| DgwError::Dial(format!("failed to connect to proxy: {e}")))?;
 
@@ -546,7 +606,7 @@ pub(crate) async fn dial(
             debug!(target_host = %host, "Connecting to DGW through HTTP proxy");
             connect_tunnel(proxy, &host, port).await?
         }
-        None => TcpStream::connect((host.as_str(), port))
+        None => connect_tcp(&host, port)
             .await
             .map_err(|e| DgwError::Dial(e.to_string()))?,
     };
@@ -554,10 +614,11 @@ pub(crate) async fn dial(
         warn!(error = %err, "Failed to set TCP_NODELAY on DGW socket");
     }
 
-    // MX calls SetReadLimit(-1): no message size limit.
+    // MX calls SetReadLimit(-1): no message size limit. tungstenite reserves
+    // the size a frame header claims, though, so there must be some limit.
     let config = WebSocketConfig::default()
-        .max_message_size(None)
-        .max_frame_size(None);
+        .max_message_size(Some(MAX_WS_MESSAGE))
+        .max_frame_size(Some(MAX_WS_MESSAGE));
     match tokio_tungstenite::client_async_tls_with_config(request, tcp, Some(config), None).await {
         Ok((ws, _response)) => Ok(ws),
         Err(tungstenite::Error::Http(response)) => Err(DgwError::Dial(format!(
@@ -580,6 +641,29 @@ mod tests {
         );
         assert_eq!(websocket_url("http://127.0.0.1:1/x"), "ws://127.0.0.1:1/x");
         assert_eq!(websocket_url("wss://a/b"), "wss://a/b");
+    }
+
+    #[test]
+    fn addresses_take_turns_by_family() {
+        let a = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let (v6a, v6b, v4) = (a("[::1]:1"), a("[::2]:1"), a("1.1.1.1:1"));
+        assert_eq!(alternate_families(vec![v6a, v6b, v4]), [v6a, v4, v6b]);
+        assert_eq!(alternate_families(vec![v4, v6a, v6b]), [v4, v6a, v6b]);
+        assert!(alternate_families(Vec::new()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_dead_address_does_not_keep_the_next_from_being_tried() {
+        let live = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live = live.local_addr().map(|a| (live, a)).unwrap();
+        let closed = {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap()
+        };
+        let tcp = connect_first(vec![closed, live.1]).await.unwrap();
+        assert_eq!(tcp.peer_addr().unwrap(), live.1);
+        assert!(connect_first(vec![closed]).await.is_err());
+        assert!(connect_first(Vec::new()).await.is_err());
     }
 
     #[test]

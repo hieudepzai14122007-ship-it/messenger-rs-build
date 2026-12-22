@@ -649,7 +649,8 @@ fn redact_url(url: &str) -> String {
     url.split(['?', '#']).next().unwrap_or("").to_owned()
 }
 
-fn describe_reqwest_error(e: reqwest::Error) -> String {
+/// The error text without the address: its query can hold tokens.
+pub(crate) fn describe_reqwest_error(e: reqwest::Error) -> String {
     let e = e.without_url();
     let mut msg = e.to_string();
     let mut source = std::error::Error::source(&e);
