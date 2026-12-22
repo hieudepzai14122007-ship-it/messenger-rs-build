@@ -378,6 +378,8 @@ impl Socket {
         if inner.stopping.load(Ordering::SeqCst) {
             return Err(DgwError::Stopped);
         }
+        // A failed dial has no reason of its own: not that of the last connection.
+        *lock(&inner.latest) = None;
         let opts = lock(&inner.opts).clone();
         let logging_id = opts.logging_id.then(|| uuid::Uuid::new_v4().to_string());
         let url = conn_url(&opts, logging_id.as_deref());

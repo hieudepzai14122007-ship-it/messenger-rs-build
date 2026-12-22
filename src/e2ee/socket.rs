@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, watch};
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, warn};
@@ -18,10 +18,14 @@ use tracing::{debug, warn};
 use super::noise::{
     CONN_HEADER, CipherState, ClientHandshake, FrameDecoder, NoiseError, VerifyFn, encode_frame,
 };
-use crate::proto::dgw::{ProxySetting, WsStream, dial};
+use crate::proto::dgw::{DIAL_TIMEOUT, ProxySetting, WsStream, dial};
 
 /// How long the server gets to answer the client hello.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long one frame may take to leave; longer means the connection is dead.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long saying goodbye may take.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, thiserror::Error)]
 pub enum SocketError {
@@ -65,6 +69,9 @@ type Sink = SplitSink<WsStream, Message>;
 #[derive(Clone)]
 pub struct NoiseSocket {
     writer: Arc<Mutex<Option<(Sink, CipherState)>>>,
+    /// True once the connection is given up: the read side stops then, without
+    /// waiting for a server that may be unreachable.
+    closing: Arc<watch::Sender<bool>>,
 }
 
 impl NoiseSocket {
@@ -89,8 +96,9 @@ impl NoiseSocket {
             ("pragma", "no-cache".to_owned()),
         ];
         debug!(url = opts.url, "Dialing encrypted chat socket");
-        let ws = dial(opts.url, &headers, proxy)
+        let ws = timeout(DIAL_TIMEOUT, dial(opts.url, &headers, proxy))
             .await
+            .map_err(|_| SocketError::Dial("handshake timed out".into()))?
             .map_err(|e| SocketError::Dial(e.to_string()))?;
         let (mut sink, mut stream) = ws.split();
         let mut decoder = FrameDecoder::default();
@@ -98,7 +106,10 @@ impl NoiseSocket {
         let mut ephemeral = [0u8; 32];
         rand::fill(&mut ephemeral);
         let (handshake, hello) = ClientHandshake::new(ephemeral);
-        send_raw(&mut sink, encode_frame(Some(&CONN_HEADER), &hello)?).await?;
+        let hello = encode_frame(Some(&CONN_HEADER), &hello)?;
+        timeout(HANDSHAKE_TIMEOUT, send_raw(&mut sink, hello))
+            .await
+            .map_err(|_| SocketError::HandshakeTimeout)??;
 
         let server_hello = timeout(HANDSHAKE_TIMEOUT, async {
             loop {
@@ -131,13 +142,22 @@ impl NoiseSocket {
             verify,
             now,
         )?;
-        send_raw(&mut sink, encode_frame(None, &result.finish_message)?).await?;
+        let finish = encode_frame(None, &result.finish_message)?;
+        timeout(HANDSHAKE_TIMEOUT, send_raw(&mut sink, finish))
+            .await
+            .map_err(|_| SocketError::HandshakeTimeout)??;
 
         let (tx, rx) = mpsc::channel(64);
         let mut read = result.transport.read;
+        let (closing, mut closed) = watch::channel(false);
         tokio::spawn(async move {
             let reason = loop {
-                let data = match stream.next().await {
+                let next = tokio::select! {
+                    biased;
+                    _ = closed.wait_for(|c| *c) => break "closed".to_owned(),
+                    next = stream.next() => next,
+                };
+                let data = match next {
                     Some(Ok(Message::Binary(data))) => data,
                     Some(Ok(Message::Close(frame))) => {
                         break format!("closed by server: {frame:?}");
@@ -163,6 +183,7 @@ impl NoiseSocket {
 
         let socket = Self {
             writer: Arc::new(Mutex::new(Some((sink, result.transport.write)))),
+            closing: Arc::new(closing),
         };
         Ok((socket, rx))
     }
@@ -171,17 +192,28 @@ impl NoiseSocket {
         let mut guard = self.writer.lock().await;
         let (sink, cipher) = guard.as_mut().ok_or(SocketError::Closed)?;
         let frame = encode_frame(None, &cipher.seal(plaintext))?;
-        let result = send_raw(sink, frame).await;
+        let mut closed = self.closing.subscribe();
+        let result = tokio::select! {
+            r = timeout(WRITE_TIMEOUT, send_raw(sink, frame)) => {
+                r.unwrap_or_else(|_| Err(SocketError::Websocket("sending timed out".into())))
+            }
+            _ = closed.wait_for(|c| *c) => Err(SocketError::Closed),
+        };
         if result.is_err() {
+            // A frame may be half sent: nothing can follow it on this connection.
             *guard = None;
+            self.closing.send_replace(true);
         }
         result
     }
 
-    /// Close the websocket; the read side then reports [`SocketEvent::Closed`].
+    /// Close the connection; the read side then reports [`SocketEvent::Closed`],
+    /// even when the server cannot be reached any more.
     pub async fn close(&self) {
+        // First, so that a write stuck on a dead connection lets go of the lock.
+        self.closing.send_replace(true);
         if let Some((mut sink, _)) = self.writer.lock().await.take() {
-            let _ = sink.close().await;
+            let _ = timeout(CLOSE_TIMEOUT, sink.close()).await;
         }
     }
 }
@@ -190,6 +222,91 @@ async fn send_raw(sink: &mut Sink, frame: Vec<u8>) -> Result<(), SocketError> {
     sink.send(Message::Binary(frame.into()))
         .await
         .map_err(|e| SocketError::Websocket(e.to_string()))
+}
+
+/// A connection to a local server, for tests here and in [`super::client`].
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+    use crate::e2ee::noise::Transport;
+    use crate::e2ee::noise::testing::{Server, fake_verify};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_tungstenite::WebSocketStream;
+
+    /// The server's side.
+    pub struct Peer {
+        ws: WebSocketStream<TcpStream>,
+        decoder: FrameDecoder,
+        frames: std::collections::VecDeque<Vec<u8>>,
+        transport: Option<Transport>,
+    }
+
+    impl Peer {
+        async fn raw(&mut self) -> Vec<u8> {
+            loop {
+                if let Some(frame) = self.frames.pop_front() {
+                    return frame;
+                }
+                match self.ws.next().await {
+                    Some(Ok(Message::Binary(data))) => self.frames.extend(self.decoder.push(&data)),
+                    other => panic!("the client left: {other:?}"),
+                }
+            }
+        }
+
+        pub async fn recv(&mut self) -> Vec<u8> {
+            let frame = self.raw().await;
+            let transport = self.transport.as_mut().unwrap();
+            transport.read.open(&frame).unwrap()
+        }
+
+        pub async fn send(&mut self, plaintext: &[u8]) {
+            let sealed = self.transport.as_mut().unwrap().write.seal(plaintext);
+            let frame = encode_frame(None, &sealed).unwrap();
+            self.ws.send(Message::Binary(frame.into())).await.unwrap();
+        }
+    }
+
+    pub async fn pair() -> (NoiseSocket, mpsc::Receiver<SocketEvent>, Peer) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/ws/chat", listener.local_addr().unwrap());
+        let server = async {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let Some(Ok(Message::Binary(data))) = ws.next().await else {
+                panic!("no client hello");
+            };
+            let mut decoder = FrameDecoder::default();
+            let hello = decoder.push(&data[CONN_HEADER.len()..]).remove(0);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let (server, server_hello) = Server::hello(&hello, now);
+            let frame = encode_frame(None, &server_hello).unwrap();
+            ws.send(Message::Binary(frame.into())).await.unwrap();
+            let mut peer = Peer {
+                ws,
+                decoder,
+                frames: Default::default(),
+                transport: None,
+            };
+            let finish = peer.raw().await;
+            peer.transport = Some(server.finish(&finish).2);
+            peer
+        };
+        let opts = ConnectOptions {
+            url: &url,
+            origin: "https://www.facebook.com",
+            user_agent: "test",
+            noise_key: [0x51; 32],
+            client_payload: b"payload".to_vec(),
+        };
+        let client = NoiseSocket::connect_with_proxy(opts, &fake_verify, &ProxySetting::FromEnv);
+        let (client, peer) = tokio::join!(client, server);
+        let (socket, rx) = client.unwrap();
+        (socket, rx, peer)
+    }
 }
 
 #[cfg(test)]
@@ -285,5 +402,20 @@ mod tests {
         let (client_static, payload) = server.await.unwrap();
         assert_eq!(client_static, x25519_public(&noise_key));
         assert_eq!(payload, b"payload");
+    }
+
+    /// A server that went away without a word (sleep, a changed network) never
+    /// answers our goodbye.
+    #[tokio::test]
+    async fn closing_does_not_wait_for_a_silent_server() {
+        // The peer keeps the connection open and never reads again.
+        let (socket, mut rx, _peer) = testing::pair().await;
+        socket.close().await;
+        let end = timeout(Duration::from_secs(5), rx.recv()).await;
+        assert!(matches!(end, Ok(Some(SocketEvent::Closed(_)))));
+        assert!(matches!(
+            socket.send(b"late").await,
+            Err(SocketError::Closed)
+        ));
     }
 }

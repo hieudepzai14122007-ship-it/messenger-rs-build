@@ -93,6 +93,53 @@ pub fn delivery_receipt(message: &Node, from_me: bool) -> Node {
     r
 }
 
+/// Whether a receipt of this type says "read" (else "delivered"); `None` for
+/// the types that say something else.
+pub fn receipt_read(kind: &str) -> Option<bool> {
+    match kind {
+        "" | "delivery" => Some(false),
+        "read" | "read-self" => Some(true),
+        _ => None,
+    }
+}
+
+/// One person's part of a grouped receipt.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UserReceipt {
+    pub id: String,
+    pub user: Jid,
+    pub read: bool,
+    /// Unix seconds.
+    pub timestamp: Option<i64>,
+}
+
+/// The receipts of several group members in one stanza (whatsmeow
+/// `handleGroupedReceipt`): `<participants key=id><user jid= t= type=/>`.
+pub fn grouped_receipts(receipt: &Node) -> Vec<UserReceipt> {
+    let mut out = Vec::new();
+    for group in receipt.children_by_tag("participants") {
+        let Some(id) = group.attr_str("key").or(group.attr_str("message_id")) else {
+            continue;
+        };
+        for user in group.children_by_tag("user") {
+            let kind = user
+                .attr_str("type")
+                .filter(|t| !t.is_empty() && *t != "delivery")
+                .or(receipt.attr_str("type"))
+                .unwrap_or_default();
+            if let (Some(jid), Some(read)) = (user.attr_jid("jid"), receipt_read(kind)) {
+                out.push(UserReceipt {
+                    id: id.to_owned(),
+                    user: jid,
+                    read,
+                    timestamp: user.attr_i64("t"),
+                });
+            }
+        }
+    }
+    out
+}
+
 /// Tell the sender we read these messages (whatsmeow `MarkRead`).
 pub fn read_receipt(chat: &Jid, sender: Option<&Jid>, ids: &[String], unix: i64) -> Option<Node> {
     let (first, rest) = ids.split_first()?;
@@ -604,6 +651,30 @@ mod tests {
         let mut j = Jid::new(user, MESSENGER_SERVER);
         j.device = device;
         j
+    }
+
+    /// whatsmeow `handleGroupedReceipt`.
+    #[test]
+    fn grouped_receipts_name_each_reader() {
+        let user = |jid: &str, t: &str| {
+            Node::new("user")
+                .attr("jid", jid.parse::<Jid>().unwrap())
+                .attr("t", t)
+        };
+        let node = Node::new("receipt")
+            .attr("from", "555@g.us".parse::<Jid>().unwrap())
+            .attr("type", "read")
+            .children(vec![Node::new("participants").attr("key", "77").children(
+                vec![
+                    user("200@msgr", "5"),
+                    user("300@msgr", "6").attr("type", "played"),
+                ],
+            )]);
+        let got = grouped_receipts(&node);
+        assert_eq!(got.len(), 1);
+        assert_eq!((got[0].id.as_str(), got[0].read), ("77", true));
+        assert_eq!(got[0].user.user, "200");
+        assert_eq!(got[0].timestamp, Some(5));
     }
 
     #[test]

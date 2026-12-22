@@ -28,6 +28,14 @@ pub fn typing_query(text: &str, cursor: usize) -> Option<(usize, String)> {
     Some((at, query))
 }
 
+/// `query` is, or goes on after, a name already picked ("@Lan Anh "): it is
+/// complete, so the list must not open again and take the Enter that sends.
+pub fn is_picked(query: &str, picks: &[(String, i64)]) -> bool {
+    picks
+        .iter()
+        .any(|(name, _)| matches!(query.strip_prefix(name.as_str()), Some(r) if r.starts_with(' ')))
+}
+
 /// The members matching `query` (any word of their name starts with it, or the
 /// whole name does), not us, at most [`MAX_SHOWN`].
 pub fn candidates<'a>(members: &'a [Member], query: &str) -> Vec<&'a Member> {
@@ -47,6 +55,9 @@ pub fn candidates<'a>(members: &'a [Member], query: &str) -> Vec<&'a Member> {
 /// still there (a mention edited away is dropped).
 pub fn collect(text: &str, picks: &[(String, i64)]) -> Vec<Mention> {
     let mut out: Vec<Mention> = Vec::new();
+    // Longest names first: "@Lan Anh" is Lan Anh, not Lan.
+    let mut picks: Vec<&(String, i64)> = picks.iter().collect();
+    picks.sort_by_key(|(name, _)| std::cmp::Reverse(name.chars().count()));
     for (name, id) in picks {
         let needle = format!("@{name}");
         let len = needle.chars().count();
@@ -137,5 +148,29 @@ mod tests {
             ]
         );
         assert!(collect("@La", &picks).is_empty());
+    }
+
+    #[test]
+    fn a_picked_name_is_complete() {
+        let picks = [("Lan Anh".to_string(), 2)];
+        assert!(is_picked("Lan Anh ", &picks) && is_picked("Lan Anh ơi", &picks));
+        // Deleted back into the name, or another one: the list helps again.
+        for query in ["", "Lan ", "Lan Anh", "Lan Anhh "] {
+            assert!(!is_picked(query, &picks), "{query}");
+        }
+        assert!(!is_picked("Lan Anh ", &[]));
+    }
+
+    #[test]
+    fn a_name_that_starts_another_does_not_take_its_mention() {
+        let picks = [("Lan".to_string(), 1), ("Lan Anh".to_string(), 2)];
+        let who = |text: &str| -> Vec<(usize, i64)> {
+            collect(text, &picks)
+                .iter()
+                .map(|m| (m.start, m.user_id))
+                .collect()
+        };
+        assert_eq!(who("@Lan Anh ơi"), [(0, 2)]);
+        assert_eq!(who("@Lan và @Lan Anh"), [(0, 1), (8, 2)]);
     }
 }

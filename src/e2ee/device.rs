@@ -1,8 +1,8 @@
 //! Making a new device's keys, and the [`DeviceStore`] as the Signal code's store.
 
 use super::signal::{
-    self, IdentityKeyPair, KeyPair, PreKeyRecord, ProtocolAddress, PublicKey, SenderKeyName,
-    SenderKeyRecord, SessionRecord, SignalStore, SignedPreKeyRecord,
+    self, IdentityKeyPair, KeyPair, PreKeyBundle, PreKeyRecord, ProtocolAddress, PublicKey,
+    SenderKeyName, SenderKeyRecord, SessionRecord, SignalStore, SignedPreKeyRecord,
 };
 use super::store::{DeviceKeys, DeviceStore};
 
@@ -58,6 +58,17 @@ impl DeviceStore {
         pending
     }
 
+    /// A new prekey to hand to one device in a retry receipt (whatsmeow
+    /// `GenOnePreKey`): never the same one twice, and never uploaded, since a
+    /// prekey works only once.
+    pub fn pre_key_to_give(&mut self) -> (u32, [u8; 32]) {
+        let id = self.take_pre_key_id();
+        let record = PreKeyRecord::generate(id);
+        self.pre_keys.insert(id, record.serialize());
+        self.given_pre_keys.insert(id);
+        (id, record.key_pair.public)
+    }
+
     /// After a successful upload: these are now on the server.
     pub fn mark_uploaded(&mut self, uploaded: &[(u32, [u8; 32])]) {
         if let Some(max) = uploaded.iter().map(|(id, _)| *id).max() {
@@ -69,11 +80,62 @@ impl DeviceStore {
         self.sessions.contains_key(&address.to_string())
     }
 
-    /// Forget a device's identity key, to accept the new one it presents
-    /// (reinstalled app) instead of refusing its keys (whatsmeow
-    /// `clearUntrustedIdentity`).
+    /// Forget a device's identity key and the session made with it, to accept
+    /// the new one it presents (reinstalled app) instead of refusing its keys
+    /// (whatsmeow `clearUntrustedIdentity`).
     pub fn forget_identity(&mut self, address: &ProtocolAddress) {
         self.identities.remove(&address.to_string());
+        self.sessions.remove(&address.to_string());
+    }
+
+    /// Start a session from a device's keys, trusting a changed identity as
+    /// whatsmeow does (`AutoTrustIdentity`).
+    pub fn start_session(
+        &mut self,
+        address: &ProtocolAddress,
+        keys: &PreKeyBundle,
+    ) -> Result<(), signal::Error> {
+        match signal::process_prekey_bundle(self, address, keys) {
+            Err(signal::Error::UntrustedIdentity(_)) => {
+                self.forget_identity(address);
+                signal::process_prekey_bundle(self, address, keys)
+            }
+            r => r,
+        }
+    }
+
+    /// Decrypt a prekey message, trusting a changed identity as whatsmeow does
+    /// (`decryptDM`). `keep_session`: false for `state="false"` messages.
+    pub fn decrypt_prekey(
+        &mut self,
+        address: &ProtocolAddress,
+        ciphertext: &[u8],
+        keep_session: bool,
+    ) -> Result<Vec<u8>, signal::Error> {
+        let decrypt = |store: &mut Self| {
+            if keep_session {
+                signal::decrypt_prekey(store, address, ciphertext)
+            } else {
+                signal::decrypt_prekey(&mut Sessionless(store), address, ciphertext)
+            }
+        };
+        match decrypt(self) {
+            Err(signal::Error::UntrustedIdentity(_)) => {
+                let key = address.to_string();
+                let identity = self.identities.get(&key).cloned();
+                let session = self.sessions.get(&key).cloned();
+                self.forget_identity(address);
+                let result = decrypt(self);
+                if result.is_err() {
+                    // An old message come again, from before the reinstall:
+                    // keep what works with the device now.
+                    self.identities.extend(identity.map(|i| (key.clone(), i)));
+                    self.sessions.extend(session.map(|s| (key, s)));
+                }
+                result
+            }
+            r => r,
+        }
     }
 }
 
@@ -114,6 +176,7 @@ impl SignalStore for DeviceStore {
 
     fn remove_pre_key(&mut self, id: u32) {
         self.pre_keys.remove(&id);
+        self.given_pre_keys.remove(&id);
     }
 
     fn load_signed_pre_key(&self, id: u32) -> Option<SignedPreKeyRecord> {
@@ -188,7 +251,7 @@ impl SignalStore for Sessionless<'_> {
 mod tests {
     use super::*;
     use crate::e2ee::signal::{
-        Ciphertext, PreKeyBundle, decrypt_prekey, decrypt_whisper, encrypt, process_prekey_bundle,
+        Ciphertext, decrypt_prekey, decrypt_whisper, encrypt, process_prekey_bundle,
         verify_signature,
     };
 
@@ -221,6 +284,93 @@ mod tests {
         let next = s.pre_keys_to_upload(2);
         assert_eq!(next.iter().map(|k| k.0).collect::<Vec<_>>(), [4, 5]);
         assert_eq!(s.uploaded_pre_key_count(), 3);
+    }
+
+    #[test]
+    fn each_retry_receipt_gets_its_own_pre_key() {
+        let mut s = DeviceStore::new("1", DeviceKeys::generate());
+        let pending = s.pre_keys_to_upload(2);
+        let a = s.pre_key_to_give();
+        let b = s.pre_key_to_give();
+        assert_ne!(a, b);
+        assert!(!pending.contains(&a) && !pending.contains(&b));
+        // Kept to decrypt with, also after a restart, but never uploaded.
+        let mut s = DeviceStore::from_json(&s.to_json()).unwrap();
+        assert!(s.load_pre_key(a.0).is_some());
+        let upload = s.pre_keys_to_upload(4);
+        assert_eq!(upload[..2], pending);
+        assert!(!upload.contains(&a) && !upload.contains(&b));
+        s.mark_uploaded(&upload);
+        assert_eq!(s.uploaded_pre_key_count(), 4);
+        s.remove_pre_key(a.0);
+        assert_eq!(s.given_pre_keys.len(), 1);
+    }
+
+    fn bundle(of: &mut DeviceStore) -> PreKeyBundle {
+        PreKeyBundle {
+            registration_id: of.keys.registration_id,
+            device_id: 0,
+            pre_key: Some(of.pre_key_to_give()),
+            signed_pre_key_id: of.keys.signed_pre_key_id,
+            signed_pre_key: of.keys.signed_pre_key_public,
+            signed_pre_key_signature: of.keys.signed_pre_key_signature,
+            identity_key: of.keys.identity_public,
+        }
+    }
+
+    /// A contact's device number comes back with new keys (reinstalled app).
+    #[test]
+    fn a_reinstalled_device_is_trusted_again() {
+        let bob_addr = ProtocolAddress::new("200", 0);
+        let alice_addr = ProtocolAddress::new("100", 7);
+        for keep_session in [true, false] {
+            let mut bob = DeviceStore::new("200", DeviceKeys::generate());
+            for text in [b"old phone", b"new phone"] {
+                let mut alice = DeviceStore::new("100", DeviceKeys::generate());
+                let keys = bundle(&mut bob);
+                alice.start_session(&bob_addr, &keys).unwrap();
+                let ct = encrypt(&mut alice, &bob_addr, text).unwrap();
+                assert_eq!(
+                    bob.decrypt_prekey(&alice_addr, ct.bytes(), keep_session)
+                        .unwrap(),
+                    text
+                );
+                assert_eq!(bob.has_session(&alice_addr), keep_session);
+            }
+            // And the other way: her third phone's keys are accepted too.
+            let mut alice = DeviceStore::new("100", DeviceKeys::generate());
+            let keys = bundle(&mut alice);
+            bob.start_session(&alice_addr, &keys).unwrap();
+            let ct = encrypt(&mut bob, &alice_addr, b"hi").unwrap();
+            assert_eq!(
+                decrypt_prekey(&mut alice, &bob_addr, ct.bytes()).unwrap(),
+                b"hi"
+            );
+        }
+    }
+
+    /// The server repeats a message from before the reinstall.
+    #[test]
+    fn an_old_message_does_not_undo_a_reinstall() {
+        let bob_addr = ProtocolAddress::new("200", 0);
+        let alice_addr = ProtocolAddress::new("100", 7);
+        let mut bob = DeviceStore::new("200", DeviceKeys::generate());
+        let mut phones = Vec::new();
+        for _ in 0..2 {
+            let mut alice = DeviceStore::new("100", DeviceKeys::generate());
+            let keys = bundle(&mut bob);
+            alice.start_session(&bob_addr, &keys).unwrap();
+            let ct = encrypt(&mut alice, &bob_addr, b"hi").unwrap();
+            bob.decrypt_prekey(&alice_addr, ct.bytes(), true).unwrap();
+            phones.push((alice, ct));
+        }
+        let old = phones[0].1.bytes();
+        assert!(bob.decrypt_prekey(&alice_addr, old, true).is_err());
+        let reply = encrypt(&mut bob, &alice_addr, b"still here").unwrap();
+        assert_eq!(
+            decrypt_whisper(&mut phones[1].0, &bob_addr, reply.bytes()).unwrap(),
+            b"still here"
+        );
     }
 
     /// Two devices backed by DeviceStore talk through a JSON round trip of

@@ -21,6 +21,7 @@ impl App {
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_secs(60));
 
+        let covered = self.chats_covered(ui.ctx());
         let mut open_first = false;
         Frame::new()
             .inner_margin(Margin {
@@ -57,26 +58,34 @@ impl App {
                         self.new_chat_button(ui);
                     });
                 });
-                if ui.input_mut(|i| {
-                    i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::N))
-                }) {
+                if !covered
+                    && ui.input_mut(|i| {
+                        i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::N))
+                    })
+                {
                     self.new_chat = Some(super::new_chat::NewChat::default());
                 }
                 ui.add_space(6.0);
-                let search_id = egui::Id::unique("chat_search");
                 // Ctrl+F searches the open chat (if it can be searched); Ctrl+K
                 // always finds a chat.
                 let chat_open = self
                     .selected
                     .is_some_and(|k| self.store.thread(k).is_some());
-                let focus_search = ui.input_mut(|i| {
-                    (!chat_open
-                        && i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::F)))
-                        || i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::K))
-                });
+                let focus_search = !covered
+                    && ui.input_mut(|i| {
+                        (!chat_open
+                            && i.consume_shortcut(&KeyboardShortcut::new(
+                                Modifiers::COMMAND,
+                                Key::F,
+                            )))
+                            || i.consume_shortcut(&KeyboardShortcut::new(
+                                Modifiers::COMMAND,
+                                Key::K,
+                            ))
+                    });
                 let response = ui.add(
                     TextEdit::singleline(&mut self.search)
-                        .id(search_id)
+                        .id(super::keys::chat_search_id())
                         .hint_text("Search chats")
                         .frame(
                             Frame::new()
@@ -89,7 +98,10 @@ impl App {
                 if focus_search {
                     response.request_focus();
                 }
-                if response.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+                // Esc already took the focus away by now.
+                if (response.has_focus() || response.lost_focus())
+                    && ui.input(|i| i.key_pressed(Key::Escape))
+                {
                     self.search.clear();
                 }
                 ui.add_space(8.0);
@@ -119,6 +131,8 @@ impl App {
         let mut open_first_message = false;
         let nav = if open_first {
             Some(super::keys::Nav::Nth(0))
+        } else if covered {
+            None
         } else {
             ui.input_mut(super::keys::take_nav)
         };

@@ -1,7 +1,7 @@
 //! Stickers: sending one, and loading the packs of the user's sticker tray
 //! for the picker.
 
-use super::{Backend, Internal};
+use super::{Backend, Internal, send_retrying, wants_reload};
 use crate::model::{LIKE_STICKER_ID, Sticker, ThreadKey, UiEvent};
 use crate::proto::stickers;
 
@@ -37,8 +37,7 @@ impl Backend {
                 result: Err(NOT_IN_ENCRYPTED.into()),
             });
         }
-        let client = self.client().cloned();
-        let (Some(client), true) = (client, id > 0) else {
+        let (Some(mut link), true) = (self.link(), id > 0) else {
             return self.on_internal(Internal::SendDone {
                 thread,
                 otid,
@@ -48,10 +47,14 @@ impl Backend {
         let tx = self.internal_tx.clone();
         let from_requests = self.is_request(thread);
         tokio::spawn(async move {
-            let result = client
-                .send_sticker(thread, &otid, id, reply_to.as_deref(), from_requests)
-                .await
-                .map_err(|e| format!("{e:#}"));
+            let (key, reply) = (&otid, reply_to.as_deref());
+            let result = send_retrying(&mut link.live, |live| async move {
+                live.client
+                    .send_sticker(thread, key, id, reply, from_requests)
+                    .await
+            })
+            .await
+            .map_err(|e| format!("{e:#}"));
             if let Err(e) = &result {
                 tracing::warn!(thread, error = %e, "sticker send failed");
             }
@@ -69,9 +72,13 @@ impl Backend {
             return self.emit(UiEvent::StickerPacks(Err("Not connected.".into())));
         };
         let (ui, ctx) = (self.ui.clone(), self.ctx.clone());
+        let reload = self.session.as_ref().map(|s| s.reload.clone());
         tokio::spawn(async move {
             let result = stickers::fetch_tray(&http).await.map_err(|e| {
                 tracing::warn!(error = format!("{e:#}"), "could not load the sticker tray");
+                if let Some(reload) = reload.filter(|_| wants_reload(&e)) {
+                    reload.ask();
+                }
                 "Could not load your stickers.".to_string()
             });
             let _ = ui.send(UiEvent::StickerPacks(result));
@@ -88,9 +95,13 @@ impl Backend {
             });
         };
         let (ui, ctx) = (self.ui.clone(), self.ctx.clone());
+        let reload = self.session.as_ref().map(|s| s.reload.clone());
         tokio::spawn(async move {
             let result = stickers::fetch_pack(&http, &id).await.map_err(|e| {
                 tracing::warn!(error = format!("{e:#}"), "could not load a sticker pack");
+                if let Some(reload) = reload.filter(|_| wants_reload(&e)) {
+                    reload.ask();
+                }
                 "Could not load these stickers.".to_string()
             });
             let _ = ui.send(UiEvent::StickerPackLoaded {

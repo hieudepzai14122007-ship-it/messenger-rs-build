@@ -123,8 +123,7 @@ impl App {
                 // The open chat shows as read: close it, so the mark shows
                 // (and switching away does not read it again).
                 if self.selected == Some(key) {
-                    self.stop_typing(key);
-                    self.selected = None;
+                    self.close_selection();
                 }
                 self.send(UiCommand::MarkUnread { thread: key });
             }
@@ -174,10 +173,8 @@ impl App {
         if let Some(yes) = answer {
             self.confirm_delete = None;
             if yes {
+                // Its pin goes once it is really gone (`ThreadRemoved`).
                 self.send(UiCommand::DeleteThread { thread: key });
-                if super::list_filter::unpin(&mut self.desktop.prefs.pinned, key) {
-                    self.desktop.save_prefs();
-                }
             }
         }
     }

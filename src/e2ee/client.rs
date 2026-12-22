@@ -18,7 +18,6 @@ use tracing::{debug, info, warn};
 
 use super::binary::{self, GROUP_SERVER, Jid, MESSENGER_SERVER, Node};
 use super::convert::{self, Draft, FB_MESSAGE_VERSION, Incoming};
-use super::device::Sessionless;
 use super::pb::wa6;
 use super::signal::{self, Ciphertext, PreKeyBundle, ProtocolAddress, SenderKeyName};
 use super::socket::{ConnectOptions, NoiseSocket, SocketError, SocketEvent};
@@ -31,6 +30,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(75);
 const KEEPALIVE_MIN_MS: u64 = 20_000;
 const KEEPALIVE_MAX_MS: u64 = 30_000;
 const KEEPALIVE_DEADLINE: Duration = Duration::from_secs(10);
+/// How long the backend gets to save the keys before something is sent.
+const SAVE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Prekeys topped up after connecting when the server has fewer than this.
 const MIN_PRE_KEYS: u64 = 5;
 const WANTED_PRE_KEYS: usize = 50;
@@ -83,6 +84,9 @@ pub enum ClientError {
     Signal(#[from] signal::Error),
     #[error("{0}")]
     Unsupported(&'static str),
+    /// Sending anyway could reuse a message key after a crash.
+    #[error("the encryption keys could not be saved, so nothing was sent")]
+    NotSaved,
 }
 
 /// Why the connection ended.
@@ -91,8 +95,9 @@ pub enum DisconnectReason {
     /// The network dropped or the server closed the socket: reconnect.
     Connection(String),
     /// The server refused the login with this code. 413/414 mean the crypto
-    /// auth token expired or is invalid (refresh it); 401/403/406 mean this
-    /// device was logged out (register again).
+    /// auth token expired or is invalid (refresh it), and 400 is seen after
+    /// outages with a token gone bad; 401/403/406 mean this device was logged
+    /// out, 415/418 that the server does not know it (register again).
     Failure { code: u32, message: String },
     /// A `<stream:error>` (code 515 asks for a plain reconnect).
     StreamError(String),
@@ -104,20 +109,18 @@ pub enum DisconnectReason {
 
 impl DisconnectReason {
     pub fn cat_invalid(&self) -> bool {
-        matches!(
-            self,
-            Self::Failure {
-                code: 413 | 414,
-                ..
-            }
-        )
+        match self {
+            Self::Failure { code, .. } => matches!(code, 400 | 413 | 414),
+            Self::StreamError(code) => matches!(code.as_str(), "413" | "414"),
+            _ => false,
+        }
     }
 
     pub fn logged_out(&self) -> bool {
         matches!(
             self,
             Self::Failure {
-                code: 401 | 403 | 406,
+                code: 401 | 403 | 406 | 415 | 418,
                 ..
             }
         )
@@ -152,6 +155,13 @@ pub enum Event {
     ChatState(stanza::ChatState),
     /// The device store changed and should be saved.
     StoreChanged,
+    /// Answer `done` once everything reported before this is on disk: the kept
+    /// chats first (when `messages` is true), then the device store. True when
+    /// saved, false when not; dropping `done` counts as not saved.
+    Save {
+        messages: bool,
+        done: oneshot::Sender<bool>,
+    },
 }
 
 /// A message the server accepted.
@@ -162,21 +172,10 @@ pub struct Sent {
     pub timestamp: i64,
 }
 
-struct Inner {
-    socket: NoiseSocket,
-    store: SharedStore,
-    own: Jid,
-    events: mpsc::UnboundedSender<Event>,
-    waiters: StdMutex<HashMap<String, oneshot::Sender<Node>>>,
-    id_prefix: String,
-    counter: AtomicU64,
-    closed: AtomicBool,
-    /// One send at a time: sessions and sender keys advance per message.
-    send_lock: Mutex<()>,
-    /// Devices per user, until a device notification says otherwise.
-    devices: StdMutex<HashMap<String, Vec<Jid>>>,
-    /// Members per group, until a group notification says otherwise.
-    groups: StdMutex<HashMap<String, Vec<Jid>>>,
+/// What retry receipts need to know about earlier messages. It outlives a
+/// connection: a device may ask again long after we reconnected.
+#[derive(Default)]
+pub struct RetryState {
     /// Retry receipts sent per message id (give up after a few).
     retries: StdMutex<HashMap<String, u32>>,
     /// Messages we sent lately, to encrypt again for a device that could not
@@ -186,6 +185,70 @@ struct Inner {
     resent: StdMutex<HashMap<(String, String), u32>>,
     /// When the session with a device was last started over for a retry.
     recreated: StdMutex<HashMap<String, std::time::Instant>>,
+}
+
+impl RetryState {
+    /// The message `id` that a device asks for again. Others only get what was
+    /// sent to the chat they ask from (`from`), as whatsmeow looks it up; our
+    /// own devices took part in every chat.
+    fn sent_copy(&self, id: &str, from: &Jid, own: &Jid) -> Option<SentCopy> {
+        let sent = self.sent.lock().expect("sent lock");
+        let copy = sent.iter().rev().find(|m| {
+            m.id == id
+                && if from.server == GROUP_SERVER || m.chat.server == GROUP_SERVER {
+                    m.chat == *from
+                } else {
+                    from.user == own.user || m.chat.user == from.user
+                }
+        })?;
+        Some(copy.clone())
+    }
+
+    fn keep(&self, copy: SentCopy) {
+        let mut sent = self.sent.lock().expect("sent lock");
+        if sent.len() >= SENT_KEPT {
+            sent.pop_front();
+        }
+        sent.push_back(copy);
+    }
+
+    /// The stanza of a message the server never answered.
+    fn unanswered(&self, id: &str, chat: &Jid) -> Option<Encrypted> {
+        let sent = self.sent.lock().expect("sent lock");
+        let copy = sent.iter().rev().find(|m| m.id == id && m.chat == *chat)?;
+        copy.unanswered.clone()
+    }
+
+    fn answered(&self, id: &str) {
+        let mut sent = self.sent.lock().expect("sent lock");
+        for copy in sent.iter_mut().filter(|m| m.id == id) {
+            copy.unanswered = None;
+        }
+    }
+}
+
+/// Replies that wait until what they confirm is saved.
+type HeldReplies = (oneshot::Receiver<bool>, Vec<Node>);
+
+struct Inner {
+    socket: NoiseSocket,
+    store: SharedStore,
+    own: Jid,
+    events: mpsc::UnboundedSender<Event>,
+    waiters: StdMutex<HashMap<String, oneshot::Sender<Node>>>,
+    id_prefix: String,
+    counter: AtomicU64,
+    closed: AtomicBool,
+    keepalive_failed: AtomicBool,
+    /// Receipts and acks of messages, sent in order once saved.
+    held: mpsc::UnboundedSender<HeldReplies>,
+    /// One send at a time: sessions and sender keys advance per message.
+    send_lock: Mutex<()>,
+    /// Devices per user, until a device notification says otherwise.
+    devices: StdMutex<HashMap<String, Vec<Jid>>>,
+    /// Members per group, until a group notification says otherwise.
+    groups: StdMutex<HashMap<String, Vec<Jid>>>,
+    retry: Arc<RetryState>,
     /// Where to upload media, while it is valid.
     media_conn: StdMutex<Option<super::media::MediaConn>>,
 }
@@ -212,6 +275,18 @@ struct SentCopy {
     franking_tag: Vec<u8>,
     stanza_type: &'static str,
     media_type: Option<&'static str>,
+    /// Until the server answers.
+    unanswered: Option<Encrypted>,
+}
+
+/// A message ready to go out.
+#[derive(Clone)]
+struct Encrypted {
+    /// The marshaled `<message>` stanza.
+    stanza: Vec<u8>,
+    /// Hash of the devices it was encrypted for.
+    phash: String,
+    members: Vec<Jid>,
 }
 
 fn now_secs() -> i64 {
@@ -269,11 +344,13 @@ fn bundle_of(b: &stanza::Bundle) -> PreKeyBundle {
 
 impl Client {
     /// Connect and log in. Events, starting with [`Event::Connected`] once the
-    /// server accepts us, arrive on `events`.
+    /// server accepts us, arrive on `events`. `retry` is shared by the
+    /// connections of one registered device.
     pub async fn connect(
         login: &LoginInfo,
         store: SharedStore,
         events: mpsc::UnboundedSender<Event>,
+        retry: Arc<RetryState>,
     ) -> Result<Self, ClientError> {
         let (device, noise_key) = {
             let s = store.lock().expect("device store lock");
@@ -296,10 +373,23 @@ impl Client {
             &verify,
         )
         .await?;
-        let mut prefix = [0u8; 2];
-        rand::fill(&mut prefix);
         let mut own = Jid::new(login.fbid.clone(), MESSENGER_SERVER);
         own.device = device;
+        Ok(Self::start(socket, frames, store, own, events, retry))
+    }
+
+    fn start(
+        socket: NoiseSocket,
+        frames: mpsc::Receiver<SocketEvent>,
+        store: SharedStore,
+        own: Jid,
+        events: mpsc::UnboundedSender<Event>,
+        retry: Arc<RetryState>,
+    ) -> Self {
+        let mut prefix = [0u8; 2];
+        rand::fill(&mut prefix);
+        let (held, replies) = mpsc::unbounded_channel();
+        tokio::spawn(send_when_saved(socket.clone(), replies));
         let client = Client {
             inner: Arc::new(Inner {
                 socket,
@@ -310,18 +400,17 @@ impl Client {
                 id_prefix: format!("{}.{}-", prefix[0], prefix[1]),
                 counter: AtomicU64::new(0),
                 closed: AtomicBool::new(false),
+                keepalive_failed: AtomicBool::new(false),
+                held,
                 send_lock: Mutex::new(()),
                 devices: StdMutex::new(HashMap::new()),
                 groups: StdMutex::new(HashMap::new()),
                 media_conn: StdMutex::new(None),
-                retries: StdMutex::new(HashMap::new()),
-                sent: StdMutex::new(std::collections::VecDeque::new()),
-                resent: StdMutex::new(HashMap::new()),
-                recreated: StdMutex::new(HashMap::new()),
+                retry,
             }),
         };
         tokio::spawn(client.clone().read_loop(frames));
-        Ok(client)
+        client
     }
 
     /// Our own device JID, `fbid.N@msgr`.
@@ -342,6 +431,33 @@ impl Client {
         let _ = self.inner.events.send(event);
     }
 
+    /// Wait until the device store is on disk. Needed before anything made
+    /// with it goes out: after a crash the old store would use the same
+    /// message keys again.
+    async fn save(&self) -> Result<(), ClientError> {
+        let (done, saved) = oneshot::channel();
+        self.emit(Event::Save {
+            messages: false,
+            done,
+        });
+        match tokio::time::timeout(SAVE_TIMEOUT, saved).await {
+            Ok(Ok(true)) => Ok(()),
+            _ => Err(ClientError::NotSaved),
+        }
+    }
+
+    /// Send these once everything emitted so far is on disk. The server drops
+    /// a message we confirm, so an unsaved one must stay unconfirmed: it comes
+    /// again on the next connection.
+    fn reply_when_saved(&self, replies: Vec<Node>) {
+        let (done, saved) = oneshot::channel();
+        self.emit(Event::Save {
+            messages: true,
+            done,
+        });
+        let _ = self.inner.held.send((saved, replies));
+    }
+
     fn next_id(&self) -> String {
         let n = self.inner.counter.fetch_add(1, Ordering::Relaxed) + 1;
         format!("{}{n}", self.inner.id_prefix)
@@ -355,15 +471,25 @@ impl Client {
 
     /// Send a stanza and wait for the response with the same id.
     async fn request(&self, id: &str, node: &Node, timeout: Duration) -> Result<Node, ClientError> {
+        debug!(stanza = %node, "Sending encrypted chat stanza");
+        self.request_raw(id, &binary::marshal(node), timeout).await
+    }
+
+    async fn request_raw(
+        &self,
+        id: &str,
+        stanza: &[u8],
+        timeout: Duration,
+    ) -> Result<Node, ClientError> {
         let (tx, rx) = oneshot::channel();
         self.inner
             .waiters
             .lock()
             .expect("waiters lock")
             .insert(id.to_owned(), tx);
-        if let Err(e) = self.send_node(node).await {
+        if let Err(e) = self.inner.socket.send(stanza).await {
             self.inner.waiters.lock().expect("waiters lock").remove(id);
-            return Err(e);
+            return Err(e.into());
         }
         let resp = tokio::time::timeout(timeout, rx).await;
         self.inner.waiters.lock().expect("waiters lock").remove(id);
@@ -404,6 +530,10 @@ impl Client {
             && matches!(reason, DisconnectReason::Connection(_))
         {
             DisconnectReason::Closed
+        } else if self.inner.keepalive_failed.load(Ordering::Relaxed)
+            && matches!(reason, DisconnectReason::Connection(_))
+        {
+            DisconnectReason::KeepaliveTimeout
         } else {
             reason
         };
@@ -427,9 +557,11 @@ impl Client {
                 .request(&id, &stanza::ping(&id), KEEPALIVE_DEADLINE)
                 .await
             {
-                Ok(_) => {}
+                // Any answer will do.
+                Ok(_) | Err(ClientError::Server(_)) => {}
                 Err(ClientError::Timeout) => {
                     warn!("Encrypted chat keepalive timed out");
+                    self.inner.keepalive_failed.store(true, Ordering::Relaxed);
                     // Closing the socket ends the read loop, which reports it.
                     self.inner.socket.close().await;
                     return;
@@ -544,6 +676,8 @@ impl Client {
             )
         };
         self.emit(Event::StoreChanged);
+        // A prekey lost after its upload makes the first message with it unreadable.
+        self.save().await?;
         info!(count = keys.len(), "Uploading encrypted chat prekeys");
         self.iq(|id| {
             stanza::prekey_upload(
@@ -616,7 +750,22 @@ impl Client {
     async fn handle_receipt(&self, node: &Node) {
         let _ = self.send_node(&stanza::ack(node, None)).await;
         let kind = node.attr_str("type").unwrap_or_default();
-        let (Some(from), Some(id)) = (node.attr_jid("from"), node.attr_str("id")) else {
+        let Some(from) = node.attr_jid("from") else {
+            return;
+        };
+        if from.server == GROUP_SERVER && node.attr_jid("participant").is_none() {
+            for r in stanza::grouped_receipts(node) {
+                self.emit(Event::Receipt {
+                    chat: from.clone(),
+                    sender: r.user,
+                    ids: vec![r.id],
+                    read: r.read,
+                    timestamp: r.timestamp.unwrap_or_else(now_secs),
+                });
+            }
+            return;
+        }
+        let Some(id) = node.attr_str("id") else {
             return;
         };
         let (chat, sender) = match from.server.as_str() {
@@ -634,22 +783,20 @@ impl Client {
                     .map(str::to_owned),
             );
         }
-        let read = match kind {
-            "" | "delivery" => false,
-            "read" | "read-self" => true,
-            "retry" => {
-                // A device could not decrypt something we sent: encrypt it
-                // again for that device.
-                let client = self.clone();
-                let node = node.clone();
-                tokio::spawn(async move {
-                    if let Err(e) = client.answer_retry(&node, &sender).await {
-                        warn!(device = %sender, error = %e, "Could not send a message again");
-                    }
-                });
-                return;
-            }
-            _ => return,
+        if kind == "retry" {
+            // A device could not decrypt something we sent: encrypt it
+            // again for that device.
+            let client = self.clone();
+            let node = node.clone();
+            tokio::spawn(async move {
+                if let Err(e) = client.answer_retry(&node, &from, &sender).await {
+                    warn!(device = %sender, error = %e, "Could not send a message again");
+                }
+            });
+            return;
+        }
+        let Some(read) = stanza::receipt_read(kind) else {
+            return;
         };
         self.emit(Event::Receipt {
             chat,
@@ -678,7 +825,7 @@ impl Client {
                     info,
                     error: "the message is not available on this device".into(),
                 });
-                let _ = self.send_node(&stanza::ack(node, None)).await;
+                self.reply_when_saved(vec![stanza::ack(node, None)]);
             } else {
                 let _ = self
                     .send_node(&stanza::ack(node, Some(NACK_UNRECOGNIZED_STANZA)))
@@ -718,8 +865,10 @@ impl Client {
                             error: e.to_string(),
                         });
                     }
-                    self.send_retry_receipt(node, &info).await;
-                    let _ = self.send_node(&stanza::ack(node, None)).await;
+                    let mut replies: Vec<Node> =
+                        self.retry_receipt(node, &info).into_iter().collect();
+                    replies.push(stanza::ack(node, None));
+                    self.reply_when_saved(replies);
                     return;
                 }
             }
@@ -729,7 +878,7 @@ impl Client {
         } else {
             stanza::delivery_receipt(node, info.from_me)
         };
-        let _ = self.send_node(&reply).await;
+        self.reply_when_saved(vec![reply]);
     }
 
     /// Decrypt one `<enc>` child. `Ok(None)`: nothing to show (unknown type).
@@ -745,10 +894,9 @@ impl Client {
         let address = address_of(&info.sender);
         let mut store = self.inner.store.lock().expect("store lock");
         let plaintext = match enc.attr_str("type") {
-            Some("pkmsg") if enc.attr_str("state") == Some("false") => {
-                signal::decrypt_prekey(&mut Sessionless(&mut store), &address, ciphertext)
+            Some("pkmsg") => {
+                store.decrypt_prekey(&address, ciphertext, enc.attr_str("state") != Some("false"))
             }
-            Some("pkmsg") => signal::decrypt_prekey(&mut *store, &address, ciphertext),
             Some("msg") => signal::decrypt_whisper(&mut *store, &address, ciphertext),
             Some("skmsg") if info.is_group => {
                 let name = SenderKeyName::new(info.chat.to_string(), address.clone());
@@ -785,19 +933,23 @@ impl Client {
     /// Ask the sender's device to encrypt the message again (whatsmeow
     /// `sendRetryReceipt`); from the second try on, include our keys so it
     /// can start a fresh session.
-    async fn send_retry_receipt(&self, node: &Node, info: &MessageInfo) {
+    fn retry_receipt(&self, node: &Node, info: &MessageInfo) -> Option<Node> {
+        // A message sent again says which try it is, should we have restarted since.
+        let tries = node.child("enc").and_then(|e| e.attr_u64("count"));
         let count = {
-            let mut retries = self.inner.retries.lock().expect("retries lock");
-            let n = retries.entry(info.id.clone()).or_insert(0);
+            let mut retries = self.inner.retry.retries.lock().expect("retries lock");
+            let n = retries
+                .entry(info.id.clone())
+                .or_insert(tries.unwrap_or(0).min(5) as u32);
             *n += 1;
             *n
         };
         if count >= 5 {
-            return;
+            return None;
         }
         let keys = if count > 1 {
             let mut s = self.inner.store.lock().expect("store lock");
-            let (id, public) = s.pre_keys_to_upload(1)[0];
+            let (id, public) = s.pre_key_to_give();
             let k = &s.keys;
             Some(Node::new("keys").children(vec![
                 Node::new("type").bytes(vec![signal::DJB_TYPE]),
@@ -838,9 +990,7 @@ impl Client {
         ];
         children.extend(keys);
         receipt = receipt.children(children);
-        if let Err(e) = self.send_node(&receipt).await {
-            warn!(error = %e, "Could not send a retry receipt");
-        }
+        Some(receipt)
     }
 
     /// Devices of these users (cached), minus this device.
@@ -862,7 +1012,10 @@ impl Client {
             let mut cache = self.inner.devices.lock().expect("devices lock");
             for u in chunk {
                 let theirs: Vec<Jid> = found.iter().filter(|d| d.user == u.user).cloned().collect();
-                cache.insert(u.user.clone(), theirs.clone());
+                // Nobody has no devices for long: ask again next time.
+                if !theirs.is_empty() {
+                    cache.insert(u.user.clone(), theirs.clone());
+                }
                 out.extend(theirs);
             }
         }
@@ -870,7 +1023,8 @@ impl Client {
         Ok(out)
     }
 
-    /// Start sessions with devices we have none with.
+    /// Start sessions with devices we have none with. Without their keys the
+    /// message still goes to the others, as in whatsmeow.
     async fn ensure_sessions(&self, devices: &[Jid]) -> Result<(), ClientError> {
         let missing: Vec<Jid> = {
             let s = self.inner.store.lock().expect("store lock");
@@ -883,15 +1037,25 @@ impl Client {
         if missing.is_empty() {
             return Ok(());
         }
-        let resp = self.iq(|id| stanza::prekey_fetch(id, &missing)).await?;
+        let resp = self.iq(|id| stanza::prekey_fetch(id, &missing)).await;
+        let bundles = match resp {
+            Ok(resp) => stanza::parse_prekey_bundles(&resp).map_err(ClientError::from),
+            Err(e @ (ClientError::Closed | ClientError::Socket(_))) => return Err(e),
+            Err(e) => Err(e),
+        };
+        let bundles = match bundles {
+            Ok(b) => b,
+            Err(e) => {
+                warn!(error = %e, devices = missing.len(), "Could not get prekeys");
+                return Ok(());
+            }
+        };
         let mut store = self.inner.store.lock().expect("store lock");
-        for bundle in stanza::parse_prekey_bundles(&resp)? {
+        for bundle in bundles {
             match bundle {
                 Ok(b) => {
                     let address = address_of(&b.jid);
-                    if let Err(e) =
-                        signal::process_prekey_bundle(&mut *store, &address, &bundle_of(&b))
-                    {
+                    if let Err(e) = store.start_session(&address, &bundle_of(&b)) {
                         warn!(device = %b.jid, error = %e, "Bad prekey bundle");
                     }
                 }
@@ -965,6 +1129,76 @@ impl Client {
     /// Group (whatsmeow `sendGroupV3`): it is encrypted once with our sender
     /// key, and every member device gets that key in a pairwise message.
     pub async fn send(&self, chat: &Jid, draft: &Draft<'_>) -> Result<Sent, ClientError> {
+        self.send_as(chat, draft, &stanza::new_message_id()).await
+    }
+
+    /// `send` with a chosen message id. Trying again with the id of a message
+    /// whose answer was lost sends the very same stanza (whatsmeow
+    /// `retryFrame`), so that whoever has it already does not get it twice.
+    pub async fn send_as(
+        &self,
+        chat: &Jid,
+        draft: &Draft<'_>,
+        id: &str,
+    ) -> Result<Sent, ClientError> {
+        let _guard = self.inner.send_lock.lock().await;
+        let Encrypted {
+            stanza,
+            phash,
+            members,
+        } = match self.inner.retry.unanswered(id, chat) {
+            Some(encrypted) => encrypted,
+            None => self.encrypt(chat, draft, id).await?,
+        };
+        let resp = self.request_raw(id, &stanza, REQUEST_TIMEOUT).await;
+        if matches!(resp, Ok(_) | Err(ClientError::Server(_))) {
+            self.inner.retry.answered(id);
+        }
+        let resp = resp?;
+        let is_group = chat.server == GROUP_SERVER;
+        if let Some(code) = resp.attr_u64("error") {
+            if is_group {
+                // Perhaps the members changed: ask again next time.
+                self.inner
+                    .groups
+                    .lock()
+                    .expect("groups lock")
+                    .remove(&chat.user);
+            }
+            return Err(ClientError::Server(format!(
+                "the server refused the message ({code})"
+            )));
+        }
+        debug!(%chat, %id, "Sent an encrypted message");
+        if resp.attr_str("phash").is_some_and(|p| p != phash) {
+            // Someone added or removed a device (or a member): look again next time.
+            info!(%chat, %id, "The server knows other devices for this chat: asking again next time");
+            let mut cache = self.inner.devices.lock().expect("devices lock");
+            for member in &members {
+                cache.remove(&member.user);
+            }
+            drop(cache);
+            if is_group {
+                self.inner
+                    .groups
+                    .lock()
+                    .expect("groups lock")
+                    .remove(&chat.user);
+            }
+        }
+        Ok(Sent {
+            id: id.to_owned(),
+            timestamp: resp.attr_i64("t").unwrap_or_else(now_secs),
+        })
+    }
+
+    /// Encrypt `draft` and keep a copy for retry receipts.
+    async fn encrypt(
+        &self,
+        chat: &Jid,
+        draft: &Draft<'_>,
+        id: &str,
+    ) -> Result<Encrypted, ClientError> {
         let is_group = match chat.server.as_str() {
             MESSENGER_SERVER => false,
             GROUP_SERVER => true,
@@ -974,8 +1208,6 @@ impl Client {
                 ));
             }
         };
-        let _guard = self.inner.send_lock.lock().await;
-        let id = stanza::new_message_id();
         let mut franking_key = [0u8; 32];
         rand::fill(&mut franking_key);
         let chat_str = chat.to_string();
@@ -994,6 +1226,10 @@ impl Client {
         let devices = self.devices_of(&members).await?;
         self.ensure_sessions(&devices).await?;
         let mut participants = Vec::with_capacity(devices.len());
+        // Reaching only our own devices is not enough, unless this chat is
+        // with ourselves.
+        let own = &self.inner.own.user;
+        let mut reached = members.iter().all(|m| m.user == *own);
         let group = {
             let mut store = self.inner.store.lock().expect("store lock");
             let sender_key = if is_group {
@@ -1020,20 +1256,23 @@ impl Client {
                     None => convert::transport_for_device(Some(&out.payload), sent_to, None),
                 };
                 match signal::encrypt(&mut *store, &address, &plaintext) {
-                    Ok(ct) => participants.push(stanza::encrypted_for(
-                        device,
-                        matches!(ct, Ciphertext::PreKey(_)),
-                        ct.into_bytes(),
-                        // Groups carry the media type on the shared part only.
-                        if is_group { None } else { out.media_type },
-                        out.hide_on_failure,
-                    )),
+                    Ok(ct) => {
+                        reached |= device.user != *own;
+                        participants.push(stanza::encrypted_for(
+                            device,
+                            matches!(ct, Ciphertext::PreKey(_)),
+                            ct.into_bytes(),
+                            // Groups carry the media type on the shared part only.
+                            if is_group { None } else { out.media_type },
+                            out.hide_on_failure,
+                        ));
+                    }
                     Err(e) => warn!(%device, error = %e, "Could not encrypt for a device"),
                 }
             }
             match &sender_key {
                 Some((name, _)) => {
-                    let plaintext = convert::group_transport(&out.payload, &id);
+                    let plaintext = convert::group_transport(&out.payload, id);
                     let ciphertext = signal::group::encrypt(&mut *store, name, &plaintext)
                         .map_err(|e| {
                             ClientError::Server(format!("group encryption failed: {e}"))
@@ -1044,14 +1283,15 @@ impl Client {
             }
         };
         self.emit(Event::StoreChanged);
-        if participants.is_empty() {
+        if participants.is_empty() || !reached {
             return Err(ClientError::Server(if is_group {
                 "none of the group members' devices can receive encrypted messages".into()
             } else {
                 "none of the recipient's devices can receive encrypted messages".into()
             }));
         }
-        let expected = stanza::participant_hash(&{
+        self.save().await?;
+        let phash = stanza::participant_hash(&{
             let mut all = devices.clone();
             all.push(self.inner.own.clone());
             all
@@ -1059,7 +1299,7 @@ impl Client {
         let mut trace_id = [0u8; 16];
         rand::fill(&mut trace_id);
         let node = stanza::message(stanza::Envelope {
-            id: &id,
+            id,
             to: chat,
             stanza_type: out.stanza_type,
             edit: out.edit,
@@ -1070,70 +1310,37 @@ impl Client {
             group: group.map(|ciphertext| stanza::GroupPart {
                 ciphertext,
                 media_type: out.media_type,
-                phash: expected.clone(),
+                phash: phash.clone(),
             }),
         });
-        {
-            let mut sent = self.inner.sent.lock().expect("sent lock");
-            if sent.len() >= SENT_KEPT {
-                sent.pop_front();
-            }
-            sent.push_back(SentCopy {
-                id: id.clone(),
-                chat: chat.clone(),
-                payload: out.payload.clone(),
-                franking_tag: out.franking_tag.clone(),
-                stanza_type: out.stanza_type,
-                media_type: out.media_type,
-            });
-        }
-        let resp = self.request(&id, &node, REQUEST_TIMEOUT).await?;
-        if let Some(code) = resp.attr_u64("error") {
-            if is_group {
-                // Perhaps the members changed: ask again next time.
-                self.inner
-                    .groups
-                    .lock()
-                    .expect("groups lock")
-                    .remove(&chat.user);
-            }
-            return Err(ClientError::Server(format!(
-                "the server refused the message ({code})"
-            )));
-        }
-        debug!(
-            %chat,
-            %id,
-            devices = devices.len(),
-            "Sent an encrypted message"
-        );
-        if resp.attr_str("phash").is_some_and(|p| p != expected) {
-            // Someone added or removed a device (or a member): look again next time.
-            info!(%chat, %id, "The server knows other devices for this chat: asking again next time");
-            let mut cache = self.inner.devices.lock().expect("devices lock");
-            for member in &members {
-                cache.remove(&member.user);
-            }
-            drop(cache);
-            if is_group {
-                self.inner
-                    .groups
-                    .lock()
-                    .expect("groups lock")
-                    .remove(&chat.user);
-            }
-        }
-        Ok(Sent {
-            id,
-            timestamp: resp.attr_i64("t").unwrap_or_else(now_secs),
-        })
+        debug!(stanza = %node, devices = devices.len(), "Sending an encrypted message");
+        let encrypted = Encrypted {
+            stanza: binary::marshal(&node),
+            phash,
+            members,
+        };
+        self.inner.retry.keep(SentCopy {
+            id: id.to_owned(),
+            chat: chat.clone(),
+            payload: out.payload,
+            franking_tag: out.franking_tag,
+            stanza_type: out.stanza_type,
+            media_type: out.media_type,
+            unanswered: Some(encrypted.clone()),
+        });
+        Ok(encrypted)
     }
 
     /// Answer a retry receipt from `device` (whatsmeow `handleRetryReceipt`):
     /// start the session over with the keys it sent (or fresh ones when it
     /// keeps failing), and send it the message again, with our sender key in
-    /// groups.
-    async fn answer_retry(&self, receipt: &Node, device: &Jid) -> Result<(), ClientError> {
+    /// groups. `from` is the group, or the device itself.
+    async fn answer_retry(
+        &self,
+        receipt: &Node,
+        from: &Jid,
+        device: &Jid,
+    ) -> Result<(), ClientError> {
         let Some(retry) = receipt.child("retry") else {
             return Err(ClientError::Server("retry receipt without details".into()));
         };
@@ -1143,21 +1350,12 @@ impl Client {
             ));
         };
         let count = retry.attr_u64("count").unwrap_or(1);
-        let Some(copy) = self
-            .inner
-            .sent
-            .lock()
-            .expect("sent lock")
-            .iter()
-            .rev()
-            .find(|m| m.id == id)
-            .cloned()
-        else {
-            info!(%id, %device, "Retry receipt for a message this run did not send");
+        let Some(copy) = self.inner.retry.sent_copy(id, from, &self.inner.own) else {
+            info!(%id, %device, "Retry receipt for a message we no longer have");
             return Ok(());
         };
         {
-            let mut resent = self.inner.resent.lock().expect("resent lock");
+            let mut resent = self.inner.retry.resent.lock().expect("resent lock");
             let n = resent
                 .entry((device.to_string(), id.to_owned()))
                 .or_default();
@@ -1188,14 +1386,9 @@ impl Client {
         let (prekey, ciphertext) = {
             let mut store = self.inner.store.lock().expect("store lock");
             if let Some(b) = &bundle {
-                let keys = bundle_of(b);
-                let mut started = signal::process_prekey_bundle(&mut *store, &address, &keys);
-                if matches!(started, Err(signal::Error::UntrustedIdentity(_))) {
-                    // A reinstalled app: trust its new key, as whatsmeow does.
-                    store.forget_identity(&address);
-                    started = signal::process_prekey_bundle(&mut *store, &address, &keys);
-                }
-                started.map_err(|e| ClientError::Server(format!("bad keys from {device}: {e}")))?;
+                store
+                    .start_session(&address, &bundle_of(b))
+                    .map_err(|e| ClientError::Server(format!("bad keys from {device}: {e}")))?;
             }
             if !store.has_session(&address) {
                 return Err(ClientError::Server(format!("no session with {device}")));
@@ -1220,6 +1413,7 @@ impl Client {
             (matches!(ct, Ciphertext::PreKey(_)), ct.into_bytes())
         };
         self.emit(Event::StoreChanged);
+        self.save().await?;
         let node = stanza::resend(stanza::Resend {
             receipt,
             id,
@@ -1249,7 +1443,7 @@ impl Client {
             .lock()
             .expect("store lock")
             .has_session(&address_of(device));
-        let mut recreated = self.inner.recreated.lock().expect("recreated lock");
+        let mut recreated = self.inner.retry.recreated.lock().expect("recreated lock");
         let now = std::time::Instant::now();
         if !has_session {
             recreated.insert(device.to_string(), now);
@@ -1282,6 +1476,23 @@ impl Client {
         match stanza::read_receipt(chat, sender, ids, now_secs()) {
             Some(node) => self.send_node(&node).await,
             None => Ok(()),
+        }
+    }
+}
+
+/// Send held replies in order, each once the backend says it saved. Ends with
+/// the client.
+async fn send_when_saved(socket: NoiseSocket, mut held: mpsc::UnboundedReceiver<HeldReplies>) {
+    while let Some((saved, replies)) = held.recv().await {
+        if saved.await != Ok(true) {
+            warn!("A message could not be saved: not confirming it");
+            continue;
+        }
+        for node in replies {
+            debug!(stanza = %node, "Sending encrypted chat stanza");
+            if let Err(e) = socket.send(&binary::marshal(&node)).await {
+                debug!(error = %e, "Could not confirm a message");
+            }
         }
     }
 }
@@ -1319,6 +1530,8 @@ fn empty_device_identity() -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::socket::testing::{Peer, pair};
+    use super::super::store::DeviceKeys;
     use super::*;
 
     fn login() -> LoginInfo {
@@ -1354,6 +1567,258 @@ mod tests {
         };
         assert!(f(413).cat_invalid() && f(414).cat_invalid() && !f(401).cat_invalid());
         assert!(f(401).logged_out() && f(403).logged_out() && !f(503).logged_out());
+        assert!(f(400).cat_invalid() && !f(400).logged_out());
+        assert!(f(415).logged_out() && f(418).logged_out());
+        let stream = |code: &str| DisconnectReason::StreamError(code.into());
+        assert!(stream("413").cat_invalid() && !stream("515").cat_invalid());
+    }
+
+    /// A client on a local connection, with the server's side in our hands.
+    struct Rig {
+        client: Client,
+        events: mpsc::UnboundedReceiver<Event>,
+        server: Peer,
+    }
+
+    fn device(user: &str, n: u16) -> Jid {
+        let mut jid = Jid::new(user, MESSENGER_SERVER);
+        jid.device = n;
+        jid
+    }
+
+    async fn rig(retry: Arc<RetryState>) -> Rig {
+        let (socket, frames, server) = pair().await;
+        let store = DeviceStore::new("100", DeviceKeys::generate());
+        let (tx, events) = mpsc::unbounded_channel();
+        let store = Arc::new(StdMutex::new(store));
+        let client = Client::start(socket, frames, store, device("100", 7), tx, retry);
+        Rig {
+            client,
+            events,
+            server,
+        }
+    }
+
+    impl Rig {
+        /// The next save asked for; other events are skipped.
+        async fn save_asked(&mut self) -> (bool, oneshot::Sender<bool>) {
+            loop {
+                if let Event::Save { messages, done } = self.events.recv().await.unwrap() {
+                    return (messages, done);
+                }
+            }
+        }
+
+        async fn received(&mut self) -> Node {
+            let frame = tokio::time::timeout(Duration::from_secs(5), self.server.recv());
+            binary::unmarshal(&frame.await.expect("a stanza")).unwrap()
+        }
+
+        async fn hears_nothing(&mut self) {
+            let frame = tokio::time::timeout(Duration::from_millis(200), self.server.recv());
+            assert!(frame.await.is_err());
+        }
+
+        /// A session with a device of `user`, which is returned.
+        fn meet(&self, user: &str) -> DeviceStore {
+            let mut them = DeviceStore::new(user, DeviceKeys::generate());
+            let bundle = PreKeyBundle {
+                registration_id: 1,
+                device_id: 1,
+                pre_key: Some(them.pre_key_to_give()),
+                signed_pre_key_id: them.keys.signed_pre_key_id,
+                signed_pre_key: them.keys.signed_pre_key_public,
+                signed_pre_key_signature: them.keys.signed_pre_key_signature,
+                identity_key: them.keys.identity_public,
+            };
+            let address = address_of(&device(user, 1));
+            let mut store = self.client.inner.store.lock().unwrap();
+            store.start_session(&address, &bundle).unwrap();
+            drop(store);
+            self.knows(user, vec![device(user, 1)]);
+            them
+        }
+
+        fn knows(&self, user: &str, devices: Vec<Jid>) {
+            let mut cache = self.client.inner.devices.lock().unwrap();
+            cache.insert(user.into(), devices);
+        }
+
+        fn sends(&self, id: &'static str) -> tokio::task::JoinHandle<Result<Sent, ClientError>> {
+            let client = self.client.clone();
+            tokio::spawn(async move {
+                let draft = Draft::Text {
+                    text: "hi",
+                    reply_to: None,
+                    mentioned: &[],
+                };
+                let chat = Jid::new("200", MESSENGER_SERVER);
+                client.send_as(&chat, &draft, id).await
+            })
+        }
+    }
+
+    fn incoming(id: &str) -> Node {
+        Node::new("message")
+            .attr("id", id)
+            .attr("from", device("200", 1))
+            .attr("type", "text")
+            .attr("t", "1700000000")
+            .children(vec![
+                Node::new("enc")
+                    .attr("v", "3")
+                    .attr("type", "msg")
+                    .bytes(vec![1, 2, 3]),
+            ])
+    }
+
+    #[tokio::test]
+    async fn a_message_is_confirmed_only_once_saved() {
+        let mut rig = rig(Arc::default()).await;
+        // Unreadable messages: each asks for a resend, then is acked.
+        rig.server.send(&binary::marshal(&incoming("A"))).await;
+        rig.server.send(&binary::marshal(&incoming("B"))).await;
+        let (messages, a) = rig.save_asked().await;
+        assert!(messages);
+        let (_, b) = rig.save_asked().await;
+        b.send(true).unwrap();
+        rig.hears_nothing().await;
+        // A was not saved: the server must send it again.
+        a.send(false).unwrap();
+        let retry = rig.received().await;
+        assert_eq!(retry.tag, "receipt");
+        assert_eq!(retry.attr_str("id"), Some("B"));
+        let ack = rig.received().await;
+        assert_eq!((ack.tag.as_str(), ack.attr_str("id")), ("ack", Some("B")));
+        rig.hears_nothing().await;
+    }
+
+    #[tokio::test]
+    async fn retry_receipts_count_on_and_never_share_a_pre_key() {
+        let rig = rig(Arc::default()).await;
+        let count = |r: &Node| r.child("retry").unwrap().attr_u64("count");
+        let key = |r: &Node| {
+            let key = r.child("keys")?.child("key")?.child("value")?;
+            Some(key.content_bytes()?.to_vec())
+        };
+        let ask = |node: &Node| {
+            let info = stanza::parse_message_info(node, "100").unwrap();
+            rig.client.retry_receipt(node, &info)
+        };
+        assert_eq!(key(&ask(&incoming("A")).unwrap()), None);
+        ask(&incoming("B"));
+        let a = ask(&incoming("A")).unwrap();
+        let b = ask(&incoming("B")).unwrap();
+        assert_eq!((count(&a), count(&b)), (Some(2), Some(2)));
+        assert!(key(&a).is_some());
+        assert_ne!(key(&a), key(&b));
+        // A second try that comes after a restart.
+        let mut again = incoming("C");
+        let enc = Node::new("enc").attr("type", "msg").attr("count", "2");
+        again = again.children(vec![enc]);
+        assert_eq!(count(&ask(&again).unwrap()), Some(3));
+    }
+
+    #[tokio::test]
+    async fn nothing_is_sent_with_unsaved_keys() {
+        let mut rig = rig(Arc::default()).await;
+        rig.meet("200");
+        rig.knows("100", vec![]);
+        let sending = rig.sends("1");
+        let (messages, done) = rig.save_asked().await;
+        assert!(!messages);
+        rig.hears_nothing().await;
+        done.send(false).unwrap();
+        assert!(matches!(sending.await.unwrap(), Err(ClientError::NotSaved)));
+        rig.hears_nothing().await;
+    }
+
+    #[tokio::test]
+    async fn a_lost_answer_is_retried_with_the_same_stanza() {
+        let retry = Arc::<RetryState>::default();
+        let mut first = rig(retry.clone()).await;
+        first.meet("200");
+        first.knows("100", vec![]);
+        let sending = first.sends("1");
+        first.save_asked().await.1.send(true).unwrap();
+        let lost = first.received().await;
+        assert_eq!(lost.tag, "message");
+        drop(first.server);
+        assert!(sending.await.unwrap().is_err());
+
+        // The next connection: nothing is encrypted again.
+        let mut second = rig(retry).await;
+        let sending = second.sends("1");
+        assert_eq!(second.received().await, lost);
+        let ack = Node::new("ack").attr("id", "1").attr("class", "message");
+        let ack = binary::marshal(&ack.attr("t", "1700000000"));
+        second.server.send(&ack).await;
+        assert_eq!(sending.await.unwrap().unwrap().timestamp, 1_700_000_000);
+        let chat = Jid::new("200", MESSENGER_SERVER);
+        assert!(second.client.inner.retry.unanswered("1", &chat).is_none());
+        // And a device of that person may still ask for it again.
+        let own = second.client.own_jid();
+        let asker = device("200", 1);
+        assert!(
+            second
+                .client
+                .inner
+                .retry
+                .sent_copy("1", &asker, own)
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn reaching_only_our_own_devices_is_an_error() {
+        let mut rig = rig(Arc::default()).await;
+        rig.meet("100");
+        rig.knows("200", vec![]);
+        let sending = rig.sends("1");
+        let err = sending.await.unwrap().unwrap_err().to_string();
+        assert!(err.contains("recipient's devices"), "{err}");
+        rig.hears_nothing().await;
+    }
+
+    #[test]
+    fn sent_messages_are_only_for_their_chat() {
+        let retry = RetryState::default();
+        let group: Jid = "555@g.us".parse().unwrap();
+        for (id, chat) in [
+            ("1", Jid::new("200", MESSENGER_SERVER)),
+            ("2", group.clone()),
+        ] {
+            retry.keep(SentCopy {
+                id: id.into(),
+                chat,
+                payload: Default::default(),
+                franking_tag: vec![],
+                stanza_type: "text",
+                media_type: None,
+                unanswered: None,
+            });
+        }
+        let own = device("100", 7);
+        let has = |id, from: &Jid| retry.sent_copy(id, from, &own).is_some();
+        assert!(has("1", &device("200", 3)) && has("1", &device("100", 0)));
+        assert!(!has("1", &device("300", 0)) && !has("1", &group));
+        assert!(has("2", &group) && !has("2", &device("300", 0)));
+    }
+
+    #[tokio::test]
+    async fn a_dead_connection_is_reported_as_such() {
+        let mut rig = rig(Arc::default()).await;
+        // What the keepalive does when the server is silent.
+        let inner = &rig.client.inner;
+        inner.keepalive_failed.store(true, Ordering::Relaxed);
+        inner.socket.close().await;
+        let end = tokio::time::timeout(Duration::from_secs(5), rig.events.recv()).await;
+        assert!(matches!(
+            end,
+            Ok(Some(Event::Disconnected(
+                DisconnectReason::KeepaliveTimeout
+            )))
+        ));
     }
 
     #[test]

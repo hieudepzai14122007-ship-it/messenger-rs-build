@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use crate::model::{ChatMessage, Presence, ReadReceipt, ThreadKey, ThreadSummary};
+use crate::model::{ChatMessage, Presence, ReadReceipt, Sticker, ThreadKey, ThreadSummary};
 
 /// A typing indicator goes away this long after the last "typing" from the server
 /// (it repeats them every ~3 s while someone types).
@@ -38,6 +38,8 @@ pub struct Store {
     messages: HashMap<ThreadKey, Vec<ChatMessage>>,
     /// Why a send failed, by otid.
     send_errors: HashMap<String, String>,
+    /// Stickers being sent or that failed, by otid, to send them again.
+    stickers: HashMap<String, Sticker>,
     /// Upload progress (0..=1) of files being sent, by otid.
     uploads: HashMap<String, f32>,
     /// The other people's read positions, per chat.
@@ -210,6 +212,16 @@ impl Store {
             .find_map(|a| a.local_path.clone())
     }
 
+    /// A sticker is being sent.
+    pub fn sticker_sent(&mut self, otid: &str, sticker: Sticker) {
+        self.stickers.insert(otid.to_string(), sticker);
+    }
+
+    /// The sticker of a failed message, to send it again.
+    pub fn take_sticker(&mut self, otid: &str) -> Option<Sticker> {
+        self.stickers.remove(otid)
+    }
+
     pub fn send_error(&self, otid: &str) -> Option<&str> {
         self.send_errors.get(otid).map(String::as_str)
     }
@@ -301,6 +313,9 @@ impl Store {
         result: Result<String, String>,
     ) {
         self.uploads.remove(otid);
+        if result.is_ok() {
+            self.stickers.remove(otid);
+        }
         let Some(list) = self.messages.get_mut(&thread) else {
             return;
         };
@@ -329,7 +344,8 @@ impl Store {
         }
     }
 
-    /// Turn a failed message back into a pending one with a fresh otid.
+    /// Turn a failed message back into a pending one with the otid to send it
+    /// with (which can be the one it had).
     /// Returns the text to send again and the message it replies to.
     pub fn retry(
         &mut self,
@@ -463,6 +479,37 @@ mod tests {
         assert_eq!(m.id, "o2");
         assert_eq!(s.send_error("o1"), None);
         assert!(s.retry(1, "o1", "o3", 400).is_none());
+    }
+
+    #[test]
+    fn a_message_can_be_sent_again_under_its_own_id() {
+        let mut s = Store::default();
+        s.add_pending(msg("o1", Some("o1"), 200, true));
+        s.apply_send_result(1, "o1", Err("offline".into()));
+        assert!(s.retry(1, "o1", "o1", 300).is_some());
+        assert!(s.send_error("o1").is_none());
+        s.apply_send_result(1, "o1", Ok("o1".into()));
+        s.upsert_messages(1, vec![msg("o1", Some("o1"), 310, false)]);
+        let list = s.messages(1);
+        assert_eq!(list.len(), 1);
+        assert!(!list[0].pending && !list[0].failed);
+    }
+
+    #[test]
+    fn a_failed_sticker_is_kept_to_send_again() {
+        let mut s = Store::default();
+        let sticker = Sticker {
+            id: "5".into(),
+            ..Default::default()
+        };
+        for otid in ["o1", "o2"] {
+            s.sticker_sent(otid, sticker.clone());
+            s.add_pending(msg(otid, Some(otid), 200, true));
+        }
+        s.apply_send_result(1, "o1", Err("offline".into()));
+        s.apply_send_result(1, "o2", Ok("mid.b".into()));
+        assert_eq!(s.take_sticker("o1"), Some(sticker));
+        assert_eq!(s.take_sticker("o2"), None);
     }
 
     #[test]

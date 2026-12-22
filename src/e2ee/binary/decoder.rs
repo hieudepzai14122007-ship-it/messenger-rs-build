@@ -294,6 +294,7 @@ fn unpack_byte(tag: u8, value: u8) -> Result<char, Error> {
         (_, 0..=9) => b'0' + value,
         (NIBBLE_8, 10) => b'-',
         (NIBBLE_8, 11) => b'.',
+        (NIBBLE_8, 12) => b':',
         // Pads odd-length strings (the caller drops it); kept like whatsmeow elsewhere.
         (NIBBLE_8, 15) => 0,
         (HEX_8, 10..=15) => b'A' + value - 10,

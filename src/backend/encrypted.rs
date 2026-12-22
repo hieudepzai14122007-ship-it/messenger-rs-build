@@ -6,16 +6,19 @@
 //! on this computer (`store::save_e2ee_history`). Only messages that arrive
 //! after this computer was set up can be read.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use super::{Backend, Internal, backoff, store};
 use crate::e2ee::binary::{GROUP_SERVER, Jid, MESSENGER_SERVER};
-use crate::e2ee::client::{Client, DisconnectReason, Event, LoginInfo, Sent, SharedStore};
+use crate::e2ee::client::{
+    Client, DisconnectReason, Event, LoginInfo, RetryState, Sent, SharedStore,
+};
 use crate::e2ee::convert::{Content, Draft, Incoming, MessageRef};
 use crate::e2ee::media;
 use crate::e2ee::register::{self, Account, RegisterError};
@@ -31,6 +34,10 @@ use crate::proto::http::config::PageConfig;
 const DEVICE_SAVE_DELAY: Duration = Duration::from_secs(1);
 /// Changed chats are written this long after the first change.
 const HISTORY_SAVE_DELAY: Duration = Duration::from_secs(2);
+/// After a failed write of the device store, the next try.
+const SAVE_RETRY_DELAY: Duration = Duration::from_secs(30);
+/// How long [`Encrypted::stop`] waits for the task, then for the connection.
+const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 /// Messenger web's app id, used if the page does not give one.
 const MESSENGER_WEB_APP_ID: i64 = 2_220_391_788_200_892;
 /// Read receipts name at most this many messages.
@@ -90,14 +97,91 @@ pub(super) enum Update {
         generation: u64,
     },
     Event(Box<Event>),
+    Save(DeviceSave),
 }
 
-/// The device store the task opened, and the files' generation.
-type DeviceSlot = Arc<OnceLock<(SharedStore, u64)>>;
+/// The device store the task opened, and its file.
+struct DeviceFile {
+    store: SharedStore,
+    /// The files' generation when the store was read.
+    generation: u64,
+    /// Number of the newest copy taken of the store, and of the newest written:
+    /// an older copy never lands on disk after a newer one.
+    taken: AtomicU64,
+    written: Mutex<u64>,
+}
+
+/// A copy of the device store to write.
+struct Snapshot {
+    number: u64,
+    json: String,
+}
+
+impl DeviceFile {
+    fn new(store: SharedStore, generation: u64) -> Self {
+        Self {
+            store,
+            generation,
+            taken: AtomicU64::new(0),
+            written: Mutex::new(0),
+        }
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        let store = self.store.lock().expect("device store lock");
+        Snapshot {
+            number: self.taken.fetch_add(1, Ordering::Relaxed) + 1,
+            json: store.to_json(),
+        }
+    }
+
+    /// Write `snapshot` unless a newer one is on disk. `false`: it failed.
+    fn write(&self, snapshot: &Snapshot) -> bool {
+        self.write_with(snapshot, |json| {
+            store::save_e2ee_device(self.generation, json)
+        })
+    }
+
+    fn write_with(
+        &self,
+        snapshot: &Snapshot,
+        save: impl FnOnce(&str) -> anyhow::Result<()>,
+    ) -> bool {
+        let mut written = self.written.lock().expect("device file lock");
+        if snapshot.number <= *written {
+            return true;
+        }
+        match save(&snapshot.json) {
+            Ok(()) => {
+                *written = snapshot.number;
+                true
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = format!("{e:#}"),
+                    "could not save the encryption keys"
+                );
+                false
+            }
+        }
+    }
+}
+
+/// Write the changed chats, then this copy of the device store, and answer
+/// `done`. In that order: once the store on disk has read a message, the
+/// message cannot be decrypted again.
+pub(super) struct DeviceSave {
+    device: Arc<DeviceFile>,
+    snapshot: Snapshot,
+    done: oneshot::Sender<bool>,
+}
+
+type DeviceSlot = Arc<OnceLock<Arc<DeviceFile>>>;
 
 /// The encrypted-chat connection of a session; stopped when dropped.
 pub(super) struct Encrypted {
-    task: JoinHandle<()>,
+    /// `None` once stopped.
+    task: Option<JoinHandle<()>>,
     retry: Arc<Notify>,
     client: Option<Client>,
     device: DeviceSlot,
@@ -113,10 +197,27 @@ impl Encrypted {
         let device = DeviceSlot::default();
         let task = tokio::spawn(run(seed, http, out, retry.clone(), device.clone()));
         Self {
-            task,
+            task: Some(task),
             retry,
             client: None,
             device,
+        }
+    }
+
+    /// Whether the task still runs: it ends when encrypted chats failed for good.
+    pub(super) fn is_running(&self) -> bool {
+        self.task.as_ref().is_some_and(|t| !t.is_finished())
+    }
+
+    /// End the task and its connection, and wait for that (not for long), so no
+    /// message or key change comes after. The device is saved on drop.
+    pub(super) async fn stop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+            let _ = tokio::time::timeout(STOP_TIMEOUT, task).await;
+        }
+        if let Some(client) = self.client.take() {
+            let _ = tokio::time::timeout(STOP_TIMEOUT, client.close()).await;
         }
     }
 
@@ -127,8 +228,8 @@ impl Encrypted {
 
     /// This computer's encrypted-chat identity key pair, once the keys are open.
     pub(super) fn identity(&self) -> Option<crate::e2ee::signal::KeyPair> {
-        let (store, _) = self.device.get()?;
-        let keys = &store.lock().expect("device store lock").keys;
+        let device = self.device.get()?;
+        let keys = &device.store.lock().expect("device store lock").keys;
         Some(crate::e2ee::signal::KeyPair {
             private: keys.identity_private,
             public: keys.identity_public,
@@ -139,17 +240,13 @@ impl Encrypted {
 impl Drop for Encrypted {
     fn drop(&mut self) {
         // The task's own copy of the client closes the connection as it ends.
-        self.task.abort();
+        if let Some(task) = &self.task {
+            task.abort();
+        }
         // Write what the task had not saved yet: a lost session step would make
         // our next messages look like repeats to the people we write to.
-        if let Some((device, generation)) = self.device.get() {
-            let json = device.lock().expect("device store lock").to_json();
-            if let Err(e) = store::save_e2ee_device(*generation, &json) {
-                tracing::warn!(
-                    error = format!("{e:#}"),
-                    "could not save the encryption keys"
-                );
-            }
+        if let Some(device) = self.device.get() {
+            device.write(&device.snapshot());
         }
     }
 }
@@ -177,13 +274,99 @@ pub(super) struct Kept {
     /// The write in progress: the next one waits for it, so an older copy of a
     /// chat can never land on disk after a newer one.
     last_write: Option<tokio::task::JoinHandle<()>>,
+    /// Number of the newest write.
+    writes: u64,
+    unwritten: Arc<Mutex<Unwritten>>,
+}
+
+/// The chats handed to a write that are not on disk yet.
+#[derive(Default)]
+struct Unwritten {
+    /// The newest write each chat was handed to.
+    chats: HashMap<ThreadKey, u64>,
+    /// Number of the newest write that ended.
+    ended: u64,
 }
 
 impl Kept {
     /// The chat was deleted: nothing of it is left to write.
     pub(super) fn forget(&mut self, thread: ThreadKey) {
         self.dirty.remove(&thread);
+        self.unwritten().chats.remove(&thread);
     }
+
+    fn unwritten(&self) -> std::sync::MutexGuard<'_, Unwritten> {
+        self.unwritten.lock().expect("unwritten chats lock")
+    }
+
+    /// Wait for the write in progress, so its files are on disk.
+    pub(super) async fn finish(&mut self) {
+        if let Some(write) = &mut self.last_write {
+            let _ = write.await;
+            self.last_write = None;
+        }
+    }
+
+    /// The changed chats, and the ones an earlier write could not save, handed
+    /// to a new write; returns its number.
+    fn start_write(&mut self) -> (u64, Vec<ThreadKey>) {
+        self.writes += 1;
+        let number = self.writes;
+        let mut unwritten = self.unwritten.lock().expect("unwritten chats lock");
+        let ended = unwritten.ended;
+        let failed = unwritten.chats.iter().filter(|(_, n)| **n <= ended);
+        self.dirty.extend(failed.map(|(thread, _)| *thread));
+        let chats: Vec<ThreadKey> = self.dirty.drain().collect();
+        unwritten.chats.extend(chats.iter().map(|t| (*t, number)));
+        (number, chats)
+    }
+}
+
+/// Write `chats` as write `number`. `false` if they, or chats of an earlier
+/// write, are not on disk.
+fn write_chats(
+    unwritten: &Mutex<Unwritten>,
+    number: u64,
+    chats: Vec<(ThreadKey, Vec<ChatMessage>)>,
+    save: impl Fn(ThreadKey, &str) -> anyhow::Result<()>,
+    delete: impl Fn(ThreadKey) -> anyhow::Result<()>,
+) -> bool {
+    let lock = || unwritten.lock().expect("unwritten chats lock");
+    for (thread, messages) in chats {
+        // Deleted since.
+        if !lock().chats.contains_key(&thread) {
+            continue;
+        }
+        let saved = serde_json::to_string(&messages)
+            .map_err(anyhow::Error::from)
+            .and_then(|json| save(thread, &json));
+        let result = saved.and_then(|()| {
+            let mut unwritten = lock();
+            match unwritten.chats.get(&thread) {
+                Some(n) if *n == number => {
+                    unwritten.chats.remove(&thread);
+                    Ok(())
+                }
+                // A newer copy is on its way.
+                Some(_) => Ok(()),
+                // Deleted while it was being written: its file must not stay.
+                None => {
+                    drop(unwritten);
+                    delete(thread)
+                }
+            }
+        });
+        if let Err(e) = result {
+            tracing::warn!(
+                thread,
+                error = format!("{e:#}"),
+                "could not keep encrypted messages"
+            );
+        }
+    }
+    let mut unwritten = lock();
+    unwritten.ended = number;
+    unwritten.chats.values().all(|n| *n > number)
 }
 
 struct Cat {
@@ -231,30 +414,46 @@ fn end_of(reason: &DisconnectReason) -> End {
     }
 }
 
-/// The device store for `fbid` (new keys if there is none, or it belongs to
-/// another account) and the kept messages. Returns the files' generation too.
+/// What `device.json` holds.
+enum Stored {
+    Ours(Box<DeviceStore>),
+    /// The keys of another account.
+    Other,
+    Damaged,
+}
+
+fn read_device(json: &str, fbid: &str) -> Result<Stored, StoreError> {
+    match DeviceStore::from_json(json) {
+        Ok(s) if s.fbid == fbid => Ok(Stored::Ours(Box::new(s))),
+        Ok(_) => Ok(Stored::Other),
+        Err(e @ StoreError::Version) => Err(e),
+        Err(e) => {
+            tracing::warn!(error = %e, "unreadable encrypted chat keys: starting over");
+            Ok(Stored::Damaged)
+        }
+    }
+}
+
+/// The device store for `fbid` (new keys if there is none, it is damaged, or
+/// it belongs to another account) and the kept messages. Returns the files' generation too.
 #[allow(clippy::type_complexity)]
 fn open(fbid: &str) -> anyhow::Result<(DeviceStore, Vec<(ThreadKey, Vec<ChatMessage>)>, u64)> {
-    let existing = match store::load_e2ee_device()? {
-        Some(json) => match DeviceStore::from_json(&json) {
-            Ok(s) if s.fbid == fbid => Some(s),
-            Ok(_) => {
-                tracing::info!("encrypted chat keys belong to another account: starting over");
-                None
+    let stored = store::load_e2ee_device()?
+        .map(|json| read_device(&json, fbid))
+        .transpose()?;
+    let device = match stored {
+        Some(Stored::Ours(d)) => *d,
+        other => {
+            match other {
+                Some(Stored::Other) => {
+                    tracing::info!("encrypted chat keys belong to another account: starting over");
+                    // That account's keys and messages go.
+                    store::delete_e2ee()?;
+                }
+                // Only the keys are lost: the kept messages exist nowhere else.
+                Some(Stored::Damaged) => store::set_aside_e2ee_device()?,
+                _ => {}
             }
-            Err(e @ StoreError::Version) => return Err(e.into()),
-            Err(e) => {
-                tracing::warn!(error = %e, "unreadable encrypted chat keys: starting over");
-                None
-            }
-        },
-        None => None,
-    };
-    let device = match existing {
-        Some(d) => d,
-        None => {
-            // Another account's keys and messages go.
-            store::delete_e2ee()?;
             let d = DeviceStore::new(fbid, DeviceKeys::generate());
             store::save_e2ee_device(store::e2ee_generation(), &d.to_json())?;
             d
@@ -271,17 +470,34 @@ fn open(fbid: &str) -> anyhow::Result<(DeviceStore, Vec<(ThreadKey, Vec<ChatMess
     Ok((device, history, generation))
 }
 
-async fn save_device(store: &SharedStore, generation: u64) {
-    let json = store.lock().expect("device store lock").to_json();
-    let saved =
-        tokio::task::spawn_blocking(move || store::save_e2ee_device(generation, &json)).await;
-    match saved {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => tracing::warn!(
-            error = format!("{e:#}"),
-            "could not save the encryption keys"
-        ),
-        Err(e) => tracing::warn!(error = %e, "could not save the encryption keys"),
+/// Copy the device store, off the async threads (it can be large).
+async fn take_snapshot(device: &Arc<DeviceFile>) -> Option<Snapshot> {
+    let device = device.clone();
+    tokio::task::spawn_blocking(move || device.snapshot())
+        .await
+        .inspect_err(|e| tracing::warn!(error = %e, "could not save the encryption keys"))
+        .ok()
+}
+
+/// Have the backend loop write the changed chats, then `snapshot`.
+fn ask_save(
+    device: &Arc<DeviceFile>,
+    snapshot: Snapshot,
+    out: &mpsc::UnboundedSender<Internal>,
+) -> oneshot::Receiver<bool> {
+    let (done, answer) = oneshot::channel();
+    let _ = out.send(Internal::Encrypted(Update::Save(DeviceSave {
+        device: device.clone(),
+        snapshot,
+        done,
+    })));
+    answer
+}
+
+/// Save the chats changed so far and the device store, and wait for it.
+async fn save_device(device: &Arc<DeviceFile>, out: &mpsc::UnboundedSender<Internal>) {
+    if let Some(snapshot) = take_snapshot(device).await {
+        let _ = ask_save(device, snapshot, out).await;
     }
 }
 
@@ -313,7 +529,10 @@ async fn run(
     };
     send(Update::History { chats, generation });
     let store: SharedStore = Arc::new(Mutex::new(device));
-    let _ = slot.set((store.clone(), generation));
+    let device = Arc::new(DeviceFile::new(store.clone(), generation));
+    let _ = slot.set(device.clone());
+    // Kept over reconnects: other devices ask again for messages sent before.
+    let mut resend = Arc::new(RetryState::default());
     let mut cat = Cat {
         token: seed.cat.clone(),
         expiry: seed.cat_expiry,
@@ -323,9 +542,9 @@ async fn run(
     // a second logout in a row stops trying.
     let mut new_device = false;
     loop {
-        let (end, connected) = connect_once(&seed, &http, &store, &mut cat, generation, &out).await;
+        let (end, connected) = connect_once(&seed, &http, &device, &mut cat, &resend, &out).await;
         send(Update::Client(None));
-        save_device(&store, generation).await;
+        save_device(&device, &out).await;
         if connected {
             attempt = 0;
             new_device = false;
@@ -348,7 +567,8 @@ async fn run(
                 new_device = true;
                 *store.lock().expect("device store lock") =
                     DeviceStore::new(&seed.fbid, DeviceKeys::generate());
-                save_device(&store, generation).await;
+                resend = Arc::new(RetryState::default());
+                save_device(&device, &out).await;
                 continue;
             }
         };
@@ -371,14 +591,12 @@ async fn run(
 async fn connect_once(
     seed: &Seed,
     http: &HttpClient,
-    store: &SharedStore,
+    device: &Arc<DeviceFile>,
     cat: &mut Cat,
-    generation: u64,
+    resend: &Arc<RetryState>,
     out: &mpsc::UnboundedSender<Internal>,
 ) -> (End, bool) {
-    let send = |u: Update| {
-        let _ = out.send(Internal::Encrypted(u));
-    };
+    let store = &device.store;
     let stale = cat.token.is_empty() || (cat.expiry > 0 && cat.expiry <= now_secs() + 60);
     if stale && let Err(e) = refresh(http, cat).await {
         return (End::Retry(e), false);
@@ -392,10 +610,10 @@ async fn connect_once(
         if let Err(end) = register_device(seed, http, store, cat).await {
             return (end, false);
         }
-        save_device(store, generation).await;
+        save_device(device, out).await;
     }
 
-    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (tx, rx) = mpsc::unbounded_channel();
     let login = LoginInfo {
         fbid: seed.fbid.clone(),
         cat: cat.token.clone(),
@@ -403,35 +621,124 @@ async fn connect_once(
         url: seed.url.clone(),
         origin: seed.origin.clone(),
     };
-    let client = match Client::connect(&login, store.clone(), tx).await {
+    let client = match Client::connect(&login, store.clone(), tx, resend.clone()).await {
         Ok(c) => CloseOnDrop(c),
         Err(e) => return (End::Retry(e.to_string()), false),
     };
-    let mut connected = false;
-    let mut save_at: Option<tokio::time::Instant> = None;
+    let mut link = Link {
+        out,
+        client: Some(&client.0),
+        connected: false,
+        save_at: None,
+        waiting: Vec::new(),
+    };
+    let end = follow(&mut link, rx, device).await;
+    (end, link.connected)
+}
+
+/// A connection being followed: passes its events on to the backend loop, and
+/// collects what asks for the device store to be saved.
+struct Link<'a> {
+    out: &'a mpsc::UnboundedSender<Internal>,
+    client: Option<&'a Client>,
+    connected: bool,
+    /// When the changed device store is written at the latest.
+    save_at: Option<tokio::time::Instant>,
+    /// Who waits for everything up to now to be on disk ([`Event::Save`]).
+    waiting: Vec<oneshot::Sender<bool>>,
+}
+
+impl Link<'_> {
+    fn send(&self, u: Update) {
+        let _ = self.out.send(Internal::Encrypted(u));
+    }
+
+    /// Handle one event; `Some` when it ends the connection.
+    fn on_event(&mut self, ev: Event) -> Option<End> {
+        match ev {
+            Event::Connected => {
+                self.connected = true;
+                if let Some(client) = self.client {
+                    tracing::info!(jid = %client.own_jid(), "encrypted chats connected");
+                    self.send(Update::Client(Some(client.clone())));
+                }
+                self.send(Update::State(EncryptionState::Ready));
+            }
+            Event::StoreChanged => {
+                self.save_at
+                    .get_or_insert_with(|| tokio::time::Instant::now() + DEVICE_SAVE_DELAY);
+            }
+            Event::Save { done, .. } => self.waiting.push(done),
+            Event::Disconnected(reason) => return Some(end_of(&reason)),
+            ev => self.send(Update::Event(Box::new(ev))),
+        }
+        None
+    }
+}
+
+/// Pass the connection's events on until it ends, and save the device store
+/// as it changes: one write at a time, shared by all who asked before it.
+async fn follow(
+    link: &mut Link<'_>,
+    mut rx: mpsc::UnboundedReceiver<Event>,
+    device: &Arc<DeviceFile>,
+) -> End {
+    /// The write in progress, and who waits for it.
+    struct Write {
+        answer: oneshot::Receiver<bool>,
+        waiting: Vec<oneshot::Sender<bool>>,
+    }
+    let mut write: Option<Write> = None;
     loop {
-        tokio::select! {
-            ev = rx.recv() => match ev {
-                None => return (End::Retry("the connection closed".into()), connected),
-                Some(Event::Connected) => {
-                    tracing::info!(jid = %client.0.own_jid(), "encrypted chats connected");
-                    connected = true;
-                    send(Update::Client(Some(client.0.clone())));
-                    send(Update::State(EncryptionState::Ready));
+        let save_at = link.save_at;
+        let due = tokio::select! {
+            ev = rx.recv() => {
+                let Some(ev) = ev else {
+                    return End::Retry("the connection closed".into());
+                };
+                if let Some(end) = link.on_event(ev) {
+                    return end;
                 }
-                Some(Event::StoreChanged) => {
-                    save_at.get_or_insert_with(|| tokio::time::Instant::now() + DEVICE_SAVE_DELAY);
-                }
-                Some(Event::Disconnected(reason)) => return (end_of(&reason), connected),
-                Some(ev) => send(Update::Event(Box::new(ev))),
-            },
-            _ = tokio::time::sleep_until(save_at.unwrap_or_else(tokio::time::Instant::now)),
-                if save_at.is_some() =>
+                false
+            }
+            saved = async { (&mut write.as_mut().expect("a write runs").answer).await },
+                if write.is_some() =>
             {
-                save_at = None;
-                save_device(store, generation).await;
+                let saved = saved.unwrap_or(false);
+                for done in write.take().into_iter().flat_map(|w| w.waiting) {
+                    let _ = done.send(saved);
+                }
+                if !saved {
+                    link.save_at
+                        .get_or_insert_with(|| tokio::time::Instant::now() + SAVE_RETRY_DELAY);
+                }
+                false
+            }
+            _ = tokio::time::sleep_until(save_at.unwrap_or_else(tokio::time::Instant::now)),
+                if save_at.is_some() && write.is_none() => true,
+        };
+        if write.is_some() || (!due && link.waiting.is_empty()) {
+            continue;
+        }
+        let waiting = std::mem::take(&mut link.waiting);
+        link.save_at = None;
+        let Some(snapshot) = take_snapshot(device).await else {
+            link.save_at = Some(tokio::time::Instant::now() + SAVE_RETRY_DELAY);
+            continue;
+        };
+        // Messages decrypted while the copy was taken may be in it as read:
+        // they go to the backend loop before the copy, so they are kept first.
+        for _ in 0..rx.len() {
+            if let Ok(ev) = rx.try_recv()
+                && let Some(end) = link.on_event(ev)
+            {
+                return end;
             }
         }
+        write = Some(Write {
+            answer: ask_save(device, snapshot, link.out),
+            waiting,
+        });
     }
 }
 
@@ -605,22 +912,27 @@ async fn send_media(
     client: &Client,
     http: &HttpClient,
     chat: &Jid,
+    id: &str,
     file: &OutgoingFile,
     reply_to: Option<&MessageRef>,
 ) -> Result<SentMedia, String> {
     use crate::e2ee::convert::OutgoingMedia;
     let noun = what(file.kind);
+    let cache = super::media::cache_generation();
     let data = tokio::fs::read(&file.path)
         .await
         .map_err(|e| format!("Could not read the {noun}: {e}"))?;
+    let gif = file.kind == AttachmentKind::Image && file.mime == "image/gif";
     let (kind, media_kind) = match file.kind {
+        // Messenger takes GIFs in a video message (mautrix-meta `reuploadMediaToWhatsApp`).
+        AttachmentKind::Image if gif => (OutgoingMedia::Video, media::MediaKind::Video),
         AttachmentKind::Image => (OutgoingMedia::Image, media::MediaKind::Image),
         AttachmentKind::Video => (OutgoingMedia::Video, media::MediaKind::Video),
         AttachmentKind::Audio => (OutgoingMedia::Voice, media::MediaKind::Audio),
         _ => (OutgoingMedia::Document, media::MediaKind::Document),
     };
     let (encrypted, video_info) = tokio::task::spawn_blocking(move || {
-        let video_info = (kind == OutgoingMedia::Video).then(|| media::mp4_info(&data));
+        let video_info = (kind == OutgoingMedia::Video && !gif).then(|| media::mp4_info(&data));
         let data = if kind == OutgoingMedia::Image {
             media::trim_png_trailer(&data)
         } else {
@@ -655,6 +967,13 @@ async fn send_media(
             file.height,
             now,
         ),
+        OutgoingMedia::Video if gif => media::gif_transport(
+            &encrypted,
+            &uploaded,
+            file.mime,
+            (file.width, file.height),
+            now,
+        ),
         OutgoingMedia::Video => {
             let (size, seconds) = video_info.unwrap_or_default();
             media::video_transport(&encrypted, &uploaded, file.mime, size, seconds, now)
@@ -672,9 +991,11 @@ async fn send_media(
         file_name: &file.file_name,
         reply_to,
     };
-    let sent = client.send(chat, &draft).await.map_err(|e| e.to_string())?;
+    let sent = client.send_as(chat, &draft, id).await;
+    let sent = sent.map_err(|e| e.to_string())?;
     let read_as = match kind {
         OutgoingMedia::Document => AttachmentKind::File,
+        OutgoingMedia::Video => AttachmentKind::Video,
         _ => file.kind,
     };
     let url = match media::read_transport(read_as, &transport) {
@@ -682,7 +1003,8 @@ async fn send_media(
             // The file is here already: no need to download it to open it.
             let path = file.path.clone();
             let r = m.file.clone();
-            let _ = tokio::task::spawn_blocking(move || super::media::keep_sent(&path, &r)).await;
+            let _ = tokio::task::spawn_blocking(move || super::media::keep_sent(&path, &r, cache))
+                .await;
             Some(m.file.to_url())
         }
         None => None,
@@ -948,6 +1270,7 @@ impl Backend {
                 }
             }
             Update::Event(ev) => self.on_encrypted_event(*ev),
+            Update::Save(save) => self.write_kept(Some(save)),
         }
     }
 
@@ -1028,7 +1351,10 @@ impl Backend {
                 });
             }
             // Handled by the task.
-            Event::Connected | Event::Disconnected(_) | Event::StoreChanged => {}
+            Event::Connected
+            | Event::Disconnected(_)
+            | Event::StoreChanged
+            | Event::Save { .. } => {}
         }
     }
 
@@ -1132,37 +1458,41 @@ impl Backend {
 
     pub(super) fn save_kept(&mut self) {
         self.kept.save_scheduled = false;
+        self.write_kept(None);
+    }
+
+    /// Write the changed chats, then the device store if asked (dropping
+    /// `device` tells whoever asked that nothing was saved).
+    fn write_kept(&mut self, device: Option<DeviceSave>) {
         let Some(generation) = self.kept.generation else {
             return;
         };
-        // Copy the messages here; turning them into JSON (whole chats, which can be
-        // long) happens off the backend loop.
-        let chats: Vec<(ThreadKey, Vec<ChatMessage>)> = self
-            .kept
-            .dirty
-            .drain()
-            .map(|thread| (thread, self.mapper.messages_of(thread)))
-            .collect();
-        if chats.is_empty() {
+        let (number, chats) = self.kept.start_write();
+        if chats.is_empty() && device.is_none() {
             return;
         }
+        // Copy the messages here; turning them into JSON (whole chats, which can be
+        // long) happens off the backend loop.
+        let chats: Vec<(ThreadKey, Vec<ChatMessage>)> = chats
+            .into_iter()
+            .map(|thread| (thread, self.mapper.messages_of(thread)))
+            .collect();
+        let unwritten = self.kept.unwritten.clone();
         let previous = self.kept.last_write.take();
         self.kept.last_write = Some(tokio::spawn(async move {
             if let Some(previous) = previous {
                 let _ = previous.await;
             }
             let _ = tokio::task::spawn_blocking(move || {
-                for (thread, messages) in chats {
-                    let saved = serde_json::to_string(&messages)
-                        .map_err(anyhow::Error::from)
-                        .and_then(|json| store::save_e2ee_history(generation, thread, &json));
-                    if let Err(e) = saved {
-                        tracing::warn!(
-                            thread,
-                            error = format!("{e:#}"),
-                            "could not keep encrypted messages"
-                        );
-                    }
+                let kept = write_chats(
+                    &unwritten,
+                    number,
+                    chats,
+                    |thread, json| store::save_e2ee_history(generation, thread, json),
+                    store::delete_e2ee_history,
+                );
+                if let Some(d) = device {
+                    let _ = d.done.send(kept && d.device.write(&d.snapshot));
                 }
             })
             .await;
@@ -1240,6 +1570,8 @@ impl Backend {
     }
 
     /// Send a text message to an encrypted chat (its pending copy is shown).
+    /// `otid`, which has the form of Messenger's ids, is its message id: tried
+    /// again with the same one, nobody gets it twice.
     pub(super) fn send_encrypted_text(
         &mut self,
         thread: ThreadKey,
@@ -1266,7 +1598,7 @@ impl Backend {
                 reply_to: reply.as_ref(),
                 mentioned: &mentioned,
             };
-            let result = client.send(&chat, &draft).await.map_err(|e| {
+            let result = client.send_as(&chat, &draft, &otid).await.map_err(|e| {
                 tracing::warn!(thread, error = %e, "sending an encrypted message failed");
                 e.to_string()
             });
@@ -1300,7 +1632,7 @@ impl Backend {
         let reply = reply_to.and_then(|id| self.mapper.message(thread, &id).map(target_of));
         let tx = self.internal_tx.clone();
         tokio::spawn(async move {
-            let result = send_media(&client, &http, &chat, &file, reply.as_ref())
+            let result = send_media(&client, &http, &chat, &otid, &file, reply.as_ref())
                 .await
                 .map_err(|e| {
                     tracing::warn!(thread, error = %e, "sending an encrypted file failed");
@@ -1791,5 +2123,179 @@ mod tests {
         // Fields added later default when missing.
         let old: Vec<ChatMessage> = serde_json::from_str(r#"[{"id":"a","text":"t"}]"#).unwrap();
         assert_eq!(old[0].text, "t");
+    }
+
+    fn device_file() -> Arc<DeviceFile> {
+        let store = DeviceStore::new("1", DeviceKeys::generate());
+        Arc::new(DeviceFile::new(Arc::new(Mutex::new(store)), 0))
+    }
+
+    #[test]
+    fn an_older_copy_of_the_keys_never_replaces_a_newer_one() {
+        let file = device_file();
+        let (old, new) = (file.snapshot(), file.snapshot());
+        let written = std::cell::RefCell::new(Vec::new());
+        let save = |s: &Snapshot, ok: bool| {
+            file.write_with(s, |_| {
+                anyhow::ensure!(ok, "disk full");
+                written.borrow_mut().push(s.number);
+                Ok(())
+            })
+        };
+        assert!(!save(&new, false));
+        assert!(save(&new, true));
+        assert!(save(&old, true));
+        assert_eq!(*written.borrow(), [new.number]);
+    }
+
+    #[test]
+    fn damaged_keys_are_not_taken_for_another_accounts() {
+        let json = device_file().snapshot().json;
+        assert!(matches!(read_device(&json, "1"), Ok(Stored::Ours(_))));
+        assert!(matches!(read_device(&json, "2"), Ok(Stored::Other)));
+        let cut = &json[..json.len() / 2];
+        assert!(matches!(read_device(cut, "1"), Ok(Stored::Damaged)));
+    }
+
+    #[test]
+    fn a_chat_that_could_not_be_written_is_written_again() {
+        let mut kept = Kept::default();
+        let none = |_| -> anyhow::Result<()> { panic!("nothing was deleted") };
+        let with = |chats: Vec<ThreadKey>| chats.into_iter().map(|t| (t, Vec::new())).collect();
+        kept.dirty.extend([1, 2]);
+        let (n, chats) = kept.start_write();
+        let ok = write_chats(
+            &kept.unwritten,
+            n,
+            with(chats),
+            |t, _| {
+                anyhow::ensure!(t != 2, "disk full");
+                Ok(())
+            },
+            none,
+        );
+        assert!(!ok);
+        // Nothing new, but the failed one is still to be written.
+        let (n, chats) = kept.start_write();
+        assert_eq!(chats, [2]);
+        assert!(write_chats(
+            &kept.unwritten,
+            n,
+            with(chats),
+            |_, _| Ok(()),
+            none
+        ));
+        let (n, chats) = kept.start_write();
+        assert!(chats.is_empty());
+        assert!(write_chats(
+            &kept.unwritten,
+            n,
+            with(chats),
+            |_, _| Ok(()),
+            none
+        ));
+    }
+
+    #[test]
+    fn a_deleted_chat_does_not_come_back_with_a_late_write() {
+        let mut kept = Kept::default();
+        kept.dirty.extend([1]);
+        let (n, _) = kept.start_write();
+        kept.forget(1);
+        let chats = vec![(1, Vec::new())];
+        let refuse = |_, _: &str| -> anyhow::Result<()> { panic!("it was deleted") };
+        assert!(write_chats(
+            &kept.unwritten,
+            n,
+            chats.clone(),
+            refuse,
+            |_| Ok(())
+        ));
+        // Deleted while its file is being written: the file goes again.
+        kept.dirty.extend([1]);
+        let (n, _) = kept.start_write();
+        let deleted = std::cell::Cell::new(false);
+        let unwritten = kept.unwritten.clone();
+        let kept = std::cell::RefCell::new(kept);
+        assert!(write_chats(
+            &unwritten,
+            n,
+            chats,
+            |t, _| {
+                kept.borrow_mut().forget(t);
+                Ok(())
+            },
+            |_| {
+                deleted.set(true);
+                Ok(())
+            }
+        ));
+        assert!(deleted.get());
+    }
+
+    /// The next save the backend loop is asked for, and how many events came before.
+    async fn next_save(out: &mut mpsc::UnboundedReceiver<Internal>) -> (usize, DeviceSave) {
+        let mut events = 0;
+        loop {
+            match out.recv().await.expect("the task runs") {
+                Internal::Encrypted(Update::Save(save)) => return (events, save),
+                Internal::Encrypted(Update::Event(_)) => events += 1,
+                _ => {}
+            }
+        }
+    }
+
+    fn message_event() -> Event {
+        Event::Undecryptable {
+            info: info("200@msgr", "200@msgr", false),
+            error: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn saves_come_after_the_messages_and_share_a_write() {
+        let device = device_file();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (out, mut backend) = mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            let mut link = Link {
+                out: &out,
+                client: None,
+                connected: false,
+                save_at: None,
+                waiting: Vec::new(),
+            };
+            follow(&mut link, rx, &device).await
+        });
+        let ask = |messages| {
+            let (done, answer) = oneshot::channel();
+            tx.send(message_event()).unwrap();
+            tx.send(Event::Save { messages, done }).unwrap();
+            answer
+        };
+        let first = ask(true);
+        let (events, save) = next_save(&mut backend).await;
+        assert_eq!(events, 1);
+        // Asked while that write runs: these two share the next one.
+        let mut second = ask(true);
+        let third = ask(false);
+        tokio::task::yield_now().await;
+        save.done.send(true).unwrap();
+        assert!(first.await.unwrap());
+        assert!(second.try_recv().is_err());
+        let (events, save) = next_save(&mut backend).await;
+        assert_eq!(events, 2);
+        save.done.send(false).unwrap();
+        assert!(!second.await.unwrap());
+        assert!(!third.await.unwrap());
+        // The connection ends while a write runs: nobody is told it was saved.
+        let last = ask(true);
+        let (_, save) = next_save(&mut backend).await;
+        tx.send(Event::Disconnected(DisconnectReason::Closed))
+            .unwrap();
+        assert!(matches!(task.await.unwrap(), End::Retry(_)));
+        drop(save);
+        assert!(last.await.is_err());
+        assert!(backend.try_recv().is_err());
     }
 }

@@ -210,7 +210,8 @@ async fn fetch_page(
 }
 
 /// What a restored message and the reactions and edits kept with it do.
-/// An unsent message is left out.
+/// An unsent message is left out. One that names no target is about the
+/// message it is kept with (as MX `convertArchiveMessage`).
 pub(super) fn restored_actions(
     r: Restored,
     thread: ThreadKey,
@@ -220,7 +221,7 @@ pub(super) fn restored_actions(
     let main = r.message;
     let revoked = r.supplementals.iter().any(|s| {
         s.sender_id == main.sender_id
-            && matches!(&s.incoming.content, Some(Content::Revoke { target }) if target.id == main.message_id)
+            && matches!(&s.incoming.content, Some(Content::Revoke { target }) if target.id.is_empty() || target.id == main.message_id)
     });
     if revoked {
         return Vec::new();
@@ -242,7 +243,13 @@ pub(super) fn restored_actions(
     ));
     let mut supplementals = r.supplementals;
     supplementals.sort_by_key(|s| s.timestamp_ms);
-    for s in supplementals {
+    for mut s in supplementals {
+        if let Some(Content::Reaction { target: t, .. } | Content::Edit { target: t, .. }) =
+            &mut s.incoming.content
+            && t.id.is_empty()
+        {
+            t.id = target.clone();
+        }
         let keep = match &s.incoming.content {
             Some(Content::Reaction { target: t, .. }) => t.id == target,
             Some(Content::Edit { target: t, .. }) => t.id == target && s.sender_id == author,
@@ -777,6 +784,36 @@ mod tests {
         assert!(matches!(&actions[1], Action::React { actor: 6, emoji, .. } if emoji == "👍"));
         assert!(matches!(&actions[2], Action::Edit { text, .. } if text == "hello"));
         assert!(matches!(&actions[3], Action::Edit { text, .. } if text == "hello!"));
+    }
+
+    #[test]
+    fn supplementals_without_a_target_are_about_their_message() {
+        let restored = |content| Restored {
+            message: item("m1", 5, 1000, Content::Text("hi".into())),
+            supplementals: vec![item("s", 5, 2000, content)],
+        };
+        let actions = restored_actions(
+            restored(Content::Reaction {
+                target: target(""),
+                emoji: "👍".into(),
+            }),
+            5,
+            false,
+            9,
+        );
+        assert!(matches!(&actions[1], Action::React { target, .. } if target == "m1"));
+        let actions = restored_actions(
+            restored(Content::Edit {
+                target: target(""),
+                text: "hello".into(),
+            }),
+            5,
+            false,
+            9,
+        );
+        assert!(matches!(&actions[1], Action::Edit { target, .. } if target == "m1"));
+        let unsent = restored(Content::Revoke { target: target("") });
+        assert!(restored_actions(unsent, 5, false, 9).is_empty());
     }
 
     #[test]

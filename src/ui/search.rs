@@ -42,7 +42,12 @@ impl Search {
 
     /// The query, folded for matching; empty when there is nothing to look for.
     pub fn folded(&self) -> Vec<char> {
-        self.query.trim().chars().map(text::fold_char).collect()
+        self.query
+            .trim()
+            .chars()
+            .filter(|c| !text::is_combining(*c))
+            .map(text::fold_char)
+            .collect()
     }
 
     /// Find the matches in `msgs` (oldest first). Returns true when the selection
@@ -223,6 +228,10 @@ mod tests {
         s.query = "no".into();
         assert!(s.refresh(&msgs));
         assert_eq!(s.selected(), Some("b"));
+        // Typed with separate accents, as some keyboards do.
+        s.query = "h\u{103}\u{300}ng".into();
+        assert!(s.refresh(&msgs));
+        assert_eq!(s.matches, ["c", "a", "z"]);
         s.query = "  ".into();
         s.refresh(&msgs);
         assert!(s.matches.is_empty() && s.selected().is_none());

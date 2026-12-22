@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -26,6 +27,8 @@ const MAX_IMAGE_BYTES: u64 = 40 * 1024 * 1024;
 const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
 /// Voice messages and audio files downloaded to play.
 const MAX_AUDIO_BYTES: u64 = 30 * 1024 * 1024;
+/// Memory a picture may take while it is decoded: a small file can claim a huge one.
+const MAX_DECODE_BYTES: u64 = 256 * 1024 * 1024;
 /// Images downloaded and decoded at the same time.
 const PARALLEL_IMAGES: usize = 4;
 /// Media of encrypted chats is decrypted in memory: files above this are refused.
@@ -135,7 +138,11 @@ pub fn decode(bytes: &[u8], max_side: u32) -> Result<DecodedImage> {
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(16_384);
     limits.max_image_height = Some(16_384);
-    limits.max_alloc = Some(512 * 1024 * 1024);
+    limits.max_alloc = Some(MAX_DECODE_BYTES);
+    // The decoders do not count the picture itself.
+    limits
+        .reserve(decoder.total_bytes())
+        .context("image too large to show")?;
     decoder
         .set_limits(limits)
         .context("image too large to show")?;
@@ -165,6 +172,25 @@ fn cache_dir() -> Result<PathBuf> {
 /// retry if sending fails). Cleared with the media cache on log out.
 fn voice_dir() -> Result<PathBuf> {
     Ok(cache_dir()?.join("voice"))
+}
+
+/// Bumped when the media cache is deleted (log out): a download or copy started
+/// before must not leave its file behind.
+static CACHE_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Take it before the work, and give it to [`check_still_wanted`] after.
+pub fn cache_generation() -> u64 {
+    CACHE_GENERATION.load(Ordering::SeqCst)
+}
+
+/// Delete the finished file `path` if the cache was deleted since `generation`.
+/// (Deleted after this check, the file goes with the rest.)
+fn check_still_wanted(path: &Path, generation: u64) -> Result<()> {
+    if cache_generation() == generation {
+        return Ok(());
+    }
+    let _ = std::fs::remove_file(path);
+    bail!("logged out meanwhile")
 }
 
 /// Save a recorded voice message, returning its path.
@@ -212,12 +238,14 @@ pub fn encode_png(img: &crate::model::PastedImage) -> Result<Vec<u8>> {
 
 /// Save a pasted photo as PNG (kept for a retry, cleared on log out); returns its path.
 pub fn save_pasted(otid: &str, img: &crate::model::PastedImage) -> Result<PathBuf> {
+    let generation = cache_generation();
     let png = encode_png(img)?;
     let dir = cache_dir()?.join("pasted");
     std::fs::create_dir_all(&dir).context("creating the pasted images folder")?;
     let name: String = otid.chars().filter(char::is_ascii_alphanumeric).collect();
     let path = dir.join(format!("pasted-{name}.png"));
     std::fs::write(&path, png).context("saving the pasted image")?;
+    check_still_wanted(&path, generation)?;
     Ok(path)
 }
 
@@ -232,12 +260,35 @@ pub fn is_voice_file(path: &Path) -> bool {
 /// Delete the downloaded photos and videos (on log out: they are other
 /// people's pictures). A file still open in a viewer may stay behind on Windows.
 pub fn clear_cache() {
+    CACHE_GENERATION.fetch_add(1, Ordering::SeqCst);
     let Ok(dir) = cache_dir() else { return };
-    match std::fs::remove_dir_all(&dir) {
+    match remove_tree(&dir) {
         Ok(()) => tracing::info!("media cache deleted"),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => tracing::warn!(error = %e, "could not delete the media cache"),
     }
+}
+
+/// Delete a folder and all it can of what is in it: one file still in use does
+/// not keep the others. Returns the first error.
+fn remove_tree(dir: &Path) -> std::io::Result<()> {
+    let mut result = Ok(());
+    for entry in std::fs::read_dir(dir)? {
+        let removed = entry.and_then(|e| {
+            if e.file_type()?.is_dir() {
+                remove_tree(&e.path())
+            } else {
+                std::fs::remove_file(e.path())
+            }
+        });
+        // Gone meanwhile is as good.
+        let removed = match removed {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            r => r,
+        };
+        result = result.and(removed);
+    }
+    result.and_then(|()| std::fs::remove_dir(dir))
 }
 
 /// A file name that is safe on every OS (no folders, reserved characters or names).
@@ -262,14 +313,23 @@ pub fn safe_filename(name: &str) -> String {
     if out.is_empty() || reserved {
         out = format!("file{}", if out.is_empty() { "" } else { "_" }) + &out;
     }
-    if out.chars().count() > 120 {
+    // Most systems allow 255 bytes; numbers and endings are added to the name.
+    if out.chars().count() > 120 || out.len() > 200 {
         let ext = Path::new(&out)
             .extension()
             .and_then(|e| e.to_str())
             .filter(|e| e.len() <= 8)
             .map(|e| format!(".{e}"))
             .unwrap_or_default();
-        out = out.chars().take(110).collect::<String>() + &ext;
+        let end = out
+            .char_indices()
+            .map(|(at, c)| at + c.len_utf8())
+            .take(110)
+            .take_while(|&end| end <= 190)
+            .last()
+            .unwrap_or(0);
+        out.truncate(end);
+        out += &ext;
     }
     out
 }
@@ -388,13 +448,21 @@ fn e2ee_dir() -> Result<PathBuf> {
 
 /// Put a file we sent to an encrypted chat in the cache of decrypted media,
 /// so opening it later does not download it again. Best effort.
-pub fn keep_sent(path: &Path, r: &MediaRef) {
+/// `generation` is the cache's when the sending started.
+pub fn keep_sent(path: &Path, r: &MediaRef, generation: u64) {
     let result = (|| -> Result<()> {
         let dir = e2ee_dir()?;
         std::fs::create_dir_all(&dir)?;
         let ext = media_extension(&r.mime).unwrap_or("bin");
-        std::fs::copy(path, dir.join(format!("{}.{ext}", r.cache_name())))?;
-        Ok(())
+        let target = dir.join(format!("{}.{ext}", r.cache_name()));
+        // Never half a file under the final name.
+        let part = part_path(&target);
+        let copied = std::fs::copy(path, &part).and_then(|_| std::fs::rename(&part, &target));
+        if let Err(e) = copied {
+            let _ = std::fs::remove_file(&part);
+            return Err(e.into());
+        }
+        check_still_wanted(&target, generation)
     })();
     if let Err(e) = result {
         tracing::debug!(
@@ -452,6 +520,7 @@ impl Media {
     /// The decrypted file of an encrypted chat's attachment, downloaded and
     /// decrypted into the cache unless it is there already.
     async fn e2ee_file(&self, r: &MediaRef) -> Result<PathBuf> {
+        let generation = cache_generation();
         let dir = e2ee_dir()?;
         let ext = media_extension(&r.mime).unwrap_or("bin");
         let path = dir.join(format!("{}.{ext}", r.cache_name()));
@@ -481,11 +550,16 @@ impl Media {
         .await?;
         tokio::fs::create_dir_all(&dir).await?;
         let part = part_path(&path);
-        tokio::fs::write(&part, &data).await?;
-        if let Err(e) = tokio::fs::rename(&part, &path).await {
+        let written = async {
+            tokio::fs::write(&part, &data).await?;
+            tokio::fs::rename(&part, &path).await
+        }
+        .await;
+        if let Err(e) = written {
             let _ = tokio::fs::remove_file(&part).await;
             return Err(e.into());
         }
+        check_still_wanted(&path, generation)?;
         Ok(path)
     }
 
@@ -582,15 +656,14 @@ impl Media {
             .get(url)
             .send()
             .await
-            .context("downloading")?
-            .error_for_status()
-            .context("downloading")?;
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(download_error)?;
         if resp.content_length().is_some_and(|n| n > limit) {
             bail!("file too large");
         }
         let ct = content_type(&resp);
         let mut body = Vec::new();
-        while let Some(chunk) = resp.chunk().await.context("downloading")? {
+        while let Some(chunk) = resp.chunk().await.map_err(download_error)? {
             body.extend_from_slice(&chunk);
             if body.len() as u64 > limit {
                 bail!("file too large");
@@ -626,15 +699,15 @@ impl Media {
         if let Some(r) = MediaRef::from_url(url) {
             return self.e2ee_to_disk(&r, filename, save).await;
         }
+        let generation = cache_generation();
         check_url(url)?;
         let mut resp = self
             .http
             .get(url)
             .send()
             .await
-            .context("downloading")?
-            .error_for_status()
-            .context("downloading")?;
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(download_error)?;
         if resp
             .content_length()
             .is_some_and(|n| n > MAX_DOWNLOAD_BYTES)
@@ -682,7 +755,7 @@ impl Media {
         };
         let mut written = 0u64;
         let result: Result<()> = async {
-            while let Some(chunk) = resp.chunk().await.context("downloading")? {
+            while let Some(chunk) = resp.chunk().await.map_err(download_error)? {
                 written += chunk.len() as u64;
                 if written > MAX_DOWNLOAD_BYTES {
                     bail!("file too large");
@@ -705,6 +778,10 @@ impl Media {
                 let _ = tokio::fs::remove_file(&target).await;
             }
             return Err(e);
+        }
+        // A file saved to Downloads is the user's: it stays.
+        if !save {
+            check_still_wanted(&target, generation)?;
         }
         Ok(target)
     }
@@ -757,6 +834,13 @@ impl Media {
     /// with the attachment's own name, in a folder of its own (`otid`) under the
     /// media cache. Photos and videos of encrypted chats are decrypted on the way.
     pub async fn fetch_for_forward(&self, a: &AttachmentSummary, otid: &str) -> Result<PathBuf> {
+        let generation = cache_generation();
+        let path = self.copy_for_forward(a, otid).await?;
+        check_still_wanted(&path, generation)?;
+        Ok(path)
+    }
+
+    async fn copy_for_forward(&self, a: &AttachmentSummary, otid: &str) -> Result<PathBuf> {
         let root = forward_dir()?;
         prune_forwarded(&root).await;
         let dir = root.join(safe_filename(otid));
@@ -818,6 +902,12 @@ async fn prune_forwarded(root: &Path) {
             let _ = tokio::fs::remove_dir_all(entry.path()).await;
         }
     }
+}
+
+/// Why a download failed, without the link: it is signed, so whoever has it can
+/// open the file.
+fn download_error(e: reqwest::Error) -> anyhow::Error {
+    anyhow::Error::new(e.without_url()).context("downloading")
 }
 
 fn content_type(resp: &reqwest::Response) -> String {
@@ -907,6 +997,68 @@ mod tests {
         let long = format!("{}.mp4", "x".repeat(300));
         let s = safe_filename(&long);
         assert!(s.chars().count() <= 120 && s.ends_with(".mp4"));
+        // File systems count bytes, and more is added to the name after this.
+        for c in ["ệ", "日", "😀"] {
+            let s = safe_filename(&format!("{}.mp4", c.repeat(119)));
+            assert!(s.len() <= 200 && s.ends_with(".mp4"), "{}", s.len());
+        }
+        assert!(safe_filename(&"日".repeat(119)).len() <= 200);
+    }
+
+    /// A PNG header for a picture of this size, with no picture data.
+    fn png_header(w: u32, h: u32) -> Vec<u8> {
+        let mut png = png(1, 1);
+        png[16..20].copy_from_slice(&w.to_be_bytes());
+        png[20..24].copy_from_slice(&h.to_be_bytes());
+        let crc = crc32(&png[12..29]);
+        png[29..33].copy_from_slice(&crc.to_be_bytes());
+        png
+    }
+
+    fn crc32(data: &[u8]) -> u32 {
+        !data.iter().fold(!0u32, |mut crc, b| {
+            crc ^= u32::from(*b);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0xEDB8_8320 & 0u32.wrapping_sub(crc & 1));
+            }
+            crc
+        })
+    }
+
+    #[test]
+    fn a_small_file_cannot_claim_a_huge_picture() {
+        // 16000 x 16000 is 1 GB of pixels: refused before it is allocated.
+        let e = decode(&png_header(16_000, 16_000), 200).unwrap_err();
+        assert!(format!("{e:#}").contains("too large to show"), "{e:#}");
+        // The same file at a normal size only lacks its data.
+        let e = decode(&png_header(1000, 1000), 200).unwrap_err();
+        assert!(!format!("{e:#}").contains("too large to show"), "{e:#}");
+    }
+
+    #[test]
+    fn a_download_that_ends_after_log_out_leaves_no_file() {
+        let dir = std::env::temp_dir().join(format!("mn-late-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let file = dir.join("sub/a.jpg");
+        std::fs::write(&file, b"x").unwrap();
+        let generation = cache_generation();
+        check_still_wanted(&file, generation).unwrap();
+        assert!(file.exists());
+        CACHE_GENERATION.fetch_add(1, Ordering::SeqCst);
+        assert!(check_still_wanted(&file, generation).is_err());
+        assert!(!file.exists());
+        std::fs::write(&file, b"x").unwrap();
+        remove_tree(&dir).unwrap();
+        assert!(!dir.exists());
+    }
+
+    #[tokio::test]
+    async fn a_failed_download_does_not_show_its_link() {
+        let (ui, _rx) = std::sync::mpsc::channel();
+        let media = Media::new(ui, egui::Context::default());
+        let url = "https://127.0.0.1:1/a.jpg?oh=SIGNED";
+        let e = media.download(url, 10).await.unwrap_err();
+        assert!(!format!("{e:#}").contains("SIGNED"), "{e:#}");
     }
 
     #[test]

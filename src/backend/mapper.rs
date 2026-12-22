@@ -7,7 +7,7 @@ use crate::model::{
     AttachmentKind, AttachmentSummary, ChatMessage, Mention, Person, Poll, PollVote, Presence,
     ReadReceipt, ReplyTo, ThreadKey, ThreadSummary, UiEvent,
 };
-use crate::proto::table::{LsTable, PollData, PollEventType, WrappedMessage};
+use crate::proto::table::{LsTable, PollData, PollEventType, ThreadType, WrappedMessage};
 
 use super::polls;
 
@@ -23,6 +23,10 @@ fn is_encrypted_type(t: i64) -> bool {
 fn is_whatsapp_type(t: i64) -> bool {
     matches!(t, 15 | 16)
 }
+
+/// `ONE_TO_ONE`, and `ENCRYPTED_OVER_WA_ONE_TO_ONE`, which it can become.
+const ONE_TO_ONE: i64 = 1;
+const ENCRYPTED_ONE_TO_ONE: i64 = 15;
 
 /// One-to-one thread types (everything else is shown as a group).
 fn is_one_to_one_type(t: i64) -> bool {
@@ -88,6 +92,11 @@ fn blocked_on_load(folder: &str, key: ThreadKey, blocks: &HashMap<i64, bool>) ->
 const FOLDER_PENDING: &str = "pending";
 /// Its folder of spam (`folderSpam`): such chats are not shown.
 const FOLDER_SPAM: &str = "spam";
+/// Its folder of one-to-one chats that moved to end-to-end encryption
+/// (`folderE2EECutover`).
+const FOLDER_E2EE_CUTOVER: &str = "e2ee_cutover";
+/// Why we can't reply in a group we are no longer in.
+const NOT_SUBSCRIBED: &str = "viewer_not_subscribed";
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct ThreadRow {
@@ -141,10 +150,12 @@ struct MessageRow<'a> {
     mention_offsets: &'a str,
     mention_lengths: &'a str,
     mention_types: &'a str,
+    /// From a history page (an upsert row).
+    history: bool,
 }
 
 macro_rules! message_row_from {
-    ($fn:ident, $ty:ty) => {
+    ($fn:ident, $ty:ty, $history:literal) => {
         fn $fn(m: &'a $ty) -> Self {
             Self {
                 thread_key: m.thread_key,
@@ -164,17 +175,19 @@ macro_rules! message_row_from {
                 mention_offsets: &m.mention_offsets,
                 mention_lengths: &m.mention_lengths,
                 mention_types: &m.mention_types,
+                history: $history,
             }
         }
     };
 }
 
 impl<'a> MessageRow<'a> {
-    message_row_from!(from_upsert, crate::proto::table::LsUpsertMessage);
-    message_row_from!(from_insert, crate::proto::table::LsInsertMessage);
+    message_row_from!(from_upsert, crate::proto::table::LsUpsertMessage, true);
+    message_row_from!(from_insert, crate::proto::table::LsInsertMessage, false);
     message_row_from!(
         from_delete_then_insert,
-        crate::proto::table::LsDeleteThenInsertMessage
+        crate::proto::table::LsDeleteThenInsertMessage,
+        false
     );
 }
 
@@ -183,14 +196,29 @@ fn reply_kind_label(attachment_type: i64) -> Option<&'static str> {
     (attachment_type > 0).then(|| kind_label(attachment_kind(attachment_type)))
 }
 
+/// An older-history page that was asked for.
+struct OlderPage {
+    /// Which request it is: the late end of an earlier one must not end it.
+    request: u64,
+    /// The time of the message it was asked before (none: an empty chat).
+    before_ms: Option<i64>,
+    /// Older messages received since.
+    found: usize,
+}
+
 #[derive(Default)]
 pub struct Mapper {
     me: i64,
     contacts: HashMap<i64, Contact>,
     threads: HashMap<ThreadKey, ThreadRow>,
     messages: HashMap<ThreadKey, HashMap<String, ChatMessage>>,
-    /// Threads waiting for an older-history page, with messages received since.
-    older_pending: HashMap<ThreadKey, usize>,
+    /// Threads waiting for an older-history page.
+    older_pending: HashMap<ThreadKey, OlderPage>,
+    /// Numbers the older-history requests.
+    older_requests: u64,
+    /// The oldest message `trim` dropped from each chat (time, id): the UI
+    /// still shows it, so paging back goes on from there.
+    trimmed: HashMap<ThreadKey, (i64, String)>,
     has_more_before: HashMap<ThreadKey, bool>,
     /// Read positions of the other people in each chat: contact id -> watermark.
     /// Its keys are also the chat's members (without us).
@@ -220,6 +248,8 @@ pub struct Mapper {
     /// Polls asked for in full, and when (MX `pollQueries`): only their
     /// snapshots are taken.
     poll_requests: HashMap<i64, i64>,
+    /// Chats Messenger named without sending their row, taken by the backend.
+    thread_fetches: Vec<ThreadKey>,
 }
 
 /// A chat list preview to put back: its text, and whether it was guessed
@@ -388,6 +418,12 @@ impl Mapper {
                 thread,
                 messages: m.messages_of(thread),
             });
+        }
+        // Of every chat, with cached messages or not: they are its member list
+        // too, and only changes are sent later.
+        let mut keys: Vec<ThreadKey> = m.receipts.keys().copied().collect();
+        keys.sort_unstable();
+        for thread in keys {
             let receipts = m.receipts_of(thread);
             if !receipts.is_empty() {
                 events.push(UiEvent::ReadReceipts { thread, receipts });
@@ -421,6 +457,12 @@ impl Mapper {
         }
     }
 
+    /// The newest messages asked for did not come: the cached ones stay as
+    /// they are until the chat is loaded again.
+    pub fn newest_failed(&mut self, thread: ThreadKey) {
+        self.refreshing.remove(&thread);
+    }
+
     /// Cached messages of a refreshed chat that the newest page did not
     /// bring back (deleted, or older than the page with a gap between):
     /// drop them, so what is shown has no holes. Scrolling up loads the
@@ -444,6 +486,7 @@ impl Mapper {
         }
         if !events.is_empty() {
             self.has_more_before.insert(thread, true);
+            self.trimmed.remove(&thread);
         }
         events
     }
@@ -546,31 +589,49 @@ impl Mapper {
     }
 
     /// Oldest known message of a thread: (timestamp, id), the reference for paging back.
+    /// (Placeholders, with time 0, are not messages yet.)
     pub fn oldest_message(&self, thread: ThreadKey) -> Option<(i64, String)> {
         self.messages
-            .get(&thread)?
-            .values()
-            .filter(|m| !m.pending && !m.failed)
-            .min_by_key(|m| m.timestamp_ms)
-            .map(|m| (m.timestamp_ms, m.id.clone()))
+            .get(&thread)
+            .into_iter()
+            .flat_map(|m| m.values())
+            .filter(|m| !m.pending && !m.failed && m.timestamp_ms > 0)
+            .map(|m| (m.timestamp_ms, &m.id))
+            .chain(self.trimmed.get(&thread).map(|(ts, id)| (*ts, id)))
+            .min_by_key(|(ts, _)| *ts)
+            .map(|(ts, id)| (ts, id.clone()))
     }
 
     pub fn has_messages(&self, thread: ThreadKey) -> bool {
-        self.messages.get(&thread).is_some_and(|m| !m.is_empty())
+        self.messages
+            .get(&thread)
+            .is_some_and(|m| m.values().any(|m| m.timestamp_ms > 0))
     }
 
     pub fn has_more_before(&self, thread: ThreadKey) -> bool {
         self.has_more_before.get(&thread).copied().unwrap_or(true)
     }
 
-    /// Remember that an older-history page was requested for this thread.
-    pub fn expect_older(&mut self, thread: ThreadKey) {
-        self.older_pending.insert(thread, 0);
+    /// Remember that the page before `oldest_message` was requested for this
+    /// thread. Returns the request's number, for `older_done`.
+    pub fn expect_older(&mut self, thread: ThreadKey) -> u64 {
+        self.older_requests += 1;
+        let page = OlderPage {
+            request: self.older_requests,
+            before_ms: self.oldest_message(thread).map(|(ts, _)| ts),
+            found: 0,
+        };
+        self.older_pending.insert(thread, page);
+        self.older_requests
     }
 
-    /// Called when an older-history request failed or brought nothing.
-    pub fn older_done(&mut self, thread: ThreadKey) -> Option<UiEvent> {
-        self.older_pending.remove(&thread)?;
+    /// Called when older-history request `request` failed or brought nothing.
+    /// Nothing when it was answered, or another one was made since.
+    pub fn older_done(&mut self, thread: ThreadKey, request: u64) -> Option<UiEvent> {
+        if self.older_pending.get(&thread)?.request != request {
+            return None;
+        }
+        self.older_pending.remove(&thread);
         Some(UiEvent::OlderLoaded {
             thread,
             has_more: self.has_more_before(thread),
@@ -674,6 +735,12 @@ impl Mapper {
         out
     }
 
+    /// Chats to load, under the keys Messenger gave (MX
+    /// `VerifyThreadExistsEvent`); one can come again until its row arrives.
+    pub fn take_thread_fetches(&mut self) -> Vec<ThreadKey> {
+        std::mem::take(&mut self.thread_fetches)
+    }
+
     /// Learn that the Facebook thread `fb` is the encrypted chat `own`; a row
     /// already shown under `fb` moves to `own`.
     fn add_hybrid(
@@ -717,6 +784,9 @@ impl Mapper {
                 into.entry(id).or_insert(m);
             }
         }
+        if let Some(draft) = self.drafts.remove(&fb) {
+            self.drafts.entry(own).or_insert(draft);
+        }
     }
 
     /// The thread type to keep for `key` when a row gives `given`: an
@@ -741,6 +811,21 @@ impl Mapper {
     fn upsert_thread(&mut self, mut t: ThreadInput<'_>) {
         t.thread_type = self.wa_type_of(t.key, t.thread_type);
         let key = t.key;
+        if t.folder == FOLDER_E2EE_CUTOVER {
+            // The unencrypted past of a chat we know as encrypted, under the
+            // same key: it must not take back the newer times and preview.
+            if let Some(row) = self.threads.get_mut(&key)
+                && is_whatsapp_type(row.thread_type)
+                && row.summary.last_activity_ms > t.last_activity_ms
+            {
+                row.summary.blocked = t.blocked.unwrap_or(row.summary.blocked);
+                return;
+            }
+            // MX `markPortalAsEncrypted`.
+            if t.thread_type == ONE_TO_ONE {
+                t.thread_type = ENCRYPTED_ONE_TO_ONE;
+            }
+        }
         let one_to_one = is_one_to_one_type(t.thread_type);
         let name = self.display_name(key, t.own_name, one_to_one);
         let picture = non_empty(t.picture).or_else(|| {
@@ -753,8 +838,13 @@ impl Mapper {
         // Encrypted chats come with an empty preview: keep the one taken from
         // their messages.
         let old = self.threads.get(&key);
-        let guessed = t.snippet.is_empty() && old.is_some_and(|r| r.guessed_snippet);
-        let marked_unread = old.is_some_and(|r| r.marked_unread);
+        let guessed = t.snippet.is_empty()
+            && old.is_some_and(|r| {
+                r.guessed_snippet || (r.summary.encrypted && !r.summary.snippet.is_empty())
+            });
+        // Read further on another device: that ends the mark.
+        let marked_unread =
+            old.is_some_and(|r| r.marked_unread && t.read_watermark_ms <= r.read_watermark_ms);
         let was_blocked = old.is_some_and(|r| r.summary.blocked);
         let snippet = match old {
             Some(r) if guessed => r.summary.snippet.clone(),
@@ -823,6 +913,20 @@ impl Mapper {
                 &mut changed_threads,
             );
         }
+        // The keys as Messenger gave them.
+        let verified_keys: Vec<ThreadKey> = t
+            .ls_verify_thread_exists
+            .iter()
+            .map(|v| v.thread_key)
+            .collect();
+        // Deleting the Facebook side of an encrypted chat leaves the encrypted
+        // one (MX `handleDeleteThread` does not look the key up).
+        let deleted: Vec<ThreadKey> = t
+            .ls_delete_thread
+            .iter()
+            .map(|d| d.thread_key)
+            .filter(|k| !self.hybrid.contains_key(k))
+            .collect();
         let mapped;
         let t = if self.hybrid.is_empty() {
             t
@@ -832,6 +936,36 @@ impl Mapper {
             mapped = copy;
             &mapped
         };
+        // Chats this table has news of: a delete of one of them is half of a
+        // delete-then-insert (MX `activeThreads`).
+        let active: HashSet<ThreadKey> = t
+            .ls_verify_thread_exists
+            .iter()
+            .map(|r| r.thread_key)
+            .chain(t.ls_update_or_insert_thread.iter().map(|r| r.thread_key))
+            .chain(t.ls_insert_new_message_range.iter().map(|r| r.thread_key))
+            .chain(t.ls_delete_then_insert_thread.iter().map(|r| r.thread_key))
+            .chain(
+                t.ls_update_thread_authority_and_mapping_with_otid_from_jid
+                    .iter()
+                    .map(|r| r.thread_jid),
+            )
+            .chain(
+                t.ls_verify_hybrid_thread_exists
+                    .iter()
+                    .map(|r| r.thread_jid),
+            )
+            .collect();
+        // Chats with a row here (MX `tk.Sync`).
+        let with_row: HashSet<ThreadKey> = t
+            .ls_delete_then_insert_thread
+            .iter()
+            .map(|r| r.thread_key)
+            .chain(t.ls_update_or_insert_thread.iter().map(|r| r.thread_key))
+            .collect();
+        // Chats that go away with this table: groups we left, deleted chats.
+        let mut gone: HashSet<ThreadKey> = HashSet::new();
+        let mut changed_receipts: HashSet<ThreadKey> = HashSet::new();
 
         // 1. Contacts first: threads and messages below use their names.
         let mut new_contacts = Vec::new();
@@ -847,6 +981,13 @@ impl Mapper {
                 c.is_blocked || c.blocked_by_viewer_status != 0,
             );
         }
+        let names_before: HashMap<i64, String> = t
+            .ls_verify_contact_row_exists
+            .iter()
+            .map(|c| c.contact_id)
+            .chain(t.ls_delete_then_insert_contact.iter().map(|c| c.id))
+            .filter_map(|id| Some((id, self.contact_name(id)?.to_string())))
+            .collect();
         for c in &t.ls_verify_contact_row_exists {
             self.contacts.insert(
                 c.contact_id,
@@ -877,6 +1018,20 @@ impl Mapper {
             let contact = self.contacts.entry(c.contact_id).or_default();
             contact.name = c.name.clone();
             new_contacts.push(c.contact_id);
+        }
+        // The member lists they are in show the new names.
+        let renamed: HashSet<i64> = new_contacts
+            .iter()
+            .copied()
+            .filter(|id| self.contact_name(*id) != names_before.get(id).map(String::as_str))
+            .collect();
+        if !renamed.is_empty() {
+            changed_receipts.extend(
+                self.receipts
+                    .iter()
+                    .filter(|(_, seen)| seen.keys().any(|id| renamed.contains(id)))
+                    .map(|(k, _)| *k),
+            );
         }
         // Messages shown without their sender's name get it.
         let named: HashSet<i64> = new_contacts
@@ -916,11 +1071,16 @@ impl Mapper {
         for th in &t.ls_delete_then_insert_thread {
             // Spam is not shown (as mautrix-meta does not bridge it).
             if th.folder_name == FOLDER_SPAM {
-                self.spam.insert(th.thread_key);
-                events.extend(self.remove_thread(th.thread_key));
+                events.extend(self.move_to_spam(th.thread_key));
                 continue;
             }
-            self.spam.remove(&th.thread_key);
+            if th.thread_type == ThreadType::GROUP_THREAD
+                && th.cannot_reply_reason == NOT_SUBSCRIBED
+            {
+                gone.insert(th.thread_key);
+                continue;
+            }
+            self.leave_spam(th.thread_key, &mut touched);
             self.upsert_thread(ThreadInput {
                 key: th.thread_key,
                 thread_type: i64::from(th.thread_type),
@@ -938,11 +1098,16 @@ impl Mapper {
         for th in &t.ls_update_or_insert_thread {
             // Spam is not shown (as mautrix-meta does not bridge it).
             if th.folder_name == FOLDER_SPAM {
-                self.spam.insert(th.thread_key);
-                events.extend(self.remove_thread(th.thread_key));
+                events.extend(self.move_to_spam(th.thread_key));
                 continue;
             }
-            self.spam.remove(&th.thread_key);
+            if th.thread_type == ThreadType::GROUP_THREAD
+                && th.cannot_reply_reason == NOT_SUBSCRIBED
+            {
+                gone.insert(th.thread_key);
+                continue;
+            }
+            self.leave_spam(th.thread_key, &mut touched);
             self.upsert_thread(ThreadInput {
                 key: th.thread_key,
                 thread_type: i64::from(th.thread_type),
@@ -957,8 +1122,45 @@ impl Mapper {
             });
             changed_threads.insert(th.thread_key);
         }
+        self.verify_threads(
+            t,
+            &verified_keys,
+            &with_row,
+            &blocks,
+            &mut changed_threads,
+            &mut touched,
+        );
+        // MX `handleMoveThreadToE2EE`: it is encrypted from now on, and so is
+        // what we send to it.
+        for m in &t.ls_move_thread_to_e2ee_cutover_folder {
+            if let Some(row) = self.threads.get_mut(&m.thread_key)
+                && row.thread_type == ONE_TO_ONE
+            {
+                row.thread_type = ENCRYPTED_ONE_TO_ONE;
+                row.summary.encrypted = true;
+                changed_threads.insert(m.thread_key);
+            }
+        }
+        // Message requests accepted (or made) on another device.
+        for r in &t.ls_delete_message_request {
+            if !with_row.contains(&r.thread_key) && self.set_request(r.thread_key, false).is_some()
+            {
+                changed_threads.insert(r.thread_key);
+            }
+        }
+        for r in &t.ls_delete_then_insert_message_request {
+            // Status 1: in the message requests folder.
+            let request = r.message_request_status == 1;
+            if self.set_request(r.thread_key, request).is_some() {
+                changed_threads.insert(r.thread_key);
+            }
+        }
         for s in &t.ls_update_thread_snippet {
             if let Some(row) = self.threads.get_mut(&s.thread_key) {
+                // Messenger has no preview of encrypted chats: keep ours.
+                if s.snippet.is_empty() && row.summary.encrypted {
+                    continue;
+                }
                 row.summary.snippet = s.snippet.clone();
                 row.guessed_snippet = false;
                 changed_threads.insert(s.thread_key);
@@ -997,13 +1199,29 @@ impl Mapper {
                 changed_threads.insert(n.thread_key);
             }
         }
-        for r in &t.ls_mark_thread_read {
-            if let Some(row) = self.threads.get_mut(&r.thread_key) {
-                row.read_to(r.last_read_watermark_timestamp_ms);
-                changed_threads.insert(r.thread_key);
+        for p in &t.ls_set_thread_image_url {
+            if let Some(row) = self.threads.get_mut(&p.thread_key)
+                && row.summary.is_group
+            {
+                row.summary.picture_url = non_empty(&p.image_url);
+                changed_threads.insert(p.thread_key);
             }
         }
-        let mut changed_receipts: HashSet<ThreadKey> = HashSet::new();
+        let reads = t
+            .ls_mark_thread_read
+            .iter()
+            .map(|r| (r.thread_key, r.last_read_watermark_timestamp_ms))
+            .chain(
+                t.ls_mark_thread_read_v2
+                    .iter()
+                    .map(|r| (r.thread_key, r.last_read_watermark_timestamp_ms)),
+            );
+        for (thread, ms) in reads {
+            if let Some(row) = self.threads.get_mut(&thread) {
+                row.read_to(ms);
+                changed_threads.insert(thread);
+            }
+        }
         for r in &t.ls_update_read_receipt {
             if r.contact_id != self.me {
                 let seen = self.receipts.entry(r.thread_key).or_default();
@@ -1031,6 +1249,13 @@ impl Mapper {
             }
         }
         for p in &t.ls_remove_participant_from_thread {
+            // We left, or were removed (MX `handleSelfLeaveThread`).
+            if p.participant_id == self.me {
+                if !active.contains(&p.thread_key) {
+                    gone.insert(p.thread_key);
+                }
+                continue;
+            }
             if let Some(seen) = self.receipts.get_mut(&p.thread_key)
                 && seen.remove(&p.participant_id).is_some()
             {
@@ -1051,6 +1276,49 @@ impl Mapper {
                     .map(MessageRow::from_delete_then_insert),
             )
             .collect::<Vec<_>>();
+        // Messages whose attachments come with this table, each with its id.
+        let with_attachments: HashSet<&str> = t
+            .ls_insert_blob_attachment
+            .iter()
+            .map(|a| (&a.message_id, &a.attachment_fbid))
+            .chain(
+                t.ls_insert_xma_attachment
+                    .iter()
+                    .map(|a| (&a.message_id, &a.attachment_fbid)),
+            )
+            .chain(
+                t.ls_insert_sticker_attachment
+                    .iter()
+                    .map(|a| (&a.message_id, &a.attachment_fbid)),
+            )
+            .filter(|(_, id)| !id.is_empty())
+            .map(|(message, _)| message.as_str())
+            .collect();
+        // Messenger's own previews in this table, and the time they hold up to.
+        let mut previews: HashMap<ThreadKey, i64> = HashMap::new();
+        for (key, snippet, at) in t
+            .ls_delete_then_insert_thread
+            .iter()
+            .map(|r| (r.thread_key, &r.snippet, r.last_activity_timestamp_ms))
+            .chain(
+                t.ls_update_or_insert_thread
+                    .iter()
+                    .map(|r| (r.thread_key, &r.snippet, r.last_activity_timestamp_ms)),
+            )
+            .chain(
+                t.ls_update_thread_snippet
+                    .iter()
+                    .map(|r| (r.thread_key, &r.snippet, i64::MAX)),
+            )
+        {
+            if !snippet.is_empty() {
+                let until = previews.entry(key).or_insert(at);
+                *until = at.max(*until);
+            }
+        }
+        // The message each preview is to be made of, once its attachments are
+        // there (step 4).
+        let mut newest: HashMap<ThreadKey, &str> = HashMap::new();
         for m in &rows {
             let outgoing = m.sender_id == self.me;
             let reply_to = (!m.reply_source_id.is_empty()).then(|| {
@@ -1113,8 +1381,17 @@ impl Mapper {
             if let Some(old) = thread_msgs.get(&msg.id) {
                 if !msg.unsent {
                     msg.attachments = old.attachments.clone();
+                    // Cached without ids by an older version: the ones in this
+                    // table are the same.
+                    if with_attachments.contains(m.message_id) {
+                        msg.attachments.retain(|a| !a.id.is_empty());
+                    }
                 }
-                msg.reactions = old.reactions.clone();
+                // A history page brings all the reactions a message has (step
+                // 5): others were taken back since.
+                if !m.history {
+                    msg.reactions = old.reactions.clone();
+                }
                 msg.poll = old.poll.clone();
             }
             thread_msgs.insert(msg.id.clone(), msg);
@@ -1126,22 +1403,26 @@ impl Mapper {
                 .entry(m.thread_key)
                 .or_default()
                 .insert(m.message_id.to_string());
-            if let Some(n) = self.older_pending.get_mut(&m.thread_key) {
-                *n += 1;
+            if let Some(page) = self.older_pending.get_mut(&m.thread_key)
+                && page.before_ms.is_none_or(|before| m.timestamp_ms < before)
+            {
+                page.found += 1;
             }
             // Keep the chat list fresh even when the server sends no thread row.
             if let Some(row) = self.threads.get_mut(&m.thread_key)
                 && m.timestamp_ms >= row.summary.last_activity_ms
             {
-                row.summary.last_activity_ms = m.timestamp_ms;
-                if m.is_unsent {
-                    row.summary.snippet = format!(
-                        "{} unsent a message",
-                        if outgoing { "You" } else { "Someone" }
-                    );
-                } else if !m.text.is_empty() {
-                    row.summary.snippet = m.text.to_string();
+                // Messenger's own preview of this very message says more.
+                let known = m.timestamp_ms == row.summary.last_activity_ms
+                    && !m.is_unsent
+                    && !row.summary.snippet.is_empty();
+                let given = previews
+                    .get(&m.thread_key)
+                    .is_some_and(|until| m.timestamp_ms <= *until);
+                if !known && !given {
+                    newest.insert(m.thread_key, m.message_id);
                 }
+                row.summary.last_activity_ms = m.timestamp_ms;
                 if outgoing {
                     row.read_to(m.timestamp_ms);
                 }
@@ -1159,8 +1440,15 @@ impl Mapper {
             if msg.unsent {
                 return;
             }
-            if !msg.attachments.contains(&a) {
-                msg.attachments.push(a);
+            // Its links are signed anew each time it is loaded: the id says
+            // which one it is.
+            let known = msg
+                .attachments
+                .iter()
+                .position(|b| *b == a || (!a.id.is_empty() && b.id == a.id && b.kind == a.kind));
+            match known {
+                Some(i) => msg.attachments[i] = a,
+                None => msg.attachments.push(a),
             }
             touched
                 .entry(thread)
@@ -1191,6 +1479,7 @@ impl Mapper {
                 a.thread_key,
                 &a.message_id,
                 AttachmentSummary {
+                    id: a.attachment_fbid.clone(),
                     preview_url,
                     width: dimension(a.preview_width),
                     height: dimension(a.preview_height),
@@ -1228,6 +1517,7 @@ impl Mapper {
                 a.thread_key,
                 &a.message_id,
                 AttachmentSummary {
+                    id: a.attachment_fbid.clone(),
                     preview_url: preview,
                     width: dimension(a.preview_width),
                     height: dimension(a.preview_height),
@@ -1250,12 +1540,21 @@ impl Mapper {
                 a.thread_key,
                 &a.message_id,
                 AttachmentSummary {
+                    id: a.attachment_fbid.clone(),
                     preview_url: preview.clone(),
                     width: dimension(a.preview_width),
                     height: dimension(a.preview_height),
                     ..AttachmentSummary::new(AttachmentKind::Sticker, title, preview)
                 },
             );
+        }
+
+        for (thread, id) in newest {
+            if let Some(msg) = self.messages.get(&thread).and_then(|m| m.get(id))
+                && let Some(row) = self.threads.get_mut(&thread)
+            {
+                row.summary.snippet = snippet_of(msg);
+            }
         }
 
         // 4b. Polls: started, given options, voted in, or loaded in full.
@@ -1346,22 +1645,47 @@ impl Mapper {
                 id: d.message_id.clone(),
             });
         }
-        for d in &t.ls_delete_thread {
-            self.threads.remove(&d.thread_key);
-            self.messages.remove(&d.thread_key);
-            changed_threads.remove(&d.thread_key);
-            touched.remove(&d.thread_key);
-            events.push(UiEvent::ThreadRemoved(d.thread_key));
+        // (The web client deletes a chat with `ls_delete_partial_thread`.)
+        gone.extend(
+            deleted
+                .into_iter()
+                .chain(t.ls_delete_partial_thread.iter().map(|d| d.thread_key))
+                .filter(|k| !active.contains(k)),
+        );
+        for thread in &gone {
+            events.extend(self.remove_thread(*thread));
+            changed_threads.remove(thread);
+            changed_receipts.remove(thread);
+            touched.remove(thread);
+            arrived.remove(thread);
         }
 
         // 7. History paging.
+        let mut older_done = Vec::new();
         for r in &t.ls_insert_new_message_range {
             self.has_more_before.insert(r.thread_key, r.has_more_before);
+            // The page we asked for, unless it is of newer messages (as MX
+            // `handleUpsertMessages` compares them).
+            let ours = self.older_pending.get(&r.thread_key).is_some_and(|p| {
+                p.before_ms
+                    .is_none_or(|before| r.max_timestamp_ms_template <= before)
+            });
+            if ours {
+                self.older_pending.remove(&r.thread_key);
+                older_done.push((r.thread_key, r.has_more_before));
+            }
         }
-        let mut older_done = Vec::new();
         for r in &t.ls_update_existing_message_range {
-            if let Some(found) = self.older_pending.remove(&r.thread_key) {
-                let has_more = found > 0 && !(r.unknown_bool2 && !r.unknown_bool3);
+            // About another place in the chat than the one we asked for.
+            if self
+                .older_pending
+                .get(&r.thread_key)
+                .is_some_and(|p| p.before_ms.is_some_and(|before| before != r.timestamp_ms))
+            {
+                continue;
+            }
+            if let Some(page) = self.older_pending.remove(&r.thread_key) {
+                let has_more = page.found > 0 && !(r.unknown_bool2 && !r.unknown_bool3);
                 self.has_more_before.insert(r.thread_key, has_more);
                 older_done.push((r.thread_key, has_more));
             }
@@ -1429,6 +1753,88 @@ impl Mapper {
         events
     }
 
+    /// The chat is in the spam folder: hide it. Messenger has no copy of
+    /// encrypted messages, so those are kept.
+    fn move_to_spam(&mut self, thread: ThreadKey) -> Option<UiEvent> {
+        self.spam.insert(thread);
+        let encrypted = self
+            .threads
+            .get(&thread)
+            .filter(|r| is_whatsapp_type(r.thread_type))
+            .map(|r| r.thread_type);
+        if let Some(ty) = encrypted {
+            self.wa_types.insert(thread, ty);
+        }
+        let kept = encrypted.and_then(|_| self.messages.remove(&thread));
+        let ev = self.remove_thread(thread);
+        if let Some(kept) = kept {
+            self.messages.insert(thread, kept);
+        }
+        ev
+    }
+
+    /// The chat is not in the spam folder (any more): show what was kept of it.
+    fn leave_spam(&mut self, thread: ThreadKey, touched: &mut HashMap<ThreadKey, HashSet<String>>) {
+        if self.spam.remove(&thread)
+            && let Some(kept) = self.messages.get(&thread)
+        {
+            touched
+                .entry(thread)
+                .or_default()
+                .extend(kept.keys().cloned());
+        }
+    }
+
+    /// Chats Messenger names without sending their row (MX
+    /// `VerifyThreadExistsEvent`): those we don't have are asked for. Until the
+    /// row comes, a one-to-one chat with a new message is shown as far as it is
+    /// known, and so is every message request, which must not notify.
+    fn verify_threads(
+        &mut self,
+        t: &LsTable,
+        keys: &[ThreadKey],
+        with_row: &HashSet<ThreadKey>,
+        blocks: &HashMap<i64, bool>,
+        changed: &mut HashSet<ThreadKey>,
+        touched: &mut HashMap<ThreadKey, HashSet<String>>,
+    ) {
+        for (v, &given) in t.ls_verify_thread_exists.iter().zip(keys) {
+            let key = v.thread_key;
+            if key == 0
+                || v.thread_type == ThreadType::FOLDER
+                || with_row.contains(&key)
+                || self.threads.contains_key(&key)
+            {
+                continue;
+            }
+            if v.folder_name == FOLDER_SPAM {
+                self.spam.insert(key);
+                continue;
+            }
+            if v.folder_name.is_empty() && self.spam.contains(&key) {
+                continue;
+            }
+            self.leave_spam(key, touched);
+            self.thread_fetches.push(given);
+            let has_message = t.ls_insert_message.iter().any(|m| m.thread_key == key);
+            if v.folder_name == FOLDER_PENDING || (v.thread_type.is_one_to_one() && has_message) {
+                self.upsert_thread(ThreadInput {
+                    key,
+                    thread_type: i64::from(v.thread_type),
+                    own_name: "",
+                    snippet: "",
+                    last_activity_ms: 0,
+                    read_watermark_ms: 0,
+                    picture: "",
+                    mute_expire_time_ms: 0,
+                    folder: &v.folder_name,
+                    blocked: blocked_on_load(&v.folder_name, key, blocks),
+                });
+                changed.insert(key);
+            }
+        }
+    }
+
     /// Forgets what came for chats in the spam folder and leaves it out of
     /// `events` (their rows may come in the same sync as their messages).
     fn drop_spam(&mut self, events: &mut Vec<UiEvent>) {
@@ -1436,8 +1842,13 @@ impl Mapper {
             return;
         }
         for key in &self.spam {
-            self.threads.remove(key);
-            self.messages.remove(key);
+            if self.threads.remove(key).is_some() {
+                events.push(UiEvent::ThreadRemoved(*key));
+            }
+            // (Encrypted ones are kept: see `move_to_spam`.)
+            if !self.wa_types.contains_key(key) {
+                self.messages.remove(key);
+            }
             self.receipts.remove(key);
         }
         let spam = &self.spam;
@@ -1650,6 +2061,13 @@ impl Mapper {
             msg.reactions = old.reactions.clone();
         }
         msgs.insert(msg.id.clone(), msg.clone());
+        if self.spam.contains(&thread) {
+            // Not shown, but kept: Messenger has no copy.
+            self.wa_types
+                .entry(thread)
+                .or_insert(if is_group { 16 } else { 15 });
+            return Vec::new();
+        }
 
         let row = self.threads.entry(thread).or_insert_with(|| ThreadRow {
             summary: ThreadSummary {
@@ -1698,7 +2116,7 @@ impl Mapper {
             // without touching the time or the unread state.
             let newest = self.messages[&thread]
                 .values()
-                .filter(|m| !m.pending && !m.failed)
+                .filter(|m| !m.pending && !m.failed && m.timestamp_ms > 0)
                 .max_by_key(|m| m.timestamp_ms);
             if let Some(newest) = newest {
                 let snippet = snippet_of(newest);
@@ -1857,15 +2275,17 @@ impl Mapper {
             })
     }
 
-    /// Polls to load in full, each once; they count as asked for at `now_ms`.
-    pub fn take_poll_fetches(&mut self, now_ms: i64) -> Vec<(ThreadKey, i64)> {
+    /// Polls to load in full, each once.
+    pub fn take_poll_fetches(&mut self) -> Vec<(ThreadKey, i64)> {
         let mut out = std::mem::take(&mut self.poll_fetches);
         out.sort_unstable();
         out.dedup();
-        for &(_, poll) in &out {
-            self.poll_requests.insert(poll, now_ms);
-        }
         out
+    }
+
+    /// A poll is being asked for in full, at `now_ms`.
+    pub fn poll_asked(&mut self, poll: i64, now_ms: i64) {
+        self.poll_requests.insert(poll, now_ms);
     }
 
     /// Our own choices in a poll, shown at once, made at `now_ms`: our vote
@@ -1923,7 +2343,7 @@ impl Mapper {
         let removed = msgs.remove(id)?;
         let newest = msgs
             .values()
-            .filter(|m| !m.pending && !m.failed)
+            .filter(|m| !m.pending && !m.failed && m.timestamp_ms > 0)
             .max_by_key(|m| m.timestamp_ms);
         let was_newest = newest.is_none_or(|n| n.timestamp_ms <= removed.timestamp_ms);
         let snippet = newest.map(snippet_of).unwrap_or_default();
@@ -2018,13 +2438,19 @@ impl Mapper {
             .map(|(fb, _)| (*fb, 95))
     }
 
-    /// The chat was deleted: forget it and its messages.
+    /// The chat was deleted: forget it and its messages. (Its Facebook key
+    /// stays known, as mautrix-meta keeps it: a row that comes back under that
+    /// key is still this encrypted chat.)
     pub fn remove_thread(&mut self, thread: ThreadKey) -> Option<UiEvent> {
-        self.threads.remove(&thread)?;
         self.messages.remove(&thread);
+        self.receipts.remove(&thread);
         self.drafts.remove(&thread);
         self.stale.remove(&thread);
-        self.hybrid.retain(|_, own| *own != thread);
+        self.refreshing.remove(&thread);
+        self.older_pending.remove(&thread);
+        self.has_more_before.remove(&thread);
+        self.trimmed.remove(&thread);
+        self.threads.remove(&thread)?;
         Some(UiEvent::ThreadRemoved(thread))
     }
 
@@ -2033,6 +2459,8 @@ impl Mapper {
     /// it was started as an encrypted chat.
     pub fn start_chat(&mut self, person: &Person, encrypted: bool, now_ms: i64) -> UiEvent {
         let key = person.id;
+        // Wanted now, even if it was in the spam folder.
+        self.spam.remove(&key);
         let row = self.threads.entry(key).or_insert_with(|| ThreadRow {
             summary: ThreadSummary {
                 key,
@@ -2136,13 +2564,36 @@ impl Mapper {
     }
 
     fn trim(&mut self) {
-        for msgs in self.messages.values_mut() {
+        for (thread, msgs) in &mut self.messages {
             if msgs.len() <= MAX_MESSAGES_PER_THREAD {
+                continue;
+            }
+            // Messenger has no copy of encrypted messages, and their file is
+            // written from here: keep them all.
+            if self.wa_types.contains_key(thread)
+                || self
+                    .threads
+                    .get(thread)
+                    .is_some_and(|r| r.summary.encrypted)
+            {
                 continue;
             }
             let mut ts: Vec<i64> = msgs.values().map(|m| m.timestamp_ms).collect();
             ts.sort_unstable();
             let cutoff = ts[ts.len() - MAX_MESSAGES_PER_THREAD];
+            let oldest = msgs
+                .values()
+                .filter(|m| !m.pending && !m.failed && m.timestamp_ms > 0)
+                .min_by_key(|m| m.timestamp_ms)
+                .filter(|m| m.timestamp_ms < cutoff);
+            if let Some(m) = oldest
+                && self
+                    .trimmed
+                    .get(thread)
+                    .is_none_or(|(ts, _)| m.timestamp_ms < *ts)
+            {
+                self.trimmed.insert(*thread, (m.timestamp_ms, m.id.clone()));
+            }
             msgs.retain(|_, m| m.timestamp_ms >= cutoff || m.pending);
         }
     }
@@ -2305,6 +2756,435 @@ mod tests {
             })
             .flatten()
             .collect()
+    }
+
+    fn encrypted(id: &str, from: i64, text: &str, ts: i64) -> ChatMessage {
+        ChatMessage {
+            id: id.into(),
+            thread: BOB,
+            sender_id: from,
+            text: text.into(),
+            timestamp_ms: ts,
+            outgoing: from == ME,
+            ..Default::default()
+        }
+    }
+
+    fn removed(events: &[UiEvent]) -> Vec<ThreadKey> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                UiEvent::ThreadRemoved(k) => Some(*k),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A history page with one photo message.
+    fn photo_page(url: &str, fbid: &str) -> LsTable {
+        let mut t = LsTable::default();
+        t.ls_upsert_message.push(LsUpsertMessage {
+            thread_key: GROUP,
+            message_id: "mid.1".into(),
+            sender_id: BOB,
+            timestamp_ms: 20,
+            ..Default::default()
+        });
+        t.ls_insert_blob_attachment.push(LsInsertBlobAttachment {
+            thread_key: GROUP,
+            message_id: "mid.1".into(),
+            attachment_type: AttachmentType(2),
+            attachment_fbid: fbid.into(),
+            preview_url: url.into(),
+            ..Default::default()
+        });
+        t
+    }
+
+    #[test]
+    fn a_photo_loaded_again_is_not_shown_twice() {
+        let mut m = Mapper::new(ME);
+        // Kept by a version that did not know the id.
+        m.apply(&photo_page("https://pic/a?sig=1", ""));
+        m.apply(&photo_page("https://pic/a?sig=2", "77"));
+        m.apply(&photo_page("https://pic/a?sig=3", "77"));
+        let got = &m.message(GROUP, "mid.1").unwrap().attachments;
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].preview_url.as_deref(), Some("https://pic/a?sig=3"));
+        // Another photo of the same message stays beside it.
+        let mut t = photo_page("https://pic/b", "78");
+        t.ls_upsert_message.clear();
+        m.apply(&t);
+        assert_eq!(m.message(GROUP, "mid.1").unwrap().attachments.len(), 2);
+    }
+
+    #[test]
+    fn a_history_page_takes_back_removed_reactions() {
+        let mut m = Mapper::new(ME);
+        let mut t = photo_page("https://pic/a", "77");
+        t.ls_upsert_reaction.push(LsUpsertReaction {
+            thread_key: GROUP,
+            message_id: "mid.1".into(),
+            actor_id: BOB,
+            reaction: "👍".into(),
+            ..Default::default()
+        });
+        m.apply(&t);
+        assert_eq!(m.message(GROUP, "mid.1").unwrap().reactions.len(), 1);
+        m.apply(&photo_page("https://pic/a", "77"));
+        assert!(m.message(GROUP, "mid.1").unwrap().reactions.is_empty());
+    }
+
+    #[test]
+    fn a_message_not_there_yet_is_no_reference_for_paging() {
+        let mut m = Mapper::new(ME);
+        let mut t = LsTable::default();
+        t.ls_upsert_reaction.push(LsUpsertReaction {
+            thread_key: GROUP,
+            message_id: "mid.9".into(),
+            actor_id: BOB,
+            reaction: "👍".into(),
+            ..Default::default()
+        });
+        m.apply(&t);
+        assert!(!m.has_messages(GROUP) && m.needs_newest(GROUP));
+        assert!(m.oldest_message(GROUP).is_none());
+    }
+
+    #[test]
+    fn a_photo_or_our_own_message_makes_the_preview() {
+        let mut m = Mapper::new(ME);
+        m.apply(&thread(GROUP, ThreadType::GROUP_THREAD, "Team", 10, 10));
+        m.apply(&photo_page("https://pic/a", "77"));
+        assert_eq!(m.thread(GROUP).unwrap().snippet, "Photo");
+        let mut t = LsTable::default();
+        t.ls_insert_message
+            .push(message(GROUP, "mid.2", ME, "mine", 30));
+        m.apply(&t);
+        assert_eq!(m.thread(GROUP).unwrap().snippet, "You: mine");
+        // Messenger's own preview in the same table stays.
+        let mut t = thread(GROUP, ThreadType::GROUP_THREAD, "Team", 40, 30);
+        t.ls_insert_message
+            .push(message(GROUP, "mid.3", BOB, "hey", 40));
+        m.apply(&t);
+        assert_eq!(m.thread(GROUP).unwrap().snippet, "snip");
+    }
+
+    #[test]
+    fn reading_on_another_device_reaches_this_one() {
+        let mut m = Mapper::new(ME);
+        m.apply(&thread(BOB, ThreadType::ONE_TO_ONE, "", 20, 10));
+        let mut t = LsTable::default();
+        t.ls_mark_thread_read_v2.push(LsMarkThreadReadV2 {
+            thread_key: BOB,
+            last_read_watermark_timestamp_ms: 20,
+            ..Default::default()
+        });
+        assert!(!threads_of(&m.apply(&t))[0].unread);
+        // Marked unread here, then read further there.
+        m.mark_unread(BOB);
+        m.apply(&thread(BOB, ThreadType::ONE_TO_ONE, "", 20, 20));
+        assert!(m.thread(BOB).unwrap().unread, "nothing new was read");
+        m.apply(&thread(BOB, ThreadType::ONE_TO_ONE, "", 30, 30));
+        assert!(!m.thread(BOB).unwrap().unread);
+    }
+
+    #[test]
+    fn a_delete_beside_a_new_row_or_of_the_facebook_side_keeps_the_chat() {
+        const FB: i64 = 777_000;
+        let mut m = Mapper::new(ME);
+        m.apply(&thread(GROUP, ThreadType::GROUP_THREAD, "Team", 10, 10));
+        let mut t = thread(GROUP, ThreadType::GROUP_THREAD, "Team", 20, 10);
+        t.ls_delete_thread.push(LsDeleteThread {
+            thread_key: GROUP,
+            ..Default::default()
+        });
+        assert!(removed(&m.apply(&t)).is_empty());
+        assert!(m.thread(GROUP).is_some());
+
+        // Bob's encrypted chat, whose old Facebook thread is deleted.
+        let mut t = thread(FB, ThreadType::ONE_TO_ONE, "", 50, 10);
+        t.ls_verify_hybrid_thread_exists
+            .push(LsVerifyHybridThreadExists {
+                thread_key: FB,
+                thread_jid: BOB,
+                thread_type: ThreadType::ENCRYPTED_OVER_WA_ONE_TO_ONE,
+                ..Default::default()
+            });
+        m.apply(&t);
+        let mut t = LsTable::default();
+        t.ls_delete_thread.push(LsDeleteThread {
+            thread_key: FB,
+            ..Default::default()
+        });
+        assert!(removed(&m.apply(&t)).is_empty());
+        // Deleted on another device.
+        let mut t = LsTable::default();
+        for thread_key in [FB, GROUP] {
+            t.ls_delete_partial_thread.push(LsDeletePartialThread {
+                thread_key,
+                ..Default::default()
+            });
+        }
+        let mut gone = removed(&m.apply(&t));
+        gone.sort_unstable();
+        assert_eq!(gone, [BOB, GROUP]);
+        // A row that comes back under the Facebook key is still encrypted.
+        m.apply(&thread(FB, ThreadType::ONE_TO_ONE, "", 60, 10));
+        assert!(m.thread(FB).is_none() && m.thread(BOB).unwrap().encrypted);
+    }
+
+    #[test]
+    fn groups_we_left_go_away() {
+        let mut m = Mapper::new(ME);
+        m.apply(&thread(GROUP, ThreadType::GROUP_THREAD, "Team", 10, 10));
+        let mut t = LsTable::default();
+        t.ls_remove_participant_from_thread
+            .push(LsRemoveParticipantFromThread {
+                thread_key: GROUP,
+                participant_id: ME,
+                ..Default::default()
+            });
+        assert_eq!(removed(&m.apply(&t)), [GROUP]);
+        // The sync at the next start still names it.
+        let mut t = thread(GROUP, ThreadType::GROUP_THREAD, "Team", 10, 10);
+        t.ls_delete_then_insert_thread[0].cannot_reply_reason = NOT_SUBSCRIBED.into();
+        t.ls_insert_message
+            .push(message(GROUP, "mid.1", BOB, "bye", 10));
+        let ev = m.apply(&t);
+        assert!(threads_of(&ev).is_empty() && messages_of(&ev).is_empty());
+        assert!(m.thread(GROUP).is_none());
+    }
+
+    #[test]
+    fn chats_named_without_their_row_are_asked_for() {
+        const CAROL: i64 = 300;
+        const DAN: i64 = 400;
+        let mut m = Mapper::new(ME);
+        let mut t = LsTable::default();
+        for (thread_key, folder) in [(BOB, "inbox"), (CAROL, FOLDER_PENDING), (DAN, FOLDER_SPAM)] {
+            t.ls_verify_thread_exists.push(LsVerifyThreadExists {
+                thread_key,
+                thread_type: ThreadType::ONE_TO_ONE,
+                folder_name: folder.into(),
+                ..Default::default()
+            });
+            t.ls_insert_message.push(message(
+                thread_key,
+                &format!("mid.{thread_key}"),
+                thread_key,
+                "hi",
+                20,
+            ));
+        }
+        let ev = m.apply(&t);
+        assert_eq!(m.take_thread_fetches(), [BOB, CAROL]);
+        let list = threads_of(&ev);
+        assert_eq!(list.len(), 2);
+        assert!(
+            list.iter().all(|t| t.request == (t.key == CAROL)),
+            "a message request does not notify: {list:?}"
+        );
+        assert!(messages_of(&ev).iter().all(|m| m.thread != DAN));
+        // Known now: not asked for again.
+        m.apply(&t);
+        assert!(m.take_thread_fetches().is_empty());
+    }
+
+    #[test]
+    fn only_one_to_one_chats_moved_to_encryption_become_encrypted() {
+        let cutover = |key, ty| {
+            let mut t = thread(key, ty, "", 20, 10);
+            t.ls_delete_then_insert_thread[0].folder_name = FOLDER_E2EE_CUTOVER.into();
+            t
+        };
+        let moved = |thread_key| {
+            let mut t = LsTable::default();
+            t.ls_move_thread_to_e2ee_cutover_folder
+                .push(LsMoveThreadToE2eeCutoverFolder {
+                    thread_key,
+                    ..Default::default()
+                });
+            t
+        };
+        // By its folder.
+        let mut m = Mapper::new(ME);
+        m.apply(&cutover(BOB, ThreadType::ONE_TO_ONE));
+        assert_eq!(m.thread_kind(BOB), Some((15, false)));
+        assert!(m.thread(BOB).unwrap().encrypted);
+        m.apply(&cutover(GROUP, ThreadType::GROUP_THREAD));
+        assert_eq!(m.thread_kind(GROUP), Some((2, true)));
+        assert!(!m.thread(GROUP).unwrap().encrypted);
+        // By a move, on its own or beside the row.
+        let mut m = Mapper::new(ME);
+        m.apply(&thread(BOB, ThreadType::ONE_TO_ONE, "", 20, 10));
+        m.apply(&thread(GROUP, ThreadType::GROUP_THREAD, "Team", 20, 10));
+        assert!(!m.thread(BOB).unwrap().encrypted);
+        assert!(threads_of(&m.apply(&moved(BOB)))[0].encrypted);
+        assert!(m.apply(&moved(GROUP)).is_empty());
+        assert!(!m.thread(GROUP).unwrap().encrypted);
+        // The plain row that comes later does not take it back.
+        m.apply(&thread(BOB, ThreadType::ONE_TO_ONE, "", 30, 10));
+        assert!(m.thread(BOB).unwrap().encrypted);
+        // Any other folder leaves a plain chat plain.
+        let mut t = thread(300, ThreadType::ONE_TO_ONE, "", 20, 10);
+        t.ls_delete_then_insert_thread[0].folder_name = "inbox".into();
+        m.apply(&t);
+        assert!(!m.thread(300).unwrap().encrypted);
+    }
+
+    #[test]
+    fn the_old_side_of_an_encrypted_chat_changes_neither_time_nor_preview() {
+        let mut m = Mapper::new(ME);
+        m.put_encrypted(encrypted("e1", BOB, "new one", 100), false);
+        let mut t = thread(BOB, ThreadType::ONE_TO_ONE, "", 20, 20);
+        t.ls_delete_then_insert_thread[0].folder_name = FOLDER_E2EE_CUTOVER.into();
+        m.apply(&t);
+        let th = m.thread(BOB).unwrap();
+        assert_eq!((th.snippet.as_str(), th.last_activity_ms), ("new one", 100));
+        assert!(th.encrypted && th.unread);
+        // Its own row has no preview: ours stays.
+        let mut t = thread(BOB, ThreadType::ENCRYPTED_OVER_WA_ONE_TO_ONE, "", 100, 100);
+        t.ls_delete_then_insert_thread[0].snippet.clear();
+        t.ls_update_thread_snippet.push(LsUpdateThreadSnippet {
+            thread_key: BOB,
+            ..Default::default()
+        });
+        m.apply(&t);
+        assert_eq!(m.thread(BOB).unwrap().snippet, "new one");
+    }
+
+    #[test]
+    fn a_chat_that_gets_its_encrypted_key_keeps_its_draft() {
+        const FB: i64 = 777_000;
+        let mut m = Mapper::new(ME);
+        m.apply(&thread(FB, ThreadType::ONE_TO_ONE, "", 10, 10));
+        m.set_draft(FB, "to be sent".into());
+        let mut t = LsTable::default();
+        t.ls_verify_hybrid_thread_exists
+            .push(LsVerifyHybridThreadExists {
+                thread_key: FB,
+                thread_jid: BOB,
+                ..Default::default()
+            });
+        m.apply(&t);
+        assert_eq!(m.drafts.get(&BOB).map(String::as_str), Some("to be sent"));
+        assert!(!m.drafts.contains_key(&FB));
+    }
+
+    #[test]
+    fn encrypted_messages_in_spam_are_kept_but_not_shown() {
+        let mut m = Mapper::new(ME);
+        m.put_encrypted(encrypted("e1", BOB, "hi", 10), false);
+        let ty = ThreadType::ENCRYPTED_OVER_WA_ONE_TO_ONE;
+        let mut t = thread(BOB, ty, "", 10, 10);
+        t.ls_delete_then_insert_thread[0].folder_name = FOLDER_SPAM.into();
+        m.apply(&t);
+        assert!(
+            m.put_encrypted(encrypted("e2", BOB, "buy", 20), false)
+                .is_empty()
+        );
+        assert!(m.apply(&LsTable::default()).is_empty());
+        assert!(m.thread(BOB).is_none());
+        assert_eq!(
+            m.messages_of(BOB).len(),
+            2,
+            "their file is written from here"
+        );
+        // Not spam after all.
+        assert_eq!(messages_of(&m.apply(&thread(BOB, ty, "", 20, 10))).len(), 2);
+        // A chat we start ourselves is not spam either.
+        m.apply(&t);
+        let bob = Person {
+            id: BOB,
+            name: "Bob".into(),
+            picture_url: None,
+            detail: String::new(),
+        };
+        m.start_chat(&bob, true, 30);
+        assert!(
+            !m.put_encrypted(encrypted("e3", BOB, "ok", 40), false)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn requests_accepted_elsewhere_and_group_pictures_show() {
+        let mut m = Mapper::new(ME);
+        let mut t = thread(BOB, ThreadType::ONE_TO_ONE, "", 10, 10);
+        t.ls_delete_then_insert_thread[0].folder_name = FOLDER_PENDING.into();
+        m.apply(&t);
+        // Beside a row, the row's folder says it.
+        t.ls_delete_message_request.push(LsDeleteMessageRequest {
+            thread_key: BOB,
+            ..Default::default()
+        });
+        m.apply(&t);
+        assert!(m.thread(BOB).unwrap().request);
+        t.ls_delete_then_insert_thread.clear();
+        assert!(!threads_of(&m.apply(&t))[0].request);
+        let mut t = LsTable::default();
+        t.ls_delete_then_insert_message_request
+            .push(LsDeleteThenInsertMessageRequest {
+                thread_key: BOB,
+                message_request_status: 1,
+                ..Default::default()
+            });
+        assert!(threads_of(&m.apply(&t))[0].request);
+
+        m.apply(&thread(GROUP, ThreadType::GROUP_THREAD, "Team", 10, 10));
+        let mut t = LsTable::default();
+        for thread_key in [GROUP, BOB] {
+            t.ls_set_thread_image_url.push(LsSetThreadImageUrl {
+                thread_key,
+                image_url: "https://pic/new".into(),
+                ..Default::default()
+            });
+        }
+        let list = threads_of(&m.apply(&t));
+        assert_eq!(list.len(), 1, "only groups have one");
+        assert_eq!(list[0].picture_url.as_deref(), Some("https://pic/new"));
+    }
+
+    #[test]
+    fn member_lists_get_names_that_arrive_later() {
+        let receipts = |ev: &[UiEvent]| -> Vec<ReadReceipt> {
+            ev.iter()
+                .filter_map(|e| match e {
+                    UiEvent::ReadReceipts { receipts, .. } => Some(receipts.clone()),
+                    _ => None,
+                })
+                .flatten()
+                .collect()
+        };
+        let mut m = Mapper::new(ME);
+        let mut t = thread(GROUP, ThreadType::GROUP_THREAD, "Team", 10, 10);
+        t.ls_add_participant_id_to_group_thread
+            .push(LsAddParticipantIdToGroupThread {
+                thread_key: GROUP,
+                contact_id: BOB,
+                ..Default::default()
+            });
+        assert_eq!(receipts(&m.apply(&t))[0].name, "");
+        let mut t = LsTable::default();
+        t.ls_verify_contact_row_exists.push(contact(BOB, "Bob"));
+        assert_eq!(receipts(&m.apply(&t))[0].name, "Bob");
+        assert!(receipts(&m.apply(&t)).is_empty(), "nothing new");
+        // From the cache too, for a chat without messages.
+        let (_, ev) = Mapper::from_snapshot(m.snapshot()).unwrap();
+        assert_eq!(receipts(&ev)[0].name, "Bob");
+    }
+
+    #[test]
+    fn a_failed_load_keeps_the_cached_messages() {
+        let (mut m, _) = Mapper::from_snapshot(cached_world().snapshot()).unwrap();
+        m.expect_newest(BOB);
+        m.newest_failed(BOB);
+        let mut t = LsTable::default();
+        t.ls_insert_message
+            .push(message(BOB, "m50", BOB, "new", 500));
+        m.apply(&t);
+        assert!(m.message(BOB, "m10").is_some() && m.needs_newest(BOB));
     }
 
     #[test]
@@ -2955,26 +3835,49 @@ mod tests {
         );
 
         // A page that brings nothing ends the history.
-        m.expect_older(GROUP);
+        let first = m.expect_older(GROUP);
         let mut t = LsTable::default();
         t.ls_update_existing_message_range
             .push(LsUpdateExistingMessageRange {
                 thread_key: GROUP,
+                timestamp_ms: 7,
                 ..Default::default()
             });
         m.apply(&t);
+        assert!(m.has_more_before(GROUP), "about another place in the chat");
+        t.ls_update_existing_message_range[0].timestamp_ms = 1;
+        m.apply(&t);
         assert!(!m.has_more_before(GROUP));
 
-        // A request that failed reports the current state once.
-        m.expect_older(GROUP);
+        // A request that failed reports the current state once; the late end
+        // of an earlier one does not.
+        let request = m.expect_older(GROUP);
+        assert!(m.older_done(GROUP, first).is_none());
         assert!(matches!(
-            m.older_done(GROUP),
+            m.older_done(GROUP, request),
             Some(UiEvent::OlderLoaded {
                 has_more: false,
                 ..
             })
         ));
-        assert!(m.older_done(GROUP).is_none());
+        assert!(m.older_done(GROUP, request).is_none());
+
+        // A page can also come as a new range; one of newer messages is not it.
+        let mut newer = LsTable::default();
+        newer
+            .ls_insert_new_message_range
+            .push(LsInsertNewMessageRange {
+                thread_key: GROUP,
+                max_timestamp_ms_template: 50,
+                has_more_before: true,
+                ..Default::default()
+            });
+        let mut page = newer.clone();
+        page.ls_insert_new_message_range[0].max_timestamp_ms_template = 1;
+        m.expect_older(GROUP);
+        let done = |ev: &[UiEvent]| ev.iter().any(|e| matches!(e, UiEvent::OlderLoaded { .. }));
+        assert!(!done(&m.apply(&newer)));
+        assert!(done(&m.apply(&page)));
     }
 
     #[test]
@@ -2998,6 +3901,20 @@ mod tests {
         assert_eq!(msgs.len(), MAX_MESSAGES_PER_THREAD + 1);
         assert!(msgs.contains_key("keep"));
         assert!(!msgs.contains_key("mid.0"));
+        // The UI still shows the dropped ones: paging goes on before them.
+        assert_eq!(m.oldest_message(GROUP), Some((1, "mid.0".into())));
+    }
+
+    #[test]
+    fn long_encrypted_chats_are_kept_whole() {
+        let mut m = Mapper::new(ME);
+        m.put_encrypted(encrypted("e", BOB, "hi", 1), false);
+        let many: Vec<ChatMessage> = (0..MAX_MESSAGES_PER_THREAD as i64 + 50)
+            .map(|i| encrypted(&format!("e{i}"), BOB, "x", 2 + i))
+            .collect();
+        m.add_kept(BOB, many);
+        m.apply(&LsTable::default());
+        assert_eq!(m.messages_of(BOB).len(), MAX_MESSAGES_PER_THREAD + 51);
     }
 
     #[test]
@@ -3402,8 +4319,8 @@ mod tests {
         assert!(msg.attachments.is_empty(), "the poll's card is the poll");
         // From the card only: it is loaded in full, once.
         assert!(!poll.fetched);
-        assert_eq!(m.take_poll_fetches(0), [(GROUP, POLL)]);
-        assert!(m.take_poll_fetches(0).is_empty());
+        assert_eq!(m.take_poll_fetches(), [(GROUP, POLL)]);
+        assert!(m.take_poll_fetches().is_empty());
         // Votes wait for the full poll (and ask for it again).
         let mut v = LsTable::default();
         v.ls_insert_message
@@ -3418,7 +4335,8 @@ mod tests {
             ..Default::default()
         });
         m.apply(&v);
-        assert_eq!(m.take_poll_fetches(0), [(GROUP, POLL)]);
+        assert_eq!(m.take_poll_fetches(), [(GROUP, POLL)]);
+        m.poll_asked(POLL, 0);
         // The full poll arrives, then the vote counts.
         let mut full = LsTable::default();
         full.ls_handle_placeholder_poll_data

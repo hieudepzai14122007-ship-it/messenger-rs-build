@@ -46,6 +46,12 @@ pub(super) struct Desktop {
     hidden_at: Option<Instant>,
     /// Whether the window had the focus at the last tick (`None` before the first).
     was_focused: Option<bool>,
+    /// Messages came to the open chat while the user was not looking at the
+    /// window: leaving it does not mark it read.
+    pub open_unseen: bool,
+    /// Connected again while the user was not looking: the open chat is loaded
+    /// (which marks it read) once they are back.
+    pub open_due: bool,
     /// Closing for real: don't hide.
     pub quitting: bool,
     /// The unread count last shown, to change the title only when it changes.
@@ -80,6 +86,8 @@ impl Desktop {
             hidden: false,
             hidden_at: None,
             was_focused: None,
+            open_unseen: false,
+            open_due: false,
             quitting: false,
             shown_unread: None,
             settings_open: false,
@@ -176,6 +184,16 @@ impl App {
                 DesktopEvent::Quit => self.quit(ctx),
             }
         }
+        // After the events above: a click on another chat's notification can
+        // bring the focus with it, and leaves the open chat unseen.
+        if self.window_focused() {
+            self.desktop.open_unseen = false;
+            if std::mem::take(&mut self.desktop.open_due)
+                && let Some(thread) = self.selected
+            {
+                self.send(crate::model::UiCommand::OpenThread { thread });
+            }
+        }
         let unread = self.unread_unmuted();
         if self.desktop.shown_unread != Some(unread) {
             self.desktop.shown_unread = Some(unread);
@@ -263,10 +281,7 @@ impl App {
         }
         // The recording is only watched while the window shows: never keep the
         // microphone on behind the user's back.
-        if self.voice.recording.is_some() {
-            self.voice.cancel_recording();
-            self.notice = Some(("Voice message discarded.".into(), Instant::now()));
-        }
+        self.discard_recording();
         self.desktop.hidden = true;
         self.desktop.hidden_at = Some(Instant::now());
         if desktop::can_hide_window() {
@@ -300,7 +315,7 @@ impl App {
     }
 
     /// The user sees the window and it has the keyboard.
-    fn window_focused(&self) -> bool {
+    pub(super) fn window_focused(&self) -> bool {
         !self.desktop.hidden
             && self.ctx.input(|i| {
                 let v = i.viewport();

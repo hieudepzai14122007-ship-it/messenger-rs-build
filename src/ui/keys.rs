@@ -29,6 +29,11 @@ const NUMBERS: [Key; 9] = [
     Key::Num9,
 ];
 
+/// The "Search chats" field.
+pub fn chat_search_id() -> Id {
+    Id::unique("chat_search")
+}
+
 /// Takes a chat-list shortcut out of this frame's input, if there is one.
 pub fn take_nav(i: &mut InputState) -> Option<Nav> {
     let shortcut = |m, k| KeyboardShortcut::new(m, k);
@@ -69,6 +74,17 @@ pub fn target(keys: &[ThreadKey], current: Option<ThreadKey>, nav: Nav) -> Optio
     }
 }
 
+/// With nothing open, does Esc belong to the open chat, rather than to another
+/// text field? Esc takes the focus away before anything is drawn, so "Search
+/// chats" is known by having had it: there Esc clears the search.
+fn esc_is_for_chat(ctx: &egui::Context, key: ThreadKey) -> bool {
+    ctx.memory(|m| match m.focused() {
+        _ if m.had_focus_last_frame(chat_search_id()) => false,
+        None => true,
+        Some(id) => id == Id::unique(("composer", key)),
+    })
+}
+
 impl App {
     /// Should this frame's Esc close the open chat? Asked before anything is drawn,
     /// so menus and dialogs are seen as they were when the key was pressed. Esc
@@ -99,21 +115,18 @@ impl App {
         if busy {
             return false;
         }
-        match ctx.memory(|m| m.focused()) {
-            None => true,
-            Some(id) => id == Id::unique(("composer", key)),
-        }
+        esc_is_for_chat(ctx, key)
+    }
+
+    /// A dialog or the photo viewer covers the chats: their shortcuts must not
+    /// act behind it.
+    pub(super) fn chats_covered(&self, ctx: &egui::Context) -> bool {
+        self.viewer.is_some() || ctx.memory(|m| m.top_modal_layer().is_some())
     }
 
     /// Closes the open chat (its draft stays).
     pub(super) fn close_chat(&mut self) {
-        let Some(old) = self.selected.take() else {
-            return;
-        };
-        self.stop_typing(old);
-        if self.store.thread(old).is_some_and(|t| t.unread) {
-            self.send(crate::model::UiCommand::MarkRead { thread: old });
-        }
+        self.leave_chat();
         self.ctx.memory_mut(|m| {
             if let Some(id) = m.focused() {
                 m.surrender_focus(id);
@@ -151,6 +164,43 @@ mod tests {
         assert_eq!(target(&KEYS, None, Nav::Nth(0)), Some(10));
         assert_eq!(target(&KEYS, Some(10), Nav::Nth(2)), Some(30));
         assert_eq!(target(&KEYS, None, Nav::Nth(5)), None);
+    }
+
+    #[test]
+    fn esc_in_the_chat_search_is_known_after_the_focus_is_gone() {
+        let ctx = egui::Context::default();
+        let mut text = String::new();
+        let mut frame = |events: Vec<egui::Event>, want: bool| {
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut seen = None;
+            let mut out = ctx.run_ui(input, |ui| {
+                seen.get_or_insert(esc_is_for_chat(ui.ctx(), 7));
+                let r = ui.add(egui::TextEdit::singleline(&mut text).id(chat_search_id()));
+                if want {
+                    r.request_focus();
+                }
+            });
+            // Nothing draws here.
+            out.textures_delta.clear();
+            seen.unwrap()
+        };
+        let esc = || {
+            vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }]
+        };
+        frame(Vec::new(), true);
+        frame(Vec::new(), false);
+        assert!(!frame(esc(), false), "it clears the search");
+        frame(Vec::new(), false);
+        assert!(frame(esc(), false), "the next one closes the chat");
     }
 
     #[test]

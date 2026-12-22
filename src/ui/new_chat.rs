@@ -85,6 +85,13 @@ impl NewChat {
         }
     }
 
+    /// The answer to what is typed now; `None` while waiting for it.
+    fn current(&self) -> Option<&Result<Vec<Person>, String>> {
+        (self.query.trim() == self.asked)
+            .then_some(self.found.as_ref())
+            .flatten()
+    }
+
     /// The query to send now, if the typing has paused on a new one.
     fn due_query(&mut self, now: Instant) -> Option<String> {
         let q = self.query.trim();
@@ -285,9 +292,8 @@ impl App {
                             ui.add_space(8.0);
                         }
                         section(ui, &p, "People on Messenger");
-                        let waiting = dialog.query.trim() != dialog.asked || dialog.found.is_none();
-                        match &dialog.found {
-                            _ if waiting => {
+                        match dialog.current() {
+                            None => {
                                 ui.horizontal(|ui| {
                                     ui.add(egui::Spinner::new().size(14.0));
                                     ui.label(RichText::new("Searching…").color(p.text_weak));
@@ -318,7 +324,6 @@ impl App {
                                     }
                                 }
                             }
-                            None => {}
                         }
                     });
                 // Picking several: Enter acts on the people picked.
@@ -327,13 +332,16 @@ impl App {
                 }
                 // Enter opens the first chat, or else the first person found.
                 if enter && !multi && pick.is_none() {
-                    pick = chats
-                        .first()
-                        .map(|&k| Pick::Chat(k))
-                        .or_else(|| match &dialog.found {
-                            Some(Ok(people)) => people.first().cloned().map(Pick::Person),
-                            _ => None,
-                        });
+                    pick =
+                        chats
+                            .first()
+                            .map(|&k| Pick::Chat(k))
+                            .or_else(|| match dialog.current() {
+                                Some(Ok(people)) => people.first().cloned().map(Pick::Person),
+                                _ => None,
+                            });
+                    // Nothing to open yet: the field takes the focus back.
+                    dialog.focused = pick.is_some();
                 }
                 ui.add_space(14.0);
                 // One row high: a right-to-left layout would take all the
@@ -566,6 +574,11 @@ mod tests {
         assert!(d.found.is_none());
         d.answer("minh", Ok(Vec::new()));
         assert!(matches!(d.found, Some(Ok(_))));
+
+        // Typing on: the people of the last query are not the ones asked for now.
+        assert!(d.current().is_some());
+        d.query = "minh thu".into();
+        assert!(d.current().is_none());
 
         // Clearing the field sends nothing.
         d.query = "  ".into();

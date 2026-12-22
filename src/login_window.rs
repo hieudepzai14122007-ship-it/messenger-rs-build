@@ -54,7 +54,10 @@ pub fn ask() -> anyhow::Result<Option<String>> {
             break;
         }
     }
-    let status = child.wait().context("the login window was lost")?;
+    let status = child.wait();
+    #[cfg(windows)]
+    remove_web_view_folder(web_view_folder(child.id()));
+    let status = status.context("the login window was lost")?;
     if cookies.is_some() || status.success() {
         return Ok(cookies);
     }
@@ -68,6 +71,41 @@ pub fn ask() -> anyhow::Result<Option<String>> {
         .find(|l| !l.trim().is_empty())
         .unwrap_or("it closed unexpectedly");
     anyhow::bail!("the login window failed: {}", reason.trim())
+}
+
+/// Where the web view of the login window with this process id keeps its files
+/// while it is open (WebView2 wants a folder even for a private session, and by
+/// default puts it next to the program).
+#[cfg(any(windows, target_os = "macos"))]
+fn web_view_folder(pid: u32) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("messenger-native-login-{pid}"))
+}
+
+/// The web view's processes hold the folder for a moment after the window is
+/// gone, so try a few times, without making the login wait.
+#[cfg(windows)]
+fn remove_web_view_folder(folder: std::path::PathBuf) {
+    let _ = std::thread::Builder::new()
+        .name("login-cleanup".into())
+        .spawn(move || {
+            for _ in 0..20 {
+                match std::fs::remove_dir_all(&folder) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                        std::thread::sleep(std::time::Duration::from_millis(500));
+                    }
+                    _ => return,
+                }
+            }
+            tracing::debug!("could not remove the login window's temporary folder");
+        });
+}
+
+/// Whether a cookie with this domain and path goes to `https://www.facebook.com/`.
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+fn is_for_facebook(domain: Option<&str>, path: Option<&str>) -> bool {
+    let domain = domain.map(|d| d.strip_prefix('.').unwrap_or(d));
+    matches!(domain, Some("facebook.com" | "www.facebook.com"))
+        && path.is_none_or(|p| p.is_empty() || p == "/")
 }
 
 /// The cookie header for the app, once the browser is logged in: both `c_user`
@@ -151,9 +189,9 @@ mod window {
     use winit::event::{StartCause, WindowEvent};
     use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
     use winit::window::{Window, WindowId};
-    use wry::{WebView, WebViewBuilder};
+    use wry::{WebContext, WebView, WebViewBuilder};
 
-    use super::{LOGIN_URL, PREFIX, session_cookies};
+    use super::{LOGIN_URL, PREFIX, is_for_facebook, session_cookies, web_view_folder};
 
     /// How often to look whether the browser is logged in.
     const POLL: Duration = Duration::from_millis(700);
@@ -162,6 +200,8 @@ mod window {
     struct Login {
         window: Option<Window>,
         webview: Option<WebView>,
+        /// Must outlive the web view.
+        context: Option<WebContext>,
         error: Option<anyhow::Error>,
     }
 
@@ -172,7 +212,9 @@ mod window {
                 .with_inner_size(LogicalSize::new(520.0, 760.0));
             let window = event_loop.create_window(attrs)?;
             // `build` fills the window and follows its size on Windows and macOS.
-            let webview = WebViewBuilder::new()
+            let folder = web_view_folder(std::process::id());
+            let context = self.context.insert(WebContext::new(Some(folder)));
+            let webview = WebViewBuilder::new_with_web_context(context)
                 .with_url(LOGIN_URL)
                 .with_incognito(true)
                 .build(&window)?;
@@ -185,8 +227,17 @@ mod window {
         fn logged_in(&self) -> Option<String> {
             let webview = self.webview.as_ref()?;
             let page = webview.url().ok()?;
+            // On macOS, wry's `cookies_for_url` only finds cookies set for that very
+            // host, and the session's are set for all of facebook.com: pick them here.
+            #[cfg(target_os = "macos")]
+            let cookies = webview.cookies().ok()?;
+            #[cfg(windows)]
             let cookies = webview.cookies_for_url("https://www.facebook.com/").ok()?;
-            session_cookies(cookies.iter().map(|c| (c.name(), c.value())), &page)
+            let ours = cookies
+                .iter()
+                .filter(|c| is_for_facebook(c.domain(), c.path()))
+                .map(|c| (c.name(), c.value()));
+            session_cookies(ours, &page)
         }
     }
 
@@ -256,6 +307,22 @@ mod tests {
             Some("datr=d1; c_user=1000123; xs=12%3Aab; fr=f")
         );
         assert!(session_cookies(cookies, "https://web.facebook.com/?sk=h_chr").is_some());
+    }
+
+    #[test]
+    fn cookies_of_all_of_facebook_count_and_other_sites_do_not() {
+        for domain in [".facebook.com", "facebook.com", "www.facebook.com"] {
+            assert!(is_for_facebook(Some(domain), Some("/")), "{domain}");
+        }
+        for domain in [
+            "evil-facebook.com",
+            "facebook.com.evil.example",
+            "m.facebook.com",
+        ] {
+            assert!(!is_for_facebook(Some(domain), Some("/")), "{domain}");
+        }
+        assert!(!is_for_facebook(None, Some("/")));
+        assert!(!is_for_facebook(Some(".facebook.com"), Some("/login/")));
     }
 
     #[test]

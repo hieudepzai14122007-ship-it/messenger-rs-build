@@ -171,7 +171,7 @@ pub async fn check(http: &reqwest::Client) -> Result<Option<Release>> {
 
 /// The running binary, as it was at start (on Linux the path of a replaced
 /// binary reads "(deleted)" afterwards).
-fn exe() -> Result<&'static Path> {
+pub(crate) fn exe() -> Result<&'static Path> {
     static EXE: OnceLock<Option<PathBuf>> = OnceLock::new();
     EXE.get_or_init(|| std::env::current_exe().ok())
         .as_deref()
@@ -188,9 +188,14 @@ fn old_path(exe: &Path) -> PathBuf {
     exe.with_extension("old")
 }
 
-/// Call once at start: remembers the binary's path and removes what an
-/// earlier update left behind.
+/// Call once at start: remembers the binary's path.
 pub fn init() {
+    let _ = exe();
+}
+
+/// Removes what an earlier update left behind. Only for the one copy that
+/// runs: another one may be downloading an update right now.
+pub fn clean_up() {
     let Ok(exe) = exe() else {
         return;
     };
@@ -264,20 +269,33 @@ fn replace(exe: &Path, new: &Path) -> Result<()> {
         reseal_bundle(exe);
     }
     #[cfg(windows)]
-    {
-        // A running .exe cannot be overwritten, but it can be renamed.
-        let old = old_path(exe);
-        let _ = std::fs::remove_file(&old);
-        std::fs::rename(exe, &old).context("could not move the running app aside")?;
-        if let Err(e) = std::fs::rename(new, exe) {
-            let _ = std::fs::rename(&old, exe);
-            return Err(anyhow::Error::new(e).context("could not replace the app"));
-        }
-    }
+    replace_moving_aside(exe, new)?;
     #[cfg(not(any(unix, windows)))]
     {
         let _ = (exe, new);
         bail!("updating is not supported here");
+    }
+    Ok(())
+}
+
+/// Windows: a running .exe cannot be overwritten or deleted, but it can be
+/// renamed.
+#[cfg(any(windows, test))]
+fn replace_moving_aside(exe: &Path, new: &Path) -> Result<()> {
+    let old = old_path(exe);
+    let _ = std::fs::remove_file(&old);
+    // Still there: it is the program that runs, moved aside by an update that
+    // was not restarted into. What is at `exe` does not run then, and can be
+    // replaced as it is.
+    let move_aside = !old.exists();
+    if move_aside {
+        std::fs::rename(exe, &old).context("could not move the running app aside")?;
+    }
+    if let Err(e) = std::fs::rename(new, exe) {
+        if move_aside {
+            let _ = std::fs::rename(&old, exe);
+        }
+        return Err(anyhow::Error::new(e).context("could not replace the app"));
     }
     Ok(())
 }
@@ -418,6 +436,35 @@ mod tests {
         assert!(!new.exists());
         let mode = std::fs::metadata(&exe).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o755);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_second_update_before_restarting_works_too() {
+        let dir = std::env::temp_dir().join(format!("mn-update-twice-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("messenger-native.exe");
+        let new = download_path(&exe);
+        std::fs::write(&exe, b"1").unwrap();
+        std::fs::write(&new, b"2").unwrap();
+        replace_moving_aside(&exe, &new).unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), b"2");
+        assert_eq!(std::fs::read(old_path(&exe)).unwrap(), b"1");
+
+        // Windows will not delete or overwrite the program that runs, now the
+        // `.old` file. A folder with something in it stands in for it here.
+        std::fs::remove_file(old_path(&exe)).unwrap();
+        std::fs::create_dir_all(old_path(&exe).join("in use")).unwrap();
+        std::fs::write(&new, b"3").unwrap();
+        replace_moving_aside(&exe, &new).unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), b"3");
+
+        // Nothing to put in place: the app stays.
+        assert!(replace_moving_aside(&exe, &new).is_err());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"3");
+        std::fs::remove_dir_all(old_path(&exe)).unwrap();
+        assert!(replace_moving_aside(&exe, &new).is_err());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"3");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -166,17 +166,7 @@ impl App {
         if self.selected == Some(key) {
             return;
         }
-        if let Some(old) = self.selected {
-            self.stop_typing(old);
-            // Messages that came in while it was open were seen there.
-            if self.store.thread(old).is_some_and(|t| t.unread) {
-                self.send(UiCommand::MarkRead { thread: old });
-            }
-        }
-        if self.voice.recording.is_some() {
-            self.voice.cancel_recording();
-            self.notice = Some(("Voice message discarded.".into(), Instant::now()));
-        }
+        self.leave_chat();
         self.selected = Some(key);
         self.info_media_shown = 0;
         let new_since = self
@@ -186,6 +176,37 @@ impl App {
             .map(|t| t.read_watermark_ms);
         self.view(key).on_open(new_since);
         self.send(UiCommand::OpenThread { thread: key });
+    }
+
+    /// Closes the open chat, marking it read: what came in while it was open
+    /// was seen there, unless the user was not looking at the window.
+    fn leave_chat(&mut self) {
+        let seen = !self.desktop.open_unseen && !self.desktop.open_due;
+        if let Some(old) = self.close_selection()
+            && seen
+            && self.store.thread(old).is_some_and(|t| t.unread)
+        {
+            self.send(UiCommand::MarkRead { thread: old });
+        }
+    }
+
+    /// Nothing is open any more. A recording ends with its chat: its controls
+    /// are gone, and the microphone must not stay on without them.
+    fn close_selection(&mut self) -> Option<ThreadKey> {
+        self.discard_recording();
+        self.desktop.open_unseen = false;
+        self.desktop.open_due = false;
+        let old = self.selected.take()?;
+        self.stop_typing(old);
+        Some(old)
+    }
+
+    /// Throws away a voice message being recorded, and says so.
+    fn discard_recording(&mut self) {
+        if self.voice.recording.is_some() {
+            self.voice.cancel_recording();
+            self.notice = Some(("Voice message discarded.".into(), Instant::now()));
+        }
     }
 
     fn reset_session(&mut self) {
@@ -204,6 +225,11 @@ impl App {
         self.group_rename = None;
         self.stickers.clear();
         self.viewer = None;
+        self.forward = None;
+        self.search.clear();
+        self.scroll_list_to = None;
+        self.info_open = false;
+        self.desktop.settings_open = false;
         self.voice.reset();
     }
 
@@ -236,19 +262,31 @@ impl App {
                     }
                     ConnState::Connected => {
                         self.login.clear_secrets();
+                        self.media.retry_failed();
                         // A chat opened before connecting (shown from the
                         // cache) loads its newest messages now.
                         if self.state != Some(ConnState::Connected)
                             && let Some(thread) = self.selected
                         {
-                            self.send(UiCommand::OpenThread { thread });
+                            // Opening it marks it read: only while the user
+                            // looks, otherwise once they are back.
+                            if self.window_focused() {
+                                self.send(UiCommand::OpenThread { thread });
+                            } else {
+                                self.desktop.open_due = true;
+                            }
                         }
                     }
                     _ => {}
                 }
                 self.state = Some(state);
             }
-            UiEvent::Me { user_id, name } => self.store.me = Some((user_id, name)),
+            UiEvent::Me { user_id, name } => {
+                if self.desktop.prefs.set_owner(user_id) {
+                    self.desktop.save_prefs();
+                }
+                self.store.me = Some((user_id, name));
+            }
             UiEvent::PeopleFound { query, people } => {
                 if let Some(dialog) = &mut self.new_chat {
                     dialog.answer(&query, people);
@@ -263,14 +301,20 @@ impl App {
                 if list_filter::unpin(&mut self.desktop.prefs.pinned, key) {
                     self.desktop.save_prefs();
                 }
+                if self.selected == Some(key) {
+                    self.close_selection();
+                }
                 self.store.remove_thread(key);
                 self.views.remove(&key);
-                if self.selected == Some(key) {
-                    self.selected = None;
-                }
             }
             UiEvent::MessagesUpserted { thread, messages } => {
                 self.notify_new_messages(thread, &messages);
+                if self.selected == Some(thread)
+                    && messages.iter().any(|m| !m.outgoing)
+                    && !self.window_focused()
+                {
+                    self.desktop.open_unseen = true;
+                }
                 self.store.upsert_messages(thread, messages);
             }
             UiEvent::MessageRemoved { thread, id } => self.store.remove_message(thread, &id),
@@ -378,9 +422,15 @@ fn centered_spinner(ui: &mut egui::Ui, message: &str, color: egui::Color32) {
 
 impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // A copy started from now on waits for this one to end.
+        crate::desktop::instance::stop_answering();
         // Close the command channel: the backend then saves and stops, which
         // `main` waits for.
         self.tx = std::sync::mpsc::channel().0;
+        // With Cmd+Q the process ends right after this, without going back to
+        // `main`.
+        #[cfg(target_os = "macos")]
+        crate::backend::wait_for_shutdown(std::time::Duration::from_secs(5));
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {

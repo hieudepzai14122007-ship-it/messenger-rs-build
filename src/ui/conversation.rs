@@ -15,8 +15,8 @@ use super::store::Typist;
 use super::voice::{self, Voice};
 use super::{App, emoji, fonts, link_card, reactions, text, theme, widgets};
 use crate::model::{
-    AttachmentKind, AttachmentSummary, ChatMessage, EncryptionState, HistoryState, ImageKey,
-    PastedImage, Presence, ReadReceipt, ReplyTo, ThreadKey, ThreadSummary, UiCommand,
+    AttachmentKind, AttachmentSummary, ChatMessage, ConnState, EncryptionState, HistoryState,
+    ImageKey, PastedImage, Presence, ReadReceipt, ReplyTo, ThreadKey, ThreadSummary, UiCommand,
 };
 
 /// Most files sent at once (picker or drop).
@@ -54,6 +54,8 @@ const TYPING_REFRESH: Duration = Duration::from_secs(4);
 const TYPING_IDLE: Duration = Duration::from_secs(5);
 /// A message we jumped to stays outlined this long.
 const FLASH: Duration = Duration::from_millis(1600);
+/// A jump to a message has ended by then (egui scrolls for 0.3 s at most).
+const JUMP_SETTLES: Duration = Duration::from_millis(500);
 /// Round action buttons next to a hovered message.
 const ACTION_SIZE: f32 = 28.0;
 const ACTION_GAP: f32 = 4.0;
@@ -80,6 +82,8 @@ pub struct ThreadView {
     /// The list has reached the bottom since the chat was opened. Until then
     /// the top of the list is not a request for older history.
     settled: bool,
+    /// When the chat last jumped to a message or the "New messages" line.
+    jumped_at: Option<Instant>,
     /// Scroll offset to apply on the next frame.
     pending_offset: Option<f32>,
     scroll_to_bottom: bool,
@@ -193,6 +197,7 @@ impl ThreadView {
         self.scroll_to_divider = false;
         self.scroll_to_bottom = true;
         self.settled = false;
+        self.jumped_at = None;
         self.reveal.clear();
         self.focus_composer = true;
         self.scroll_to = None;
@@ -205,6 +210,19 @@ impl ThreadView {
         self.scroll_to = Some(id);
         self.scroll_to_bottom = false;
         self.divider_pending = false;
+    }
+
+    /// After each layout: is the view where the user, not opening the chat, put
+    /// it? At the bottom once, or a moment after a jump to a message (its
+    /// animation starts at the top, which must not ask for older messages).
+    fn settle(&mut self, reached_bottom: bool, jumped: bool, now: Instant) {
+        if jumped {
+            self.jumped_at = Some(now);
+        }
+        self.settled |= reached_bottom
+            || self
+                .jumped_at
+                .is_some_and(|t| now.duration_since(t) > JUMP_SETTLES);
     }
 
     /// Once the messages are there: open on the "New messages" line when there
@@ -495,12 +513,9 @@ impl App {
         };
         let p = theme::palette(ui.ctx());
         let area = ui.max_rect();
-        // Encrypted chats have no typing indicator yet.
         self.drop_files_ui(ui, key, area);
         self.paste_ui(ui, key);
-        if !thread.encrypted {
-            self.typing_tick(ui.ctx(), key);
-        }
+        self.typing_tick(ui.ctx(), key);
         if ui.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::F)))
         {
             self.view(key).open_search();
@@ -585,6 +600,8 @@ impl App {
 
         let key = thread.key;
         if thread.blocked && !thread.is_group {
+            // Its controls are not shown here.
+            self.discard_recording();
             return self.blocked_bar(ui, thread);
         }
         if self.voice.recording_in(key) {
@@ -620,6 +637,8 @@ impl App {
         let mut spell_action = None;
         let composer_id = Id::unique(("composer", key));
         let mention_list = self.mention_keys(ui.ctx(), thread, composer_id);
+        // Esc closes an open menu first.
+        let menu_open = egui::Popup::is_any_open(ui.ctx());
         let spell_on = self.desktop.prefs.spell_check_on();
         if spell_on && !self.spell.ready() {
             let ctx = ui.ctx().clone();
@@ -676,6 +695,7 @@ impl App {
                             .desired_rows(1)
                             .desired_width(text_width)
                             .return_key(KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter))
+                            .event_filter(composer_keys(!mention_list.is_empty()))
                             .frame(
                                 Frame::new()
                                     .fill(p.field_bg)
@@ -766,7 +786,7 @@ impl App {
                             if enter {
                                 send_now = true;
                             }
-                            if esc {
+                            if esc && !menu_open {
                                 // Esc leaves edit mode, then drops the reply.
                                 if view.editing.is_some() {
                                     view.stop_editing();
@@ -951,13 +971,22 @@ impl App {
             .and_then(|s| s.cursor.char_range())
             .map(|r| usize::from(r.primary.index));
         let view = self.views.entry(key).or_default();
+        // That "@" is gone: a new one there opens the list again.
+        if let Some(at) = view.mention_dismissed
+            && view.draft.chars().nth(at) != Some('@')
+        {
+            view.mention_dismissed = None;
+        }
         let query = match (focused, cursor) {
             (true, Some(c)) if !members.is_empty() && view.editing.is_none() => {
                 super::mention_pick::typing_query(&view.draft, c)
             }
             _ => None,
         };
-        let query = query.filter(|(at, _)| view.mention_dismissed != Some(*at));
+        let query = query.filter(|(at, q)| {
+            view.mention_dismissed != Some(*at)
+                && !super::mention_pick::is_picked(q, &view.mention_picks)
+        });
         let list: Vec<Member> = query
             .as_ref()
             .map(|(_, q)| {
@@ -1266,6 +1295,14 @@ impl App {
         if self.voice.recording_in(key) || self.view(key).editing.is_some() {
             return;
         }
+        // Pasted in a dialog or another text field: not for the chat.
+        let ctx = ui.ctx();
+        let composer = Id::unique(("composer", key));
+        if ctx.memory(|m| m.top_modal_layer().is_some())
+            || (ctx.text_edit_focused() && ctx.memory(|m| m.focused()) != Some(composer))
+        {
+            return;
+        }
         let mut images = Vec::new();
         let mut files = Vec::new();
         ui.ctx().input_mut(|i| {
@@ -1396,6 +1433,16 @@ impl App {
 
     /// Save the composer's text as the new text of the message being edited.
     fn save_edit(&mut self, key: ThreadKey) {
+        // Offline the change would be refused: keep it in the composer.
+        let online = if self.store.thread(key).is_some_and(|t| t.encrypted) {
+            self.encryption == EncryptionState::Ready
+        } else {
+            self.state == Some(ConnState::Connected)
+        };
+        if !online {
+            self.notice = Some(("Not connected.".into(), Instant::now()));
+            return;
+        }
         let view = self.views.entry(key).or_default();
         let text = view.draft.trim().to_string();
         if text.is_empty() {
@@ -1558,19 +1605,37 @@ impl App {
         if before != self.desktop.prefs.recent_stickers {
             self.desktop.save_prefs();
         }
+        let otid = crate::model::new_otid();
+        self.store.sticker_sent(&otid, sticker.clone());
         self.send(UiCommand::SendSticker {
             thread: key,
-            otid: crate::model::new_otid(),
+            otid,
             sticker,
             reply_to,
         });
     }
 
     fn retry_send(&mut self, key: ThreadKey, old_otid: &str) {
-        let otid = crate::model::new_otid();
+        // An encrypted message keeps its id: when it did arrive and only the
+        // answer was lost, nobody gets it twice.
+        let encrypted = self.store.thread(key).is_some_and(|t| t.encrypted);
+        let otid = if encrypted {
+            old_otid.to_string()
+        } else {
+            crate::model::new_otid()
+        };
         let file = self.store.failed_file(key, old_otid);
         if let Some((text, reply_to)) = self.store.retry(key, old_otid, &otid, text::now_ms()) {
             self.view(key).scroll_to_bottom = true;
+            if let Some(sticker) = self.store.take_sticker(old_otid) {
+                self.store.sticker_sent(&otid, sticker.clone());
+                return self.send(UiCommand::SendSticker {
+                    thread: key,
+                    otid,
+                    sticker,
+                    reply_to,
+                });
+            }
             let cmd = match file {
                 Some(path) => UiCommand::SendFile {
                     thread: key,
@@ -1922,7 +1987,11 @@ impl App {
                 && (view.was_at_bottom || (view.follow && offset >= view.last_offset - 0.1)));
         view.last_offset = offset;
         // A slow first frame must not read as "scrolled to the top".
-        view.settled |= view.was_at_bottom && !scroll_to_bottom;
+        view.settle(
+            view.was_at_bottom && !scroll_to_bottom,
+            jumped,
+            Instant::now(),
+        );
 
         // Reached the top: ask for older messages, once.
         if offset <= 2.0
@@ -2846,7 +2915,9 @@ impl MessageRow<'_> {
                 let resp = resp
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .on_hover_text(&url);
-                if resp.clicked() {
+                if resp.clicked()
+                    && let Some(url) = text::web_url(&url)
+                {
                     ui.ctx().open_url(egui::OpenUrl::new_tab(url));
                 }
                 if can_act {
@@ -2961,7 +3032,9 @@ impl MessageRow<'_> {
                     let response = response
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .on_hover_text(url);
-                    if response.clicked() {
+                    if response.clicked()
+                        && let Some(url) = text::web_url(url)
+                    {
                         ui.ctx().open_url(egui::OpenUrl::new_tab(url));
                     }
                 }
@@ -3283,6 +3356,17 @@ fn typing_bubble(ui: &mut egui::Ui, p: &theme::Palette, typists: &[Typist], is_g
     ui.add_space(6.0);
 }
 
+/// The keys the composer keeps to itself. Esc cancels a reply or an edit, and Tab
+/// picks from the "@" list: egui would move the focus away first.
+fn composer_keys(mention_list_open: bool) -> egui::EventFilter {
+    egui::EventFilter {
+        horizontal_arrows: true,
+        vertical_arrows: true,
+        escape: true,
+        tab: mention_list_open,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3344,6 +3428,67 @@ mod tests {
         v.on_open(None);
         v.place_divider(&many);
         assert!(v.scroll_to_bottom && v.new_since.is_none());
+    }
+
+    #[test]
+    fn esc_and_tab_reach_the_composer() {
+        let focused_after = |key: Key, mention_list_open: bool| {
+            let ctx = egui::Context::default();
+            let (id, next) = (Id::unique("composer"), Id::unique("next"));
+            let (mut text, mut other) = (String::new(), String::new());
+            let mut frame = |events: Vec<egui::Event>, focus: bool| {
+                let input = egui::RawInput {
+                    events,
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    let edit = egui::TextEdit::multiline(&mut text)
+                        .id(id)
+                        .event_filter(composer_keys(mention_list_open));
+                    let r = ui.add(edit);
+                    if focus {
+                        r.request_focus();
+                    }
+                    ui.add(egui::TextEdit::singleline(&mut other).id(next));
+                });
+                // Nothing is painted: egui wants that said.
+                out.textures_delta.clear();
+            };
+            frame(Vec::new(), true);
+            frame(Vec::new(), false);
+            let press = egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            };
+            frame(vec![press], false);
+            frame(Vec::new(), false);
+            ctx.memory(|m| m.focused()) == Some(id)
+        };
+        assert!(focused_after(Key::Escape, false));
+        assert!(focused_after(Key::Tab, true));
+        assert!(!focused_after(Key::Tab, false), "Tab still moves on");
+    }
+
+    #[test]
+    fn older_messages_can_load_once_a_jump_has_ended() {
+        let mut v = ThreadView::default();
+        v.on_open(None);
+        v.jump_to("a".into());
+        let t = Instant::now();
+        v.settle(false, true, t);
+        v.settle(false, false, t + Duration::from_millis(100));
+        assert!(!v.settled, "still scrolling there");
+        v.settle(false, false, t + JUMP_SETTLES + Duration::from_millis(1));
+        assert!(v.settled);
+        // Opened again: undecided until it reaches the bottom.
+        v.on_open(None);
+        v.settle(false, false, t + JUMP_SETTLES * 2);
+        assert!(!v.settled);
+        v.settle(true, false, t + JUMP_SETTLES * 2);
+        assert!(v.settled);
     }
 
     #[test]

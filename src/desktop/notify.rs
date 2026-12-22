@@ -434,7 +434,9 @@ mod platform {
 
     /// Threads waiting for a click on a notification; past this, new ones are
     /// shown without waiting (clicking them still brings the app forward).
-    const MAX_WAITING: usize = 8;
+    /// Notifications left in Notification Center count too, so leave plenty of
+    /// room (a waiting thread costs next to nothing).
+    const MAX_WAITING: usize = 64;
     static WAITING: AtomicUsize = AtomicUsize::new(0);
 
     pub fn init() {

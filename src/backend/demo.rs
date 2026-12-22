@@ -63,7 +63,7 @@ fn start(ctx: egui::Context, logged_in: bool) -> (Sender<UiCommand>, Receiver<Ui
     (cmd_tx, ev_rx)
 }
 
-const MY_ID: i64 = 100_004_211_337;
+pub(crate) const MY_ID: i64 = 100_004_211_337;
 const MY_NAME: &str = "Minh Trần";
 const PAGE_SIZE: usize = 18;
 const OLDER_PAGES: usize = 2;

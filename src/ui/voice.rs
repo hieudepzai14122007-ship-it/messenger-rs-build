@@ -248,7 +248,8 @@ impl Voice {
             return;
         }
         // Not in memory (dropped, failed or still loading): play once it is.
-        tracing::debug!(?source, "audio not in memory yet, playing once loaded");
+        // Not the source: its link can hold the key of an encrypted file.
+        tracing::debug!("audio not in memory yet, playing once loaded");
         if !matches!(
             self.clips.get(source).map(|c| &c.state),
             Some(ClipState::Loading(_))

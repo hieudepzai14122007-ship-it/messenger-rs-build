@@ -127,6 +127,10 @@ jobs:
     # Linux one is required).
     if: ${{ !cancelled() && needs.test.result == 'success' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
+    # One at a time, so that two pushes in a row agree on which is the latest.
+    concurrency:
+      group: release
+      cancel-in-progress: false
     permissions:
       contents: write
     steps:
@@ -168,9 +172,14 @@ jobs:
           done
           cp installer/linux/install.sh out/install.sh
           printf '%s\n' "$NOTES" > notes.md
+          # A slower or re-run older build must not become the latest release.
+          newest=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq \
+            '[.[].tag_name | select(test("^native-build-[0-9]+$")) | ltrimstr("native-build-") | tonumber] | max // 0')
+          latest=true
+          if (( newest > BUILD )); then latest=false; fi
           gh release create "$TAG" out/* \
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
             --title "Build $BUILD" \
             --notes-file notes.md \
-            --latest
+            --latest="$latest"

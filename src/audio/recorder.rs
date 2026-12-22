@@ -22,6 +22,8 @@ use crate::model::VoiceClip;
 pub const MAX_DURATION_MS: i64 = 15 * 60 * 1000;
 /// Shorter than this is almost always a misclick.
 pub const MIN_DURATION_MS: i64 = 700;
+/// A sample louder than this (-60 dBFS) is sound, however quiet the microphone.
+const SOUND: f32 = 0.001;
 
 #[derive(Default)]
 struct Shared {
@@ -193,7 +195,7 @@ fn worker(
                 shared
                     .level
                     .store(encoder.last_level().to_bits(), Ordering::Relaxed);
-                if encoder.last_level() > 0.0 {
+                if has_sound(&chunk) {
                     shared.heard.store(true, Ordering::Relaxed);
                 }
                 shared
@@ -205,7 +207,16 @@ fn worker(
                     stream = None;
                 }
             }
-            Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => {
+            Err(e) => {
+                if stream.is_none() {
+                    // Full, and everything the microphone sent is in: only
+                    // being told what to do with it is left.
+                    break matches!(stop.recv(), Ok(Stop::Keep));
+                }
+                if e == RecvTimeoutError::Disconnected {
+                    // Returns at once from now on: don't spin.
+                    std::thread::sleep(Duration::from_millis(30));
+                }
                 let mut error = shared.lock_error();
                 if stream.is_some() && error.is_none() && last_sound.elapsed() > super::STALL {
                     *error =
@@ -332,6 +343,10 @@ fn mic_problem(e: &cpal::Error) -> String {
     }
 }
 
+fn has_sound(samples: &[f32]) -> bool {
+    samples.iter().any(|x| x.abs() > SOUND)
+}
+
 fn to_mono<T>(data: &[T], channels: usize) -> Vec<f32>
 where
     T: SizedSample,
@@ -349,6 +364,16 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_quiet_microphone_is_heard_and_a_muted_one_is_not() {
+        // Quiet speech, below what the level meter shows.
+        let quiet: Vec<f32> = (0..4800).map(|i| (i as f32 * 0.03).sin() * 0.003).collect();
+        assert_eq!(crate::audio::level(&quiet), 0.0);
+        assert!(has_sound(&quiet));
+        assert!(!has_sound(&[0.0; 4800]));
+        assert!(!has_sound(&[1.0 / 32768.0; 4800]));
+    }
 
     #[test]
     fn interleaved_input_becomes_mono() {

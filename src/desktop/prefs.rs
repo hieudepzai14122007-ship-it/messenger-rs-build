@@ -25,6 +25,8 @@ pub struct Prefs {
     pub chat_filter: ChatFilter,
     /// Chats pinned to the top of the list, top first (kept on this computer).
     pub pinned: Vec<i64>,
+    /// The account `pinned` and `recent_stickers` belong to (0: not known yet).
+    pub owner: i64,
     /// Stickers sent lately, newest first, for the picker's Recent row.
     pub recent_stickers: Vec<crate::model::Sticker>,
     /// Underline misspelled words in the message box.
@@ -73,6 +75,7 @@ impl Default for Prefs {
             theme: ThemeChoice::System,
             chat_filter: ChatFilter::All,
             pinned: Vec::new(),
+            owner: 0,
             recent_stickers: Vec::new(),
             spell_check: true,
             spell_english: true,
@@ -102,6 +105,23 @@ impl Prefs {
             self.spell_english = true;
             self.spell_vietnamese = true;
         }
+    }
+
+    /// This account is logged in now. Another one's pins and recent stickers go:
+    /// they would count toward the pin limit with no way to unpin them. Returns
+    /// whether there is something to save.
+    pub fn set_owner(&mut self, me: i64) -> bool {
+        // The demo shares these settings: its made-up person owns nothing.
+        if me == 0 || me == self.owner || me == crate::backend::demo::MY_ID {
+            return false;
+        }
+        // Settings saved before the owner was kept are this account's.
+        if self.owner != 0 {
+            self.pinned.clear();
+            self.recent_stickers.clear();
+        }
+        self.owner = me;
+        true
     }
 
     /// The dictionaries spell check uses.
@@ -188,6 +208,26 @@ mod tests {
     }
 
     #[test]
+    fn another_account_starts_without_the_last_ones_pins() {
+        let sticker = crate::model::Sticker {
+            id: "5".into(),
+            ..Default::default()
+        };
+        // Settings from before the owner was kept: the pins stay.
+        let mut p = Prefs::from_json(br#"{"pinned": [5, 6]}"#);
+        p.recent_stickers.push(sticker);
+        assert!(p.set_owner(1));
+        assert_eq!((p.pinned.len(), p.recent_stickers.len()), (2, 1));
+        // The same account again, or one not known: nothing to do.
+        assert!(!p.set_owner(1) && !p.set_owner(0));
+        assert!(!p.set_owner(crate::backend::demo::MY_ID));
+        assert_eq!(p.pinned.len(), 2);
+        assert!(p.set_owner(2));
+        assert!(p.pinned.is_empty() && p.recent_stickers.is_empty());
+        assert_eq!(p.owner, 2);
+    }
+
+    #[test]
     fn round_trips() {
         let p = Prefs {
             notifications: false,
@@ -198,6 +238,7 @@ mod tests {
             theme: ThemeChoice::Dark,
             chat_filter: ChatFilter::Groups,
             pinned: vec![3, 1],
+            owner: 9,
             recent_stickers: vec![crate::model::Sticker {
                 id: "5".into(),
                 label: "Cat".into(),

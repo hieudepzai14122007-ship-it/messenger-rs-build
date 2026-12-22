@@ -311,6 +311,9 @@ fn non_byte_content_decodes_as_text() {
     assert_eq!(node.content_bytes(), Some(&b"get"[..]));
     let node = unmarshal(&[0, LIST_8, 2, 25, NIBBLE_8, 0x81, 0x7f]).unwrap();
     assert_eq!(node.content_bytes(), Some(&b"7"[..]));
+    // We never pack ':', but the server may (nibble 12).
+    let node = unmarshal(&[0, LIST_8, 2, 25, NIBBLE_8, 2, 0x12, 0xc3]).unwrap();
+    assert_eq!(node.content_bytes(), Some(&b"12:3"[..]));
     let node = unmarshal(&[0, LIST_8, 2, 25, JID_PAIR, NIBBLE_8, 1, 0x12, 3]).unwrap();
     assert_eq!(node.content_bytes(), Some(&b"12@s.whatsapp.net"[..]));
 }
@@ -373,7 +376,7 @@ fn malformed_inputs_are_errors() {
             &[0, LIST_8, 1, NIBBLE_8, 0x80],
             "odd packed string without bytes",
         ),
-        (&[0, LIST_8, 1, NIBBLE_8, 0x01, 0xc1], "nibble 12"),
+        (&[0, LIST_8, 1, NIBBLE_8, 0x01, 0xd1], "nibble 13"),
         (
             &[0, LIST_8, 3, 25, 17, JID_PAIR, 0, 0],
             "JID without server",
