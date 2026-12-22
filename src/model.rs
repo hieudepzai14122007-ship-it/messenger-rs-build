@@ -58,6 +58,24 @@ pub enum AttachmentKind {
 
 pub use crate::proto::stickers::{Sticker, StickerPack};
 
+/// What the others are told about us.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Privacy {
+    /// That we have seen their messages.
+    pub seen: bool,
+    /// That we are typing.
+    pub typing: bool,
+}
+
+impl Default for Privacy {
+    fn default() -> Self {
+        Self {
+            seen: true,
+            typing: true,
+        }
+    }
+}
+
 /// Messenger's Like (the thumbs-up of the Send button), the sticker id
 /// messagix knows as `facebookThumbsUpSmallStickerID`.
 pub const LIKE_STICKER_ID: i64 = 369_239_263_222_822;
@@ -486,6 +504,9 @@ pub enum UiCommand {
         message_id: String,
         text: String,
     },
+    /// What the others may be told about us; sent first of all, and again
+    /// when it changes in Settings.
+    SetPrivacy(Privacy),
     /// We started (true) or stopped (false) typing in a chat.
     Typing {
         thread: ThreadKey,
@@ -542,6 +563,17 @@ pub enum UiCommand {
     RemoveMember {
         thread: ThreadKey,
         user_id: i64,
+    },
+    /// Change a group chat's photo to this file, or remove it.
+    SetGroupPhoto {
+        thread: ThreadKey,
+        photo: Option<PathBuf>,
+    },
+    /// Make someone an admin of a group chat, or no longer one.
+    SetAdmin {
+        thread: ThreadKey,
+        user_id: i64,
+        admin: bool,
     },
     /// Leave a group chat; it leaves the list once Messenger says so.
     LeaveGroup {
@@ -651,6 +683,12 @@ pub enum UiEvent {
     ReadReceipts {
         thread: ThreadKey,
         receipts: Vec<ReadReceipt>,
+    },
+    /// The admins of a group chat, us included (all of them, replacing what
+    /// the UI had).
+    GroupAdmins {
+        thread: ThreadKey,
+        admins: Vec<i64>,
     },
     /// Encrypted chats started, stopped or failed.
     Encryption(EncryptionState),

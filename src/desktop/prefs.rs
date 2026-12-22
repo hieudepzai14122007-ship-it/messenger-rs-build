@@ -39,6 +39,12 @@ pub struct Prefs {
     pub dictionary: Vec<String>,
     /// Show who is active (a green dot, "Active 5m ago").
     pub show_active: bool,
+    /// Size of the text, and of everything around it, in percent.
+    pub text_size: u32,
+    /// Tell people when we have seen their messages.
+    pub send_seen: bool,
+    /// Tell people when we are typing.
+    pub send_typing: bool,
 }
 
 /// Which chats the list shows.
@@ -82,6 +88,9 @@ impl Default for Prefs {
             spell_vietnamese: true,
             dictionary: Vec::new(),
             show_active: true,
+            text_size: 100,
+            send_seen: true,
+            send_typing: true,
         }
     }
 }
@@ -122,6 +131,14 @@ impl Prefs {
         }
         self.owner = me;
         true
+    }
+
+    /// What the others may be told about us.
+    pub fn privacy(&self) -> crate::model::Privacy {
+        crate::model::Privacy {
+            seen: self.send_seen,
+            typing: self.send_typing,
+        }
     }
 
     /// The dictionaries spell check uses.
@@ -192,6 +209,16 @@ mod tests {
     }
 
     #[test]
+    fn settings_from_before_these_existed_change_nothing() {
+        let p = Prefs::from_json(br#"{"notifications": true}"#);
+        assert_eq!(p.text_size, 100);
+        assert_eq!(p.privacy(), crate::model::Privacy::default());
+        let p = Prefs::from_json(br#"{"send_seen": false, "text_size": 125}"#);
+        assert_eq!((p.privacy().seen, p.privacy().typing), (false, true));
+        assert_eq!(p.text_size, 125);
+    }
+
+    #[test]
     fn spell_check_toggles_and_comes_back_with_a_language() {
         let mut p = Prefs::default();
         assert!(p.spell_check_on());
@@ -252,6 +279,9 @@ mod tests {
             spell_vietnamese: false,
             dictionary: vec!["Coucou".into()],
             show_active: false,
+            text_size: 125,
+            send_seen: false,
+            send_typing: false,
         };
         let json = serde_json::to_vec(&p).unwrap();
         assert_eq!(Prefs::from_json(&json), p);

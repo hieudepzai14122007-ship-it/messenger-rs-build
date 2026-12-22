@@ -11,10 +11,11 @@ use super::chats::RowAction;
 use super::media::{self, Lookup};
 use super::{App, fonts, text, theme, widgets};
 use crate::model::{
-    AttachmentKind, AttachmentSummary, ChatMessage, ReadReceipt, ThreadKey, UiCommand,
+    AttachmentKind, AttachmentSummary, ChatMessage, ReadReceipt, ThreadKey, ThreadSummary,
+    UiCommand,
 };
 
-const PANEL_WIDTH: f32 = 290.0;
+pub(super) const PANEL_WIDTH: f32 = 290.0;
 /// Photos and videos shown at first; "Show more" adds this many again.
 const MEDIA_STEP: usize = 9;
 const FILES_SHOWN: usize = 8;
@@ -74,10 +75,12 @@ pub(super) struct Member {
     pub name: String,
     pub id: i64,
     pub picture: Option<String>,
+    pub admin: bool,
 }
 
-/// The people in a chat: us first (id 0), then the others by name.
-pub(super) fn members(receipts: &[ReadReceipt]) -> Vec<Member> {
+/// The people in a chat: us first (id 0), then the others by name. `admins`
+/// are user ids, and `me` is ours.
+pub(super) fn members(receipts: &[ReadReceipt], admins: &[i64], me: i64) -> Vec<Member> {
     let mut people: Vec<Member> = receipts
         .iter()
         .map(|r| {
@@ -90,6 +93,7 @@ pub(super) fn members(receipts: &[ReadReceipt]) -> Vec<Member> {
                 name,
                 id: r.user_id,
                 picture: r.picture_url.clone(),
+                admin: admins.contains(&r.user_id),
             }
         })
         .collect();
@@ -100,6 +104,7 @@ pub(super) fn members(receipts: &[ReadReceipt]) -> Vec<Member> {
             name: "You".to_string(),
             id: 0,
             picture: None,
+            admin: me != 0 && admins.contains(&me),
         },
     );
     people
@@ -130,13 +135,18 @@ enum Click {
     CancelRename,
     AddPeople,
     AskRemove(Member),
+    AskAdmin(Member, bool),
+    PickPhoto,
+    AskRemovePhoto,
+    Export,
     AskLeave,
 }
 
 impl App {
     /// The details panel of the open chat `key`, when it is shown. Drawn before the
-    /// conversation, so it takes its place at the right.
-    pub(super) fn info_panel(&mut self, ui: &mut egui::Ui, key: ThreadKey) {
+    /// conversation, so it takes its place at the right. `covers`: there is no
+    /// room for both, so it takes the conversation's place.
+    pub(super) fn info_panel(&mut self, ui: &mut egui::Ui, key: ThreadKey, covers: bool) {
         if !self.info_open {
             return;
         }
@@ -147,10 +157,13 @@ impl App {
         let now = text::now_ms();
         let shared = shared(self.store.messages(key));
         let manage = super::group::can_manage(&thread);
+        let me = self.store.me.as_ref().map_or(0, |(id, _)| *id);
         let members = thread
             .is_group
-            .then(|| members(self.store.receipts(key)))
+            .then(|| members(self.store.receipts(key), self.store.admins(key), me))
             .filter(|m| m.len() > 1 || manage);
+        // Only admins may add or remove others.
+        let admin = manage && members.as_ref().is_some_and(|m| m[0].admin);
         let mut renaming = self
             .group_rename
             .take()
@@ -161,7 +174,11 @@ impl App {
 
         egui::Panel::right("chat_info")
             .resizable(false)
-            .exact_size(PANEL_WIDTH)
+            .exact_size(if covers {
+                ui.available_width()
+            } else {
+                PANEL_WIDTH
+            })
             .frame(
                 Frame::new()
                     .fill(p.bg)
@@ -188,8 +205,12 @@ impl App {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.vertical_centered(|ui| {
-                            let (rect, _) =
-                                ui.allocate_exact_size(vec2(72.0, 72.0), Sense::hover());
+                            let sense = if manage {
+                                Sense::click()
+                            } else {
+                                Sense::hover()
+                            };
+                            let (rect, photo) = ui.allocate_exact_size(vec2(72.0, 72.0), sense);
                             widgets::avatar(
                                 ui.painter(),
                                 rect.center(),
@@ -198,6 +219,9 @@ impl App {
                                 thread.key,
                                 thread.picture_url.as_deref(),
                             );
+                            if manage && let Some(c) = photo_menu(ui, &photo, &thread) {
+                                click = Some(c);
+                            }
                             ui.add_space(6.0);
                             if let Some(typed) = &mut renaming {
                                 if let Some(c) = rename_field(ui, &p, key, typed) {
@@ -254,8 +278,8 @@ impl App {
                             for m in members {
                                 // We are not removed from here: "Leave group" is.
                                 let removable = manage && m.id != 0;
-                                if member_row(ui, &p, m, removable) {
-                                    click = Some(Click::AskRemove(m.clone()));
+                                if let Some(c) = member_row(ui, &p, m, removable, admin) {
+                                    click = Some(c);
                                 }
                             }
                         }
@@ -316,6 +340,18 @@ impl App {
                             .color(p.text_weak)
                             .small(),
                         );
+                        ui.add_space(14.0);
+                        let export =
+                            egui::Button::new(RichText::new("Export chat…").color(p.accent))
+                                .frame(false);
+                        if ui
+                            .add(export)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Save this chat as a file")
+                            .clicked()
+                        {
+                            click = Some(Click::Export);
+                        }
                         if manage {
                             ui.add_space(14.0);
                             let leave =
@@ -370,9 +406,27 @@ impl App {
                     name: m.name,
                 });
             }
+            Some(Click::AskAdmin(m, admin)) => {
+                self.group_confirm = Some(super::group::Confirm::Admin {
+                    thread: key,
+                    user_id: m.id,
+                    name: m.name,
+                    admin,
+                });
+            }
+            Some(Click::Export) => self.export = Some(super::export::Export::new(key)),
+            Some(Click::PickPhoto) => self.pick_group_photo(key),
+            Some(Click::AskRemovePhoto) => {
+                self.group_confirm = Some(super::group::Confirm::RemovePhoto(key));
+            }
             Some(Click::AskLeave) => self.group_confirm = Some(super::group::Confirm::Leave(key)),
             Some(Click::Close) => self.info_open = false,
-            Some(Click::Search) => self.view(key).open_search(),
+            Some(Click::Search) => {
+                if covers {
+                    self.info_open = false;
+                }
+                self.view(key).open_search();
+            }
             Some(Click::Row(action)) => self.row_action(key, action),
             Some(Click::View(a)) => self.viewer = Some(a),
             Some(Click::Open {
@@ -633,36 +687,105 @@ fn add_row(ui: &mut egui::Ui, p: &theme::Palette) -> egui::Response {
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// A member of the group, with a remove button on hover when `removable`.
-/// True when that button was clicked.
-fn member_row(ui: &mut egui::Ui, p: &theme::Palette, member: &Member, removable: bool) -> bool {
+/// What a click on a group's photo offers: a new one, or none.
+fn photo_menu(ui: &egui::Ui, photo: &egui::Response, thread: &ThreadSummary) -> Option<Click> {
+    let c = photo.rect.center();
+    if photo.hovered() || photo.has_focus() {
+        ui.painter()
+            .circle_filled(c, 36.0, egui::Color32::from_black_alpha(130));
+        ui.painter().text(
+            c,
+            egui::Align2::CENTER_CENTER,
+            "Change",
+            FontId::new(13.0, fonts::bold()),
+            egui::Color32::WHITE,
+        );
+    }
+    let photo = photo
+        .clone()
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if thread.picture_url.is_none() {
+        return photo.clicked().then_some(Click::PickPhoto);
+    }
+    let mut click = None;
+    egui::Popup::menu(&photo).show(|ui| {
+        if ui.button("Change photo…").clicked() {
+            click = Some(Click::PickPhoto);
+            ui.close();
+        }
+        if ui.button("Remove photo").clicked() {
+            click = Some(Click::AskRemovePhoto);
+            ui.close();
+        }
+    });
+    click
+}
+
+/// A member of the group. When `removable`, a "…" button shows on hover, with
+/// a menu to remove them and, if we are an `admin`, to make them one too.
+fn member_row(
+    ui: &mut egui::Ui,
+    p: &theme::Palette,
+    member: &Member,
+    removable: bool,
+    admin: bool,
+) -> Option<Click> {
     let (name, seed) = (member.name.as_str(), member.id);
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(vec2(width, 36.0), Sense::hover());
     if !ui.is_rect_visible(rect) {
-        return false;
+        return None;
     }
-    let mut remove = false;
-    let mut right = rect.right();
-    if removable && ui.rect_contains_pointer(rect) {
+    let mut click = None;
+    // Clear of the scroll bar.
+    let mut right = rect.right() - 12.0;
+    let id = egui::Id::unique(("member_menu", member.id));
+    let open = egui::Popup::is_id_open(ui.ctx(), id.with("popup"));
+    if removable && (open || ui.rect_contains_pointer(rect)) {
         let b = egui::Rect::from_center_size(
             pos2(rect.right() - 24.0, rect.center().y),
             vec2(24.0, 24.0),
         );
         let button = ui
-            .interact(
-                b,
-                egui::Id::unique(("remove_member", member.id)),
-                Sense::click(),
-            )
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(format!("Remove {name} from the group"));
-        if button.hovered() {
+            .interact(b, id, Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if open || button.hovered() {
             ui.painter().circle_filled(b.center(), 12.0, p.row_hover);
         }
-        widgets::close_icon(ui.painter(), b.center(), 10.0, p.text_weak);
-        remove = button.clicked();
+        widgets::dots_icon(ui.painter(), b.center(), 14.0, p.text_weak);
+        egui::Popup::menu(&button).show(|ui| {
+            if admin {
+                let label = if member.admin {
+                    "Remove as admin"
+                } else {
+                    "Make admin"
+                };
+                if ui.button(label).clicked() {
+                    click = Some(Click::AskAdmin(member.clone(), !member.admin));
+                    ui.close();
+                }
+            }
+            if ui.button("Remove from the group").clicked() {
+                click = Some(Click::AskRemove(member.clone()));
+                ui.close();
+            }
+        });
         right = b.left() - 4.0;
+    }
+    if member.admin {
+        let galley = widgets::one_line(
+            ui,
+            "Admin",
+            FontId::proportional(12.0),
+            p.text_weak,
+            width / 3.0,
+        );
+        let at = pos2(
+            right - galley.size().x - 2.0,
+            rect.center().y - galley.size().y / 2.0,
+        );
+        right = at.x - 6.0;
+        ui.painter().galley(at, galley, p.text_weak);
     }
     let c = pos2(rect.left() + 14.0, rect.center().y);
     widgets::avatar(ui.painter(), c, 14.0, name, seed, member.picture.as_deref());
@@ -670,7 +793,7 @@ fn member_row(ui: &mut egui::Ui, p: &theme::Palette, member: &Member, removable:
     let galley = widgets::one_line(ui, name, FontId::proportional(14.0), p.text, right - left);
     let y = rect.center().y - galley.size().y / 2.0;
     ui.painter().galley(pos2(left, y), galley, p.text);
-    remove
+    click
 }
 
 /// A file or link: its name on one line and a weaker line under it.
@@ -767,20 +890,32 @@ mod tests {
             picture_url: None,
         };
         let names = |rs: &[ReadReceipt]| -> Vec<String> {
-            members(rs).into_iter().map(|m| m.name).collect()
+            members(rs, &[], 100).into_iter().map(|m| m.name).collect()
         };
         assert_eq!(
             names(&[r(1, "Zoe"), r(2, "Ánh"), r(3, "")]),
             ["You", "Ánh", "Someone", "Zoe"]
         );
         assert_eq!(
-            members(&[r(7, "Zoe")])
+            members(&[r(7, "Zoe")], &[], 100)
                 .iter()
                 .map(|m| (m.name.as_str(), m.id))
                 .collect::<Vec<_>>(),
             [("You", 0), ("Zoe", 7)]
         );
         assert_eq!(names(&[]), ["You"]);
+
+        let admins = |admins: &[i64], me| -> Vec<bool> {
+            members(&[r(7, "Zoe"), r(8, "Ann")], admins, me)
+                .iter()
+                .map(|m| m.admin)
+                .collect()
+        };
+        // Us, Ann, Zoe.
+        assert_eq!(admins(&[7, 100], 100), [true, false, true]);
+        assert_eq!(admins(&[8], 100), [false, true, false]);
+        // Not known yet who we are.
+        assert_eq!(admins(&[0], 0), [false, false, false]);
     }
 
     #[test]

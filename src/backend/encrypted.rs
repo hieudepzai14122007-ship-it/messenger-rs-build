@@ -878,12 +878,12 @@ pub(super) fn media_attachment(
 /// A file to send to an encrypted chat.
 pub(super) struct OutgoingFile {
     pub path: std::path::PathBuf,
-    /// Photo, video, voice message (`Audio`) or any other file (`File`).
+    /// Photo, sticker, video, voice message (`Audio`) or any other file (`File`).
     pub kind: AttachmentKind,
     pub mime: &'static str,
     /// Name shown for documents.
     pub file_name: String,
-    /// Photos: their size, read before sending.
+    /// Photos and stickers: their size, read before sending.
     pub width: u32,
     pub height: u32,
     /// Voice messages: their length.
@@ -927,6 +927,7 @@ async fn send_media(
         // Messenger takes GIFs in a video message (mautrix-meta `reuploadMediaToWhatsApp`).
         AttachmentKind::Image if gif => (OutgoingMedia::Video, media::MediaKind::Video),
         AttachmentKind::Image => (OutgoingMedia::Image, media::MediaKind::Image),
+        AttachmentKind::Sticker => (OutgoingMedia::Sticker, media::MediaKind::Image),
         AttachmentKind::Video => (OutgoingMedia::Video, media::MediaKind::Video),
         AttachmentKind::Audio => (OutgoingMedia::Voice, media::MediaKind::Audio),
         _ => (OutgoingMedia::Document, media::MediaKind::Document),
@@ -960,6 +961,14 @@ async fn send_media(
     let now = now_secs();
     let transport = match kind {
         OutgoingMedia::Image => media::image_transport(
+            &encrypted,
+            &uploaded,
+            file.mime,
+            file.width,
+            file.height,
+            now,
+        ),
+        OutgoingMedia::Sticker => media::sticker_transport(
             &encrypted,
             &uploaded,
             file.mime,
@@ -1517,7 +1526,6 @@ impl Backend {
         }
     }
 
-    /// An encrypted chat was opened: tell the others what we read.
     /// Tell an encrypted chat we are typing, or stopped (mautrix-meta
     /// `HandleMatrixTyping`: a chat state to the chat's JID).
     pub(super) fn send_encrypted_typing(&mut self, thread: ThreadKey, typing: bool) {
@@ -1532,7 +1540,12 @@ impl Backend {
         });
     }
 
+    /// An encrypted chat was opened: tell the others what we read, unless
+    /// "Seen" is turned off.
     pub(super) fn open_encrypted(&mut self, thread: ThreadKey) {
+        if !self.privacy.seen {
+            return self.read_quietly(thread);
+        }
         let unread = self.mapper.unread_from_others(thread);
         // Shown read even with no receipt to send (a chat marked unread here).
         let read_to = self.mapper.thread(thread).map_or(0, |t| t.last_activity_ms);
@@ -1680,6 +1693,10 @@ impl Backend {
             };
             // The uploaded copy: opens (and is kept) like a received file.
             if let (Some(url), Some(a)) = (media_url, message.attachments.first_mut()) {
+                // A sticker shows its file; the link it was picked by expires.
+                if a.kind == AttachmentKind::Sticker {
+                    a.preview_url = Some(url.clone());
+                }
                 a.url = Some(url);
             }
             self.emit(UiEvent::SendResult {

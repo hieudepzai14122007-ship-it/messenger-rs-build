@@ -31,8 +31,8 @@ use std::time::{Duration, Instant};
 use crate::model::{
     AttachmentKind, AttachmentSummary, ChatMessage, ConnState, DecodedAudio, DecodedImage,
     EncryptionState, ImageKey, LIKE_STICKER_ID, MediaSource, Person, Poll, PollOption, PollVote,
-    Presence, Reaction, ReadReceipt, ReplyTo, Sticker, StickerPack, ThreadKey, ThreadSummary,
-    UiCommand, UiEvent,
+    Presence, Privacy, Reaction, ReadReceipt, ReplyTo, Sticker, StickerPack, ThreadKey,
+    ThreadSummary, UiCommand, UiEvent,
 };
 
 /// The chat whose latest message follows a voice message.
@@ -94,6 +94,8 @@ struct DemoThread {
     older: Vec<Vec<ChatMessage>>,
     /// Where the other people have read up to.
     receipts: Vec<ReadReceipt>,
+    /// The admins of a group: its first member, and us in the group with a poll.
+    admins: Vec<i64>,
 }
 
 #[derive(Debug)]
@@ -148,6 +150,7 @@ struct Demo {
     next_mid: u64,
     /// Chats where a scripted answer is on its way.
     answering: Vec<ThreadKey>,
+    privacy: Privacy,
 }
 
 impl Demo {
@@ -166,6 +169,7 @@ impl Demo {
             connected: false,
             next_mid: 1,
             answering: Vec::new(),
+            privacy: Privacy::default(),
         };
         demo.threads = demo.make_threads();
         demo
@@ -363,6 +367,28 @@ impl Demo {
                         t.people.push((id, name));
                     }
                     self.emit_receipts(thread);
+                }
+            }
+            UiCommand::SetGroupPhoto { thread, photo } => {
+                if let Some(t) = self.thread_mut(thread) {
+                    // The demo shows a drawn one: only made-up pictures have links here.
+                    t.summary.picture_url = photo.and_then(|_| demo_face("Group photo"));
+                    let summary = t.summary.clone();
+                    self.emit(UiEvent::ThreadsUpserted(vec![summary]));
+                }
+            }
+            UiCommand::SetAdmin {
+                thread,
+                user_id,
+                admin,
+            } => {
+                if let Some(t) = self.thread_mut(thread) {
+                    t.admins.retain(|&a| a != user_id);
+                    if admin {
+                        t.admins.push(user_id);
+                    }
+                    let admins = t.admins.clone();
+                    self.emit(UiEvent::GroupAdmins { thread, admins });
                 }
             }
             UiCommand::RemoveMember { thread, user_id } => {
@@ -662,6 +688,8 @@ impl Demo {
                     m.edited = true;
                 });
             }
+            UiCommand::SetPrivacy(privacy) => self.privacy = privacy,
+            UiCommand::Typing { .. } if !self.privacy.typing => {}
             UiCommand::Typing { thread, typing } => {
                 tracing::debug!(thread, typing, "demo: we are typing");
             }
@@ -862,6 +890,12 @@ impl Demo {
                 });
                 let summaries = self.threads.iter().map(|t| t.summary.clone()).collect();
                 self.emit(UiEvent::ThreadsUpserted(summaries));
+                for t in self.threads.iter().filter(|t| t.summary.is_group) {
+                    self.emit(UiEvent::GroupAdmins {
+                        thread: t.summary.key,
+                        admins: t.admins.clone(),
+                    });
+                }
                 self.emit(UiEvent::State(ConnState::Connecting));
                 self.after(Duration::from_millis(900), Action::Connected);
             }
@@ -1172,7 +1206,6 @@ impl Demo {
             return;
         };
         let mid = self.mid();
-        let open = self.open;
         let ts = now_ms();
         let (who, text, attachment) = {
             let t = &self.threads[idx];
@@ -1212,7 +1245,8 @@ impl Demo {
         t.messages.push(msg.clone());
         t.summary.snippet = snippet_for(t.lang, t.summary.is_group, &msg);
         t.summary.last_activity_ms = ts;
-        t.summary.unread = open != Some(key);
+        // Also in the open chat: the UI says when it is read.
+        t.summary.unread = true;
         // Writing a message means having read the chat.
         if let Some(r) = t.receipts.iter_mut().find(|r| r.user_id == who.0) {
             r.watermark_ms = ts;
@@ -1314,6 +1348,7 @@ impl Demo {
             messages: Vec::new(),
             older: Vec::new(),
             receipts: Vec::new(),
+            admins: Vec::new(),
         };
         self.emit(UiEvent::ThreadsUpserted(vec![thread.summary.clone()]));
         self.threads.push(thread);
@@ -1360,10 +1395,15 @@ impl Demo {
             messages: Vec::new(),
             older: Vec::new(),
             receipts,
+            admins: vec![MY_ID],
         };
         self.emit(UiEvent::ThreadsUpserted(vec![thread.summary.clone()]));
         self.threads.push(thread);
         self.emit_receipts(key);
+        self.emit(UiEvent::GroupAdmins {
+            thread: key,
+            admins: vec![MY_ID],
+        });
         self.emit(UiEvent::ChatStarted(key));
     }
 
@@ -1415,7 +1455,14 @@ impl Demo {
                 messages: Vec::new(),
                 older: Vec::new(),
                 receipts: Vec::new(),
+                admins: Vec::new(),
             };
+            if t.summary.is_group {
+                t.admins.push(t.people[0].0);
+                if spec.name == POLL_CHAT {
+                    t.admins.push(MY_ID);
+                }
+            }
             // The latest message is scripted so it matches the snippet.
             let last = self.scripted_last(&t, spec, last_ts);
             t.summary.snippet = snippet_for(t.lang, t.summary.is_group, &last);

@@ -24,7 +24,8 @@ use super::binary::Node;
 use super::pb::media::{
     AnyIntegral, AudioAncillary, AudioTransport, DocumentAncillary, DocumentTransport,
     DownloadableThumbnail, ImageAncillary, ImageIntegral, ImageTransport, MediaAncillary,
-    MediaIntegral, MediaTransport, StickerTransport, Thumbnail, VideoAncillary, VideoTransport,
+    MediaIntegral, MediaTransport, StickerAncillary, StickerTransport, Thumbnail, VideoAncillary,
+    VideoTransport,
 };
 use crate::model::AttachmentKind;
 use crate::proto::http::client::describe_reqwest_error;
@@ -677,6 +678,40 @@ pub fn image_transport(
     .encode_to_vec()
 }
 
+/// The serialized `StickerTransport` for an uploaded sticker (mautrix-meta
+/// `wrapWhatsAppMedia`).
+pub fn sticker_transport(
+    media: &EncryptedMedia,
+    uploaded: &Uploaded,
+    mimetype: &str,
+    width: u32,
+    height: u32,
+    now_secs: i64,
+) -> Vec<u8> {
+    // As for photos: a size that is not empty.
+    let thumb = match thumbnail_size(width, height) {
+        (0, _) => (THUMBNAIL_MAX, THUMBNAIL_MAX),
+        size => size,
+    };
+    StickerTransport {
+        integral: Some(AnyIntegral {
+            transport: Some(media_transport(
+                media,
+                uploaded,
+                mimetype,
+                thumb,
+                Some(media.file_length),
+                now_secs,
+            )),
+        }),
+        ancillary: Some(StickerAncillary {
+            height: Some(height),
+            width: Some(width),
+        }),
+    }
+    .encode_to_vec()
+}
+
 /// The serialized `VideoTransport` for an uploaded video (no file length,
 /// as mautrix-meta sends videos; the size is 400×400 when unknown).
 pub fn video_transport(
@@ -988,6 +1023,27 @@ mod tests {
             (thumb.thumbnail_width, thumb.thumbnail_height),
             (Some(400), Some(400))
         );
+    }
+
+    #[test]
+    fn sticker_transport_carries_key_type_and_size() {
+        let enc = encrypt_with(b"sticker", MediaKind::Image, [3; 32]);
+        let uploaded = Uploaded {
+            direct_path: "/v/t62/abc".into(),
+            object_id: "123".into(),
+        };
+        let bytes = sticker_transport(&enc, &uploaded, "image/webp", 240, 200, 1);
+        let t = StickerTransport::decode(&bytes[..]).unwrap();
+        let media = t.integral.unwrap().transport.unwrap();
+        assert_eq!(
+            media.integral.unwrap().media_key.as_deref(),
+            Some(&[3u8; 32][..])
+        );
+        let ancillary = media.ancillary.unwrap();
+        assert_eq!(ancillary.mimetype.as_deref(), Some("image/webp"));
+        assert_eq!(ancillary.file_length, Some(7));
+        let size = t.ancillary.unwrap();
+        assert_eq!((size.width, size.height), (Some(240), Some(200)));
     }
 
     #[test]

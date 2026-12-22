@@ -111,6 +111,10 @@ struct ThreadRow {
     /// Marked unread here (Messenger has no such mark): unread until read.
     #[serde(default)]
     marked_unread: bool,
+    /// Read up to here without telling Messenger (0: never). Its own read
+    /// position stays behind, so it must not make the chat unread again.
+    #[serde(default)]
+    read_here_ms: i64,
 }
 
 impl ThreadRow {
@@ -223,6 +227,8 @@ pub struct Mapper {
     /// Read positions of the other people in each chat: contact id -> watermark.
     /// Its keys are also the chat's members (without us).
     receipts: HashMap<ThreadKey, HashMap<i64, i64>>,
+    /// The admins of each group, us included.
+    admins: HashMap<ThreadKey, HashSet<i64>>,
     /// People whose name was already asked for (asked once per session).
     asked_contacts: HashSet<i64>,
     /// "Hybrid" chats: an encrypted chat that the chat list also names by a
@@ -282,6 +288,8 @@ pub struct Snapshot {
     hybrid: HashMap<ThreadKey, ThreadKey>,
     wa_types: HashMap<ThreadKey, i64>,
     drafts: HashMap<ThreadKey, String>,
+    #[serde(default)]
+    admins: HashMap<ThreadKey, HashSet<i64>>,
 }
 
 impl Snapshot {
@@ -368,6 +376,12 @@ impl Mapper {
                 .map(|(k, v)| (*k, *v))
                 .collect(),
             drafts: self.drafts.clone(),
+            admins: self
+                .admins
+                .iter()
+                .filter(|(k, a)| keys.contains(k) && !a.is_empty())
+                .map(|(k, a)| (*k, a.clone()))
+                .collect(),
         }
     }
 
@@ -380,6 +394,7 @@ impl Mapper {
         let mut m = Mapper::new(s.me);
         m.contacts = s.contacts;
         m.receipts = s.receipts;
+        m.admins = s.admins;
         m.hybrid = s.hybrid;
         m.wa_types = s.wa_types;
         m.has_more_before = s.has_more_before;
@@ -429,6 +444,9 @@ impl Mapper {
                 events.push(UiEvent::ReadReceipts { thread, receipts });
             }
         }
+        let mut keys: Vec<ThreadKey> = m.admins.keys().copied().collect();
+        keys.sort_unstable();
+        events.extend(keys.into_iter().map(|thread| m.admins_of(thread)));
         Some((m, events))
     }
 
@@ -842,9 +860,11 @@ impl Mapper {
             && old.is_some_and(|r| {
                 r.guessed_snippet || (r.summary.encrypted && !r.summary.snippet.is_empty())
             });
+        let read_here_ms = old.map_or(0, |r| r.read_here_ms);
+        let read_watermark_ms = t.read_watermark_ms.max(read_here_ms);
         // Read further on another device: that ends the mark.
         let marked_unread =
-            old.is_some_and(|r| r.marked_unread && t.read_watermark_ms <= r.read_watermark_ms);
+            old.is_some_and(|r| r.marked_unread && read_watermark_ms <= r.read_watermark_ms);
         let was_blocked = old.is_some_and(|r| r.summary.blocked);
         let snippet = match old {
             Some(r) if guessed => r.summary.snippet.clone(),
@@ -855,13 +875,13 @@ impl Mapper {
             name,
             snippet,
             last_activity_ms: t.last_activity_ms,
-            unread: marked_unread || t.last_activity_ms > t.read_watermark_ms,
+            unread: marked_unread || t.last_activity_ms > read_watermark_ms,
             is_group: !one_to_one,
             encrypted: is_encrypted_type(t.thread_type),
             picture_url: picture,
             muted_until_ms: t.mute_expire_time_ms,
             request: t.folder == FOLDER_PENDING,
-            read_watermark_ms: t.read_watermark_ms,
+            read_watermark_ms,
             blocked: one_to_one && t.blocked.unwrap_or(was_blocked),
         };
         self.threads.insert(
@@ -869,10 +889,11 @@ impl Mapper {
             ThreadRow {
                 summary,
                 own_name: t.own_name.to_string(),
-                read_watermark_ms: t.read_watermark_ms,
+                read_watermark_ms,
                 thread_type: t.thread_type,
                 guessed_snippet: guessed,
                 marked_unread,
+                read_here_ms,
             },
         );
     }
@@ -966,6 +987,7 @@ impl Mapper {
         // Chats that go away with this table: groups we left, deleted chats.
         let mut gone: HashSet<ThreadKey> = HashSet::new();
         let mut changed_receipts: HashSet<ThreadKey> = HashSet::new();
+        let mut changed_admins: HashSet<ThreadKey> = HashSet::new();
 
         // 1. Contacts first: threads and messages below use their names.
         let mut new_contacts = Vec::new();
@@ -1237,6 +1259,9 @@ impl Mapper {
             }
         }
         for p in &t.ls_add_participant_id_to_group_thread {
+            if self.set_admin(p.thread_key, p.contact_id, p.is_admin) {
+                changed_admins.insert(p.thread_key);
+            }
             if p.contact_id == self.me {
                 continue;
             }
@@ -1248,7 +1273,29 @@ impl Mapper {
                 changed_receipts.insert(p.thread_key);
             }
         }
+        for p in &t.ls_overwrite_all_thread_participants_admin_status {
+            let everyone: Vec<i64> = self
+                .receipts
+                .get(&p.thread_key)
+                .into_iter()
+                .flat_map(|people| people.keys().copied())
+                .chain([self.me])
+                .collect();
+            for user in everyone {
+                if self.set_admin(p.thread_key, user, p.is_admin) {
+                    changed_admins.insert(p.thread_key);
+                }
+            }
+        }
+        for p in &t.ls_update_thread_participant_admin_status {
+            if self.set_admin(p.thread_key, p.contact_id, p.is_admin) {
+                changed_admins.insert(p.thread_key);
+            }
+        }
         for p in &t.ls_remove_participant_from_thread {
+            if self.set_admin(p.thread_key, p.participant_id, false) {
+                changed_admins.insert(p.thread_key);
+            }
             // We left, or were removed (MX `handleSelfLeaveThread`).
             if p.participant_id == self.me {
                 if !active.contains(&p.thread_key) {
@@ -1748,6 +1795,11 @@ impl Mapper {
                 receipts: self.receipts_of(thread),
             });
         }
+        // Not of a group that is gone (we left it).
+        changed_admins.retain(|key| self.threads.contains_key(key));
+        for thread in changed_admins {
+            events.push(self.admins_of(thread));
+        }
         self.drop_spam(&mut events);
         self.trim();
         events
@@ -1850,6 +1902,7 @@ impl Mapper {
                 self.messages.remove(key);
             }
             self.receipts.remove(key);
+            self.admins.remove(key);
         }
         let spam = &self.spam;
         events.retain_mut(|e| match e {
@@ -1857,6 +1910,7 @@ impl Mapper {
             | UiEvent::MessageRemoved { thread, .. }
             | UiEvent::OlderLoaded { thread, .. }
             | UiEvent::Typing { thread, .. }
+            | UiEvent::GroupAdmins { thread, .. }
             | UiEvent::ReadReceipts { thread, .. } => !spam.contains(thread),
             UiEvent::ThreadsUpserted(list) => {
                 list.retain(|t| !spam.contains(&t.key));
@@ -1864,6 +1918,29 @@ impl Mapper {
             }
             _ => true,
         });
+    }
+
+    /// Notes whether `user` is an admin of a group. Returns whether that is new.
+    fn set_admin(&mut self, thread: ThreadKey, user: i64, admin: bool) -> bool {
+        if admin {
+            return self.admins.entry(thread).or_default().insert(user);
+        }
+        self.admins
+            .get_mut(&thread)
+            .is_some_and(|a| a.remove(&user))
+    }
+
+    /// The admins of a group, for the UI.
+    fn admins_of(&self, thread: ThreadKey) -> UiEvent {
+        let mut admins: Vec<i64> = self
+            .admins
+            .get(&thread)
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect();
+        admins.sort_unstable();
+        UiEvent::GroupAdmins { thread, admins }
     }
 
     /// The other people of a chat, with their names and read positions (0 for
@@ -2090,6 +2167,7 @@ impl Mapper {
             thread_type: if is_group { 16 } else { 15 },
             guessed_snippet: false,
             marked_unread: false,
+            read_here_ms: 0,
         });
         let mut changed = false;
         // The chat list may know this chat as an unencrypted one (from before
@@ -2186,14 +2264,15 @@ impl Mapper {
             .then(|| UiEvent::ThreadsUpserted(vec![row.summary.clone()]))
     }
 
-    /// Shows the chat read up to its last message, here only (a message request
-    /// is read without telling the sender).
+    /// Shows the chat read up to its last message, here only (a message request,
+    /// or "Seen" turned off in Settings): Messenger is not told.
     pub fn read_here(&mut self, thread: ThreadKey) -> Option<UiEvent> {
-        let ts = self.threads.get(&thread)?.summary.last_activity_ms;
+        let row = self.threads.get_mut(&thread)?;
+        let ts = row.summary.last_activity_ms;
+        row.read_here_ms = row.read_here_ms.max(ts);
         self.mark_read(thread, ts)
     }
 
-    /// The others' messages we have not read yet: (sender, id), oldest first.
     /// Show a chat as unread until it is read (kept on this computer only).
     pub fn mark_unread(&mut self, thread: ThreadKey) -> Option<UiEvent> {
         let row = self.threads.get_mut(&thread)?;
@@ -2444,6 +2523,7 @@ impl Mapper {
     pub fn remove_thread(&mut self, thread: ThreadKey) -> Option<UiEvent> {
         self.messages.remove(&thread);
         self.receipts.remove(&thread);
+        self.admins.remove(&thread);
         self.drafts.remove(&thread);
         self.stale.remove(&thread);
         self.refreshing.remove(&thread);
@@ -2482,6 +2562,7 @@ impl Mapper {
             thread_type: if encrypted { 15 } else { 1 },
             guessed_snippet: false,
             marked_unread: false,
+            read_here_ms: 0,
         });
         UiEvent::ThreadsUpserted(vec![row.summary.clone()])
     }
@@ -2530,6 +2611,7 @@ impl Mapper {
             thread_type: 2,
             guessed_snippet: false,
             marked_unread: false,
+            read_here_ms: 0,
         });
         UiEvent::ThreadsUpserted(vec![row.summary.clone()])
     }
@@ -4112,6 +4194,75 @@ mod tests {
         assert!(back.has_more_before(BOB), "older ones can be loaded again");
         assert!(shown.iter().any(|m| m.id == "e1" && m.text == "secret"));
         assert!(back.thread(300).unwrap().encrypted);
+    }
+
+    #[test]
+    fn a_chat_read_quietly_stays_read_when_messenger_sends_its_row_again() {
+        // "Seen" is off: Messenger is never told, so its row says unread.
+        let row = |activity| thread(BOB, ThreadType::ONE_TO_ONE, "Bob", activity, 100);
+        let mut m = Mapper::new(ME);
+        let mut t = row(200);
+        t.ls_insert_message.push(message(BOB, "m1", BOB, "hi", 200));
+        m.apply(&t);
+        assert!(m.thread(BOB).unwrap().unread);
+        assert!(m.read_here(BOB).is_some());
+        assert!(!m.thread(BOB).unwrap().unread);
+
+        m.apply(&row(200));
+        assert!(!m.thread(BOB).unwrap().unread);
+        // And after a restart.
+        let (mut m, _) = Mapper::from_snapshot(through_disk(&m)).unwrap();
+        m.apply(&row(200));
+        assert!(!m.thread(BOB).unwrap().unread);
+        // A new message makes it unread again.
+        m.apply(&row(300));
+        assert!(m.thread(BOB).unwrap().unread);
+    }
+
+    #[test]
+    fn group_admins_follow_the_server_and_survive_a_restart() {
+        fn admins(events: &[UiEvent]) -> Option<Vec<i64>> {
+            events.iter().rev().find_map(|e| match e {
+                UiEvent::GroupAdmins { thread, admins } if *thread == GROUP => Some(admins.clone()),
+                _ => None,
+            })
+        }
+        let member = |user, is_admin| LsAddParticipantIdToGroupThread {
+            thread_key: GROUP,
+            contact_id: user,
+            is_admin,
+            ..Default::default()
+        };
+        let status = |user, is_admin| LsUpdateThreadParticipantAdminStatus {
+            thread_key: GROUP,
+            contact_id: user,
+            is_admin,
+            ..Default::default()
+        };
+        let mut m = Mapper::new(ME);
+        let mut t = thread(GROUP, ThreadType::GROUP_THREAD, "Us", 200, 200);
+        t.ls_add_participant_id_to_group_thread =
+            vec![member(ME, true), member(BOB, false), member(300, false)];
+        assert_eq!(admins(&m.apply(&t)), Some(vec![ME]));
+
+        let mut t = LsTable::default();
+        t.ls_update_thread_participant_admin_status
+            .push(status(BOB, true));
+        assert_eq!(admins(&m.apply(&t)), Some(vec![ME, BOB]));
+        assert_eq!(admins(&m.apply(&t)), None, "nothing new");
+
+        let (mut m, events) = Mapper::from_snapshot(through_disk(&m)).unwrap();
+        assert_eq!(admins(&events), Some(vec![ME, BOB]));
+
+        // Someone who leaves is no admin any more.
+        let mut t = LsTable::default();
+        t.ls_remove_participant_from_thread
+            .push(LsRemoveParticipantFromThread {
+                thread_key: GROUP,
+                participant_id: BOB,
+                ..Default::default()
+            });
+        assert_eq!(admins(&m.apply(&t)), Some(vec![ME]));
     }
 
     #[test]

@@ -204,6 +204,11 @@ impl ThreadView {
         self.flash = None;
     }
 
+    /// The newest message is on screen: the chat is laid out, and at the bottom.
+    pub(super) fn shows_newest(&self) -> bool {
+        self.settled && self.was_at_bottom
+    }
+
     /// Show this message (found by a search) once the chat is laid out, instead
     /// of the newest one.
     pub(super) fn jump_to(&mut self, id: String) {
@@ -330,6 +335,22 @@ impl ThreadView {
         self.loading_older_since = None;
         self.exhausted = !has_more;
         self.last_older = Some(Instant::now());
+    }
+
+    /// The start of the chat is here.
+    pub(super) fn all_loaded(&self) -> bool {
+        self.exhausted
+    }
+
+    /// No page of older messages is on its way, nor came in the last `gap`.
+    pub(super) fn can_ask_older(&mut self, gap: Duration) -> bool {
+        !self.loading_older() && self.last_older.is_none_or(|t| t.elapsed() >= gap)
+    }
+
+    /// A page of older messages was asked for.
+    pub(super) fn asked_older(&mut self) {
+        self.loading_older_since = Some(Instant::now());
+        self.last_older = self.loading_older_since;
     }
 
     fn loading_older(&mut self) -> bool {
@@ -568,8 +589,7 @@ impl App {
                 search::BarAction::Show(id) => view.scroll_to = Some(id),
                 search::BarAction::LoadOlder => {
                     if view.loading_older_since.is_none() {
-                        view.loading_older_since = Some(Instant::now());
-                        view.last_older = view.loading_older_since;
+                        view.asked_older();
                         self.send(UiCommand::LoadOlder { thread: key });
                     }
                 }
@@ -811,8 +831,7 @@ impl App {
             if opened {
                 self.stickers.retry_failed();
             }
-            // Stickers only where Messenger's sticker ids work: not in encrypted chats.
-            let source = (!thread.encrypted).then(|| emoji::StickerSource {
+            let source = Some(emoji::StickerSource {
                 shelf: &self.stickers,
                 recent: &self.desktop.prefs.recent_stickers,
             });
@@ -962,7 +981,8 @@ impl App {
     fn mention_keys(&mut self, ctx: &egui::Context, thread: &ThreadSummary, id: Id) -> Vec<Member> {
         let key = thread.key;
         let members = if thread.is_group {
-            super::info::members(self.store.receipts(key))
+            // Who is an admin makes no difference here.
+            super::info::members(self.store.receipts(key), &[], 0)
         } else {
             Vec::new()
         };
@@ -2004,8 +2024,7 @@ impl App {
                 .opened_at
                 .is_some_and(|t| t.elapsed() > Duration::from_millis(300))
         {
-            view.loading_older_since = Some(Instant::now());
-            view.last_older = view.loading_older_since;
+            view.asked_older();
             actions.push(Action::LoadOlder);
         }
 
