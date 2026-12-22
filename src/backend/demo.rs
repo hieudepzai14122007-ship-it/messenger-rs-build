@@ -1172,7 +1172,6 @@ impl Demo {
             return;
         };
         let mid = self.mid();
-        let open = self.open;
         let ts = now_ms();
         let (who, text, attachment) = {
             let t = &self.threads[idx];
@@ -1212,7 +1211,8 @@ impl Demo {
         t.messages.push(msg.clone());
         t.summary.snippet = snippet_for(t.lang, t.summary.is_group, &msg);
         t.summary.last_activity_ms = ts;
-        t.summary.unread = open != Some(key);
+        // Also in the open chat: the UI says when it is read.
+        t.summary.unread = true;
         // Writing a message means having read the chat.
         if let Some(r) = t.receipts.iter_mut().find(|r| r.user_id == who.0) {
             r.watermark_ms = ts;

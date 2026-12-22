@@ -21,6 +21,7 @@ mod poll;
 mod reactions;
 mod search;
 mod search_all;
+mod seen;
 mod settings;
 mod spell;
 mod stickers;
@@ -81,6 +82,8 @@ pub struct App {
     info_media_shown: usize,
     /// The "Forward" dialog, while open.
     forward: Option<forward::Forward>,
+    /// The chat last marked read while open, and its last activity then.
+    seen_told: Option<(ThreadKey, i64)>,
     /// Scroll the chat list to this chat (opened from the keyboard).
     scroll_list_to: Option<ThreadKey>,
     /// Notifications, the tray, the unread badge, running in the background.
@@ -144,6 +147,7 @@ impl App {
             group_rename: None,
             stickers: stickers::Shelf::default(),
             spell: crate::spell::Speller::default(),
+            seen_told: None,
             scroll_list_to: None,
             forward: None,
             info_open: false,
@@ -178,8 +182,8 @@ impl App {
         self.send(UiCommand::OpenThread { thread: key });
     }
 
-    /// Closes the open chat, marking it read: what came in while it was open
-    /// was seen there, unless the user was not looking at the window.
+    /// Closes the open chat, marking it read if `mark_seen` has not already
+    /// (the user was scrolled up), unless the user was not looking at the window.
     fn leave_chat(&mut self) {
         let seen = !self.desktop.open_unseen && !self.desktop.open_due;
         if let Some(old) = self.close_selection()
@@ -227,6 +231,7 @@ impl App {
         self.viewer = None;
         self.forward = None;
         self.search.clear();
+        self.seen_told = None;
         self.scroll_list_to = None;
         self.info_open = false;
         self.desktop.settings_open = false;
@@ -482,6 +487,7 @@ impl eframe::App for App {
                     self.new_chat_dialog(&ctx);
                     self.forward_dialog(&ctx);
                     self.sync_drafts();
+                    self.mark_seen(&ctx);
                     if esc_closes_chat {
                         self.close_chat();
                     }

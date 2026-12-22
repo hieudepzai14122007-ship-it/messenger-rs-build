@@ -204,6 +204,11 @@ impl ThreadView {
         self.flash = None;
     }
 
+    /// The newest message is on screen: the chat is laid out, and at the bottom.
+    pub(super) fn shows_newest(&self) -> bool {
+        self.settled && self.was_at_bottom
+    }
+
     /// Show this message (found by a search) once the chat is laid out, instead
     /// of the newest one.
     pub(super) fn jump_to(&mut self, id: String) {

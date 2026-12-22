@@ -326,7 +326,10 @@ Hover over a message to see three buttons next to it: **react**, **reply** and
   file links or paths (most Linux file managers do). Windows Explorer copies files
   in a way the app cannot read yet: drag them onto the chat instead.
 - **Seen and typing:** under your last message the app shows *Sent*, *Seen*, or in
-  a group *Seen by …* with the readers' avatars. While someone types, three dots
+  a group *Seen by …* with the readers' avatars. The others see that you read a
+  message as soon as it shows in the chat you are looking at; not while the window
+  is in the background, or while you are scrolled up to older messages (then once
+  you scroll down or leave the chat). While someone types, three dots
   bounce at the bottom of the chat. The other side sees when you type, too (it
   stops 5 seconds after your last keystroke, or when you send or clear the text).
 - **Edit:** *More → Edit*, or ↑ in an empty message box, puts your last message's
